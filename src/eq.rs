@@ -3,6 +3,7 @@ use std::f64::consts::PI;
 use crate::dsp::FrequencyResponse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ExportFormat {
     EqualizerApo,
     SoundSource,
@@ -28,6 +29,7 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
+    #[allow(dead_code)]
     pub fn equalizer_apo_default() -> Self {
         Self {
             id: "equalizer-apo-win".into(),
@@ -43,6 +45,7 @@ impl DeviceProfile {
         }
     }
 
+    #[allow(dead_code)]
     pub fn soundsource_default() -> Self {
         Self {
             id: "soundsource-macos".into(),
