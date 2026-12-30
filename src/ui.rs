@@ -836,19 +836,26 @@ impl AppState {
     }
 
     pub fn stop_level_check(&mut self) {
+        self.stop_level_check_internal(true, true);
+    }
+
+    fn stop_level_check_internal(&mut self, restore_apo: bool, restart_live_meter: bool) {
         if let Some(ref stop) = self.level_check_stop {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         }
         self.level_check_running = false;
+        self.level_check_has_result = false;
         self.level_check_rx = None;
         self.level_check_stop = None;
-        if self.level_check_restore_apo {
+        if restore_apo && self.level_check_restore_apo {
             self.level_check_restore_apo = false;
             let _ = self.apo.reactivate_rune_eq();
             self.sync_history_with_apo();
         }
         self.bump_content_rev();
-        self.start_live_meter();
+        if restart_live_meter {
+            self.start_live_meter();
+        }
     }
 
     pub fn reset_all(&mut self) {
@@ -901,7 +908,7 @@ impl AppState {
     }
 
     pub fn start_selected_measurement(&mut self) {
-        self.stop_level_check();
+        self.stop_level_check_internal(false, false);
         self.stop_live_meter();
         self.pending_room_phase = false;
         match self.selected_scan_zone {
@@ -921,7 +928,7 @@ impl AppState {
     }
 
     pub fn start_additional_zone(&mut self, zone: ScanZone) {
-        self.stop_level_check();
+        self.stop_level_check_internal(false, false);
         self.stop_live_meter();
         self.pending_room_phase = false;
         self.current_scan_zone = zone;
@@ -934,7 +941,7 @@ impl AppState {
     }
 
     pub fn start_real_measurement(&mut self) {
-        self.stop_level_check();
+        self.stop_level_check_internal(false, false);
         self.stop_live_meter();
         if !matches!(self.measure_phase, MeasurePhase::Idle) {
             return;
@@ -987,10 +994,10 @@ impl AppState {
 
     pub fn cancel_active_measurement(&mut self) {
         if let Some(ref cancel) = self.measure_cancel {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Release);
         }
         if let Some(ref stop) = self.trueplay_stop {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         }
         self.measure_phase = MeasurePhase::Idle;
         self.measure_rx = None;

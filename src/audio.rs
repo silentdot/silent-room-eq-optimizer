@@ -349,7 +349,9 @@ fn run_sweep_blocking(
 
     let started = Instant::now();
     while started.elapsed().as_secs_f64() < total_sec + 0.15 {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
+            let _ = out_stream.pause();
+            let _ = in_stream.pause();
             drop(out_stream);
             drop(in_stream);
             return Err("Measurement cancelled".into());
@@ -589,6 +591,10 @@ fn run_level_check_blocking(
     tx: &Sender<LevelCheckEvent>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if stop_flag.load(Ordering::Acquire) {
+        let _ = tx.send(LevelCheckEvent::Finished);
+        return Ok(());
+    }
     let host = cpal::default_host();
     let in_dev = find_input_device(&host, config.input_device.as_deref())
         .ok_or_else(|| "Kein Mikrofon (UMIK-1) gefunden".to_string())?;
@@ -671,6 +677,7 @@ fn run_level_check_blocking(
     let play_buf = Arc::new(loop_samples);
     let play_pos_cb = Arc::clone(&play_pos);
     let play_buf_cb = Arc::clone(&play_buf);
+    let stop_cb = Arc::clone(stop_flag);
     let ch_mode = config.channel_mode;
 
     let out_stream_cfg: StreamConfig = out_cfg.clone().into();
@@ -679,7 +686,14 @@ fn run_level_check_blocking(
             .build_output_stream(
                 &out_stream_cfg,
                 move |data: &mut [f32], _| {
-                    write_output_loop_chunk(data, out_channels, ch_mode, &play_buf_cb, &play_pos_cb);
+                    write_output_loop_chunk(
+                        data,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                        &stop_cb,
+                    );
                 },
                 |err| eprintln!("Level check output error: {err}"),
                 None,
@@ -696,6 +710,7 @@ fn run_level_check_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -716,6 +731,7 @@ fn run_level_check_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
@@ -736,6 +752,7 @@ fn run_level_check_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0 + 32768.0).clamp(0.0, 65535.0) as u16;
@@ -750,8 +767,13 @@ fn run_level_check_blocking(
         }
     };
 
-    // Wait for Equalizer APO to reload Flat 0 dB before emitting test noise
-    thread::sleep(Duration::from_millis(250));
+    // Wait briefly for the EQ backend to settle on Flat 0 dB before emitting test noise
+    if wait_or_stop(Duration::from_millis(250), stop_flag) {
+        drop(out_stream);
+        drop(in_stream);
+        let _ = tx.send(LevelCheckEvent::Finished);
+        return Ok(());
+    }
 
     in_stream
         .play()
@@ -764,8 +786,15 @@ fn run_level_check_blocking(
     let mut integrator = SplIntegrator::new(0.080);
     let started = Instant::now();
     let max_sec = config.max_duration_sec.max(5.0);
-    while !stop_flag.load(Ordering::Relaxed) && started.elapsed().as_secs_f64() < max_sec {
-        thread::sleep(Duration::from_millis(80));
+    let mut last_send = Instant::now();
+    while !stop_flag.load(Ordering::Acquire) && started.elapsed().as_secs_f64() < max_sec {
+        if wait_or_stop(Duration::from_millis(80), stop_flag) {
+            break;
+        }
+        if last_send.elapsed() < Duration::from_millis(70) {
+            continue;
+        }
+        last_send = Instant::now();
         let snapshot = ring.lock().unwrap().clone();
         if snapshot.len() < 1024 {
             continue;
@@ -779,6 +808,8 @@ fn run_level_check_blocking(
         });
     }
 
+    let _ = out_stream.pause();
+    let _ = in_stream.pause();
     drop(out_stream);
     drop(in_stream);
     let _ = tx.send(LevelCheckEvent::Finished);
@@ -913,6 +944,7 @@ fn run_trueplay_blocking(
     let play_buf = Arc::new(loop_samples);
     let play_pos_cb = Arc::clone(&play_pos);
     let play_buf_cb = Arc::clone(&play_buf);
+    let stop_cb = Arc::clone(stop_flag);
     let ch_mode = config.channel_mode;
 
     let out_stream_cfg: StreamConfig = out_cfg.clone().into();
@@ -921,7 +953,14 @@ fn run_trueplay_blocking(
             .build_output_stream(
                 &out_stream_cfg,
                 move |data: &mut [f32], _| {
-                    write_output_loop_chunk(data, out_channels, ch_mode, &play_buf_cb, &play_pos_cb);
+                    write_output_loop_chunk(
+                        data,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                        &stop_cb,
+                    );
                 },
                 |err| eprintln!("TruePlay output error: {err}"),
                 None,
@@ -938,6 +977,7 @@ fn run_trueplay_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -958,6 +998,7 @@ fn run_trueplay_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
@@ -978,6 +1019,7 @@ fn run_trueplay_blocking(
                         ch_mode,
                         &play_buf_cb,
                         &play_pos_cb,
+                        &stop_cb,
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0 + 32768.0).clamp(0.0, 65535.0) as u16;
@@ -992,8 +1034,12 @@ fn run_trueplay_blocking(
         }
     };
 
-    // Ensure Equalizer APO has reloaded config.txt to Flat 0 dB before playing test audio
-    thread::sleep(Duration::from_millis(250));
+    // Ensure the system EQ backend has reloaded Flat 0 dB before playing test audio
+    if wait_or_stop(Duration::from_millis(250), stop_flag) {
+        drop(out_stream);
+        drop(in_stream);
+        return Ok(());
+    }
 
     in_stream
         .play()
@@ -1006,8 +1052,10 @@ fn run_trueplay_blocking(
     let mut last_resp: Option<FrequencyResponse> = None;
     let max_sec = config.max_duration_sec.max(3.0);
 
-    while !stop_flag.load(Ordering::Relaxed) && started.elapsed().as_secs_f64() < max_sec {
-        thread::sleep(Duration::from_millis(180));
+    while !stop_flag.load(Ordering::Acquire) && started.elapsed().as_secs_f64() < max_sec {
+        if wait_or_stop(Duration::from_millis(180), stop_flag) {
+            break;
+        }
         let elapsed = started.elapsed().as_secs_f64() as f32;
         let rms = *latest_rms.lock().unwrap();
 
@@ -1039,6 +1087,8 @@ fn run_trueplay_blocking(
         }
     }
 
+    let _ = out_stream.pause();
+    let _ = in_stream.pause();
     drop(out_stream);
     drop(in_stream);
 
@@ -1097,15 +1147,31 @@ fn record_mono_ring(
     }
 }
 
+fn wait_or_stop(duration: Duration, stop_flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(15));
+        thread::sleep(step);
+    }
+}
+
 fn write_output_loop_chunk(
     data: &mut [f32],
     channels: usize,
     mode: OutputChannelMode,
     buf: &Arc<Vec<f32>>,
     pos: &Arc<Mutex<usize>>,
+    stop_flag: &AtomicBool,
 ) {
     let ch = channels.max(1);
-    if buf.is_empty() {
+    if stop_flag.load(Ordering::Acquire) || buf.is_empty() {
         data.fill(0.0);
         return;
     }
