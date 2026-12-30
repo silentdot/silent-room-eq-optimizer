@@ -333,7 +333,11 @@ fn run_sweep_blocking(
         }
     };
 
-    // Ensure Equalizer APO has reloaded config.txt to Flat 0 dB before playing sweep audio
+    // Ensure the system EQ backend has reloaded flat (0 dB) before playing sweep audio
+    // (SoundSource on macOS relaunches in the background, so give it a bit more settle time).
+    #[cfg(target_os = "macos")]
+    thread::sleep(Duration::from_millis(1200));
+    #[cfg(not(target_os = "macos"))]
     thread::sleep(Duration::from_millis(250));
 
     in_stream

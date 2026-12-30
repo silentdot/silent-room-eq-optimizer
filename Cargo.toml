@@ -11,6 +11,9 @@ cpal = "0.15"
 plist = "1"
 rustfft = "6.2"
 
+[features]
+tooling = ["rune/tooling"]
+
 [profile.release]
 opt-level = 3
 lto = "thin"
