@@ -150,17 +150,21 @@ impl CalibrationFile {
         -self.mic_response_db(freq_hz)
     }
 
-    /// Auto-discover UMIK-1 calibration files in common Windows user folders.
+    /// Auto-discover UMIK-1 calibration files in common user folders (Windows & macOS).
     pub fn discover_umik_files() -> Vec<Self> {
         let mut found = Vec::new();
         let mut search_dirs = Vec::new();
 
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let base = PathBuf::from(profile);
-            search_dirs.push(base.join("Downloads"));
-            search_dirs.push(base.join("Documents"));
-            search_dirs.push(base.join("Desktop"));
-            search_dirs.push(base.join("REW"));
+        for var in ["USERPROFILE", "HOME"] {
+            if let Ok(profile) = std::env::var(var) {
+                let base = PathBuf::from(profile);
+                search_dirs.push(base.join("Downloads"));
+                search_dirs.push(base.join("Documents"));
+                search_dirs.push(base.join("Desktop"));
+                search_dirs.push(base.join("REW"));
+                #[cfg(target_os = "macos")]
+                search_dirs.push(base.join("Library/Application Support/REW"));
+            }
         }
 
         for dir in search_dirs {

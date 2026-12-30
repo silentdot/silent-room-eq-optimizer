@@ -4,15 +4,21 @@ mod calibration;
 mod dsp;
 mod eq;
 mod history;
+mod soundsource;
 mod ui;
 mod ui_view;
+
+#[cfg(target_os = "macos")]
+const WINDOW_TITLE: &str = "Silent Room EQ — UMIK-1 & SoundSource";
+#[cfg(not(target_os = "macos"))]
+const WINDOW_TITLE: &str = "Silent Room EQ — UMIK-1 & Equalizer APO";
 
 use rune::{App, AppSpec, Titlebar, Tx};
 use ui::{AppState, TITLEBAR_HEIGHT, WizardStep, view};
 
 fn main() {
     let mut spec = AppSpec::new(
-        "Silent Room EQ — UMIK-1 & Equalizer APO",
+        WINDOW_TITLE,
         (1220.0, 800.0),
         AppState::new,
         view,

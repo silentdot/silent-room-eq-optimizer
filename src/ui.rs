@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rune_kit_core::SelectState;
 
-use crate::apo::{ApoManager, ApoMode, ApoStatus};
+use crate::apo::{ApoMode, ApoStatus, EqManager};
 use crate::audio::{
     AudioDeviceList, LevelCheckConfig, LevelCheckEvent, LiveMeterConfig, LiveMeterEvent,
     MeasureEvent, OutputChannelMode, SweepConfig, TruePlayConfig, TruePlayEvent,
@@ -167,9 +167,9 @@ pub struct AppState {
     pub history_solution: Option<EqSolution>,
     pub show_history_filters: bool,
 
-    // Equalizer APO state
+    // EQ backend state (Equalizer APO on Windows, SoundSource on macOS)
     pub auto_gain_match: bool,
-    pub apo: ApoManager,
+    pub apo: EqManager,
     pub apo_status: ApoStatus,
     pub notice: Option<Notice>,
 }
@@ -189,7 +189,7 @@ impl AppState {
         };
         let calibrations = Vec::new();
 
-        let apo = ApoManager::default();
+        let apo = EqManager::default();
         let apo_status = apo.status();
         let history_store = MeasurementHistoryStore::default();
 
@@ -243,7 +243,7 @@ impl AppState {
             smoothing: SmoothingMode::Var,
             target_curve: TargetCurve::HarmanRoom,
             freq_preset: FreqRangePreset::FullRange,
-            profile: DeviceProfile::equalizer_apo_default(),
+            profile: DeviceProfile::platform_default(),
             solution: None,
             cached_review_smoothed: None,
             cached_history_smoothed: None,
@@ -429,9 +429,9 @@ impl AppState {
                 }
             }
             ApoMode::Bypass => "Bypass (EQ Aus)".into(),
-            ApoMode::PeaceEq => "Peace EQ".into(),
-            ApoMode::Custom => "Custom config.txt".into(),
-            ApoMode::NotInstalled => "APO nicht gefunden".into(),
+            ApoMode::PeaceEq | ApoMode::Custom | ApoMode::NotInstalled => {
+                self.apo_status.mode_label()
+            }
         }
     }
 
@@ -476,7 +476,8 @@ impl AppState {
 
         if !self.apo_status.installed || !self.apo_status.writable {
             self.notice = Some(Notice::Info(format!(
-                "Vorschau geladen: {display_name} (Equalizer APO nicht schreibbar)"
+                "Vorschau geladen: {display_name} ({} nicht schreibbar)",
+                self.apo.backend_name()
             )));
             self.bump_content_rev();
             return;
@@ -650,10 +651,10 @@ impl AppState {
             lc_peak: 83.4,
             elapsed_sec: 142,
         });
-        self.notice = Some(Notice::Info(
-            "Demo geladen (Hörposition + Raum-EQ kombiniert) — Equalizer APO wurde nicht verändert."
-                .into(),
-        ));
+        self.notice = Some(Notice::Info(format!(
+            "Demo geladen (Hörposition + Raum-EQ kombiniert) — {} wurde nicht verändert.",
+            self.apo.backend_name()
+        )));
         self.bump_content_rev();
     }
 
@@ -877,7 +878,7 @@ impl AppState {
         self.solution = None;
         self.active_eq_source = ActiveEqSource::Combined;
         self.selected_scan_zone = ScanZone::Combined;
-        self.profile = DeviceProfile::equalizer_apo_default();
+        self.profile = DeviceProfile::platform_default();
         self.freq_preset = FreqRangePreset::FullRange;
         self.target_curve = TargetCurve::HarmanRoom;
         self.smoothing = SmoothingMode::Var;
@@ -891,9 +892,10 @@ impl AppState {
         self.level_check_elapsed = 0.0;
         self.current_measurement_id = None;
         self.step = WizardStep::Prepare;
-        self.notice = Some(Notice::Info(
-            "Alles zurückgesetzt — ursprüngliche Equalizer-APO-Einstellung wiederhergestellt.".into(),
-        ));
+        self.notice = Some(Notice::Info(format!(
+            "Alles zurückgesetzt — ursprüngliche {}-Einstellung wiederhergestellt.",
+            self.apo.backend_name()
+        )));
         self.bump_content_rev();
         self.start_live_meter();
     }
@@ -1570,9 +1572,10 @@ impl AppState {
         self.apply_to_apo();
         if self.apo_status.mode == ApoMode::RuneEq {
             self.confirmed_permanent = true;
-            self.notice = Some(Notice::Success(
-                "Equalizer dauerhaft in Equalizer APO übernommen!".into(),
-            ));
+            self.notice = Some(Notice::Success(format!(
+                "Equalizer dauerhaft in {} übernommen!",
+                self.apo.backend_name()
+            )));
         }
         self.bump_content_rev();
     }

@@ -240,6 +240,29 @@ fn run_sweep_blocking(
                 None,
             )
             .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::I32 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[i32], _| {
+                    let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 2_147_483_648.0).collect();
+                    record_mono_chunk(&f32s, in_channels, &rec_clone, &rms_clone);
+                },
+                |err| eprintln!("Input stream error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::U16 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[u16], _| {
+                    let f32s: Vec<f32> =
+                        data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                    record_mono_chunk(&f32s, in_channels, &rec_clone, &rms_clone);
+                },
+                |err| eprintln!("Input stream error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
         other => {
             return Err(format!("Unsupported input sample format: {other:?}"));
         }
@@ -271,6 +294,34 @@ fn run_sweep_blocking(
                     write_output_chunk(&mut tmp, out_channels, ch_mode, &play_buf_cb, &play_pos_cb);
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                },
+                |err| eprintln!("Output stream error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::I32 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [i32], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_chunk(&mut tmp, out_channels, ch_mode, &play_buf_cb, &play_pos_cb);
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                    }
+                },
+                |err| eprintln!("Output stream error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::U16 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [u16], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_chunk(&mut tmp, out_channels, ch_mode, &play_buf_cb, &play_pos_cb);
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * 32767.0 + 32768.0).clamp(0.0, 65535.0) as u16;
                     }
                 },
                 |err| eprintln!("Output stream error: {err}"),
@@ -412,6 +463,29 @@ fn run_live_meter_blocking(
                 &in_stream_cfg,
                 move |data: &[i16], _| {
                     let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &ring_cb, &rms_cb);
+                },
+                |err| eprintln!("Live meter input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open live meter input stream: {e}"))?,
+        SampleFormat::I32 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[i32], _| {
+                    let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 2_147_483_648.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &ring_cb, &rms_cb);
+                },
+                |err| eprintln!("Live meter input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open live meter input stream: {e}"))?,
+        SampleFormat::U16 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[u16], _| {
+                    let f32s: Vec<f32> =
+                        data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
                     record_mono_ring(&f32s, in_channels, max_ring, &ring_cb, &rms_cb);
                 },
                 |err| eprintln!("Live meter input error: {err}"),
@@ -561,6 +635,29 @@ fn run_level_check_blocking(
                 None,
             )
             .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::I32 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[i32], _| {
+                    let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 2_147_483_648.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &ring_cb, &rms_cb);
+                },
+                |err| eprintln!("Level check input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::U16 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[u16], _| {
+                    let f32s: Vec<f32> =
+                        data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &ring_cb, &rms_cb);
+                },
+                |err| eprintln!("Level check input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
         other => {
             return Err(format!("Unsupported input sample format: {other:?}"));
         }
@@ -598,6 +695,46 @@ fn run_level_check_blocking(
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                },
+                |err| eprintln!("Level check output error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::I32 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [i32], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_loop_chunk(
+                        &mut tmp,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                    );
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                    }
+                },
+                |err| eprintln!("Level check output error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::U16 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [u16], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_loop_chunk(
+                        &mut tmp,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                    );
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * 32767.0 + 32768.0).clamp(0.0, 65535.0) as u16;
                     }
                 },
                 |err| eprintln!("Level check output error: {err}"),
@@ -740,6 +877,29 @@ fn run_trueplay_blocking(
                 None,
             )
             .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::I32 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[i32], _| {
+                    let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 2_147_483_648.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &rec_clone, &rms_clone);
+                },
+                |err| eprintln!("TruePlay input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
+        SampleFormat::U16 => in_dev
+            .build_input_stream(
+                &in_stream_cfg,
+                move |data: &[u16], _| {
+                    let f32s: Vec<f32> =
+                        data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                    record_mono_ring(&f32s, in_channels, max_ring, &rec_clone, &rms_clone);
+                },
+                |err| eprintln!("TruePlay input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open input stream: {e}"))?,
         other => {
             return Err(format!("Unsupported input sample format: {other:?}"));
         }
@@ -777,6 +937,46 @@ fn run_trueplay_blocking(
                     );
                     for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                },
+                |err| eprintln!("TruePlay output error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::I32 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [i32], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_loop_chunk(
+                        &mut tmp,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                    );
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                    }
+                },
+                |err| eprintln!("TruePlay output error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("Failed to open output stream: {e}"))?,
+        SampleFormat::U16 => out_dev
+            .build_output_stream(
+                &out_stream_cfg,
+                move |data: &mut [u16], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    write_output_loop_chunk(
+                        &mut tmp,
+                        out_channels,
+                        ch_mode,
+                        &play_buf_cb,
+                        &play_pos_cb,
+                    );
+                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * 32767.0 + 32768.0).clamp(0.0, 65535.0) as u16;
                     }
                 },
                 |err| eprintln!("TruePlay output error: {err}"),

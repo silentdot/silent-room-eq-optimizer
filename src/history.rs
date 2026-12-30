@@ -9,6 +9,20 @@ use crate::eq::{BiquadFilter, DeviceProfile, EqSolution, TargetCurve, optimize_e
 
 pub const DEFAULT_RECORDINGS_DIR: &str = "recordings";
 
+pub fn default_recordings_dir() -> PathBuf {
+    let local = PathBuf::from(DEFAULT_RECORDINGS_DIR);
+    if local.is_dir() {
+        return local;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/SilentRoomEQ/recordings");
+        }
+    }
+    local
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ParsedApoMetadata {
@@ -238,7 +252,7 @@ pub struct MeasurementHistoryStore {
 impl Default for MeasurementHistoryStore {
     fn default() -> Self {
         Self {
-            dir: PathBuf::from(DEFAULT_RECORDINGS_DIR),
+            dir: default_recordings_dir(),
         }
     }
 }

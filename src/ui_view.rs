@@ -19,6 +19,9 @@ use crate::ui::{
     MeasurePhase, Notice, ScanZone, WizardStep,
 };
 
+#[cfg(target_os = "macos")]
+pub const TITLEBAR_HEIGHT: f32 = 44.0;
+#[cfg(not(target_os = "macos"))]
 pub const TITLEBAR_HEIGHT: f32 = 48.0;
 
 // ── Midnight Studio Obsidian Palette ────────────────────────────────────────
@@ -369,6 +372,7 @@ fn nav_tab(
 }
 
 fn build_titlebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
+    #[cfg(target_os = "windows")]
     cx.caption_color(ink_body());
     cx.titlebar_height(TITLEBAR_HEIGHT);
 
@@ -518,6 +522,7 @@ fn build_titlebar(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
 
     WindowTitlebar::from_insets(cx.chrome_insets())
         .height(TITLEBAR_HEIGHT)
+        .leading_padding(if cfg!(target_os = "macos") { 10.0 } else { 14.0 })
         .fill(k.c.bg_deep)
         .gap(8.0)
         .leading(brand)
@@ -823,7 +828,8 @@ fn build_step_prepare(s: &AppState, k: &Kit) -> El {
                 (
                     entry.eq_display_name(s.active_history_target),
                     format!(
-                        "Aktiv in Equalizer APO  ·  Messung vom {}{extra}",
+                        "Aktiv in {}  ·  Messung vom {}{extra}",
+                        s.apo_status.backend_name,
                         entry.formatted_timestamp()
                     ),
                     accent_mint(),
@@ -833,8 +839,8 @@ fn build_step_prepare(s: &AppState, k: &Kit) -> El {
                 (
                     info.name.clone(),
                     format!(
-                        "Aktiv in Equalizer APO  ·  {} Filter  ·  Preamp {:+.1} dB",
-                        info.filter_count, info.preamp_db
+                        "Aktiv in {}  ·  {} Filter  ·  Preamp {:+.1} dB",
+                        s.apo_status.backend_name, info.filter_count, info.preamp_db
                     ),
                     accent_mint(),
                     accent_mint_border(),
@@ -842,7 +848,7 @@ fn build_step_prepare(s: &AppState, k: &Kit) -> El {
             } else {
                 (
                     "Silent Room EQ".into(),
-                    "Aktiv in Equalizer APO".into(),
+                    format!("Aktiv in {}", s.apo_status.backend_name),
                     accent_mint(),
                     accent_mint_border(),
                 )
@@ -863,20 +869,32 @@ fn build_step_prepare(s: &AppState, k: &Kit) -> El {
             accent_amber_border(),
         ),
         ApoMode::PeaceEq => (
-            "Peace EQ aktiv".into(),
-            format!("{} Filter über peace.txt aktiv", s.apo_status.peace_filter_count),
+            s.apo_status.mode_label(),
+            match &s.apo_status.external_eq_name {
+                Some(name) => format!(
+                    "{} Filter über {name} aktiv",
+                    s.apo_status.peace_filter_count
+                ),
+                None => format!(
+                    "{} Filter im externen {} aktiv",
+                    s.apo_status.peace_filter_count, s.apo_status.backend_name
+                ),
+            },
             accent_sky(),
             accent_sky_border(),
         ),
         ApoMode::Custom => (
-            "Benutzerdefinierte APO-Konfiguration".into(),
-            "Eigene config.txt in Equalizer APO erkannt".into(),
+            format!("Benutzerdefinierte {}-Konfiguration", s.apo_status.short_name),
+            format!("Eigene Konfiguration in {} erkannt", s.apo_status.backend_name),
             accent_violet(),
             k.c.border_weak,
         ),
         ApoMode::NotInstalled => (
-            "Equalizer APO nicht gefunden".into(),
-            "Messung & Vorschau möglich — für System-EQ bitte Equalizer APO installieren".into(),
+            format!("{} nicht gefunden", s.apo_status.backend_name),
+            format!(
+                "Messung & Vorschau möglich — für System-EQ bitte {} installieren",
+                s.apo_status.backend_name
+            ),
             accent_coral(),
             k.c.border_weak,
         ),
@@ -943,11 +961,11 @@ fn build_step_prepare(s: &AppState, k: &Kit) -> El {
         .child(hardware_chip("Mikrofon", mic_short, mic_ok, "chip_mic", k))
         .child(hardware_chip("Ausgabe", out_short, out_ok, "chip_out", k))
         .child(hardware_chip(
-            "APO",
+            s.apo_status.short_name,
             if apo_ok {
                 "Bereit (Schreibbar)".into()
             } else {
-                s.apo_status.mode.label().into()
+                s.apo_status.mode_label()
             },
             apo_ok,
             "chip_apo",
@@ -1117,7 +1135,7 @@ fn build_step_measuring(s: &AppState, k: &Kit) -> El {
             .child(text(phase_title).font(type_::TITLE).color(ink_primary()))
             .child(spacer())
             .child(
-                Badge::new("APO: Flat (0 dB)")
+                Badge::new(format!("{}: Flat (0 dB)", s.apo_status.short_name))
                     .variant(BadgeVariant::Success)
                     .build(k),
             ),
@@ -1725,9 +1743,13 @@ fn build_step_history(s: &AppState, k: &Kit) -> El {
             }
         }
         ApoMode::Bypass => "Alle Equalizer-Filter deaktiviert (Bypass)".into(),
-        ApoMode::PeaceEq => format!("Peace EQ aktiv ({} Filter)", s.apo_status.peace_filter_count),
-        ApoMode::Custom => "Benutzerdefinierte config.txt aktiv".into(),
-        ApoMode::NotInstalled => "Equalizer APO nicht gefunden".into(),
+        ApoMode::PeaceEq => format!(
+            "{} ({} Filter)",
+            s.apo_status.mode_label(),
+            s.apo_status.peace_filter_count
+        ),
+        ApoMode::Custom => format!("{} aktiv", s.apo_status.mode_label()),
+        ApoMode::NotInstalled => s.apo_status.mode_label(),
     };
 
     let ab_seg = SegmentedControl::new(&["Bypass", "EQ Aktiv"], Some(ab_active_idx))
@@ -1772,9 +1794,9 @@ fn build_step_history(s: &AppState, k: &Kit) -> El {
                 .gap(2.0)
                 .child(
                     text(if eq_is_on {
-                        "Aktuell aktivierter Equalizer"
+                        "Aktuell aktivierter Equalizer".to_string()
                     } else {
-                        "Equalizer APO Status"
+                        format!("{} Status", s.apo_status.backend_name)
                     })
                     .font(type_::LABEL)
                     .color(ink_primary()),
@@ -1971,9 +1993,9 @@ fn build_step_history(s: &AppState, k: &Kit) -> El {
             .scroll(ScrollSpec { stick_bottom: false });
 
         let status_badge = Badge::new(if is_active_pair {
-            "Aktiv in Equalizer APO"
+            format!("Aktiv in {}", s.apo_status.backend_name)
         } else {
-            "Vorschau"
+            "Vorschau".into()
         })
         .variant(if is_active_pair {
             BadgeVariant::Success
@@ -2778,13 +2800,18 @@ fn build_settings_drawer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(smooth_seg),
         )
         .child(Divider::horizontal().build(k))
-        .child(section_title("Equalizer APO & Wartung", k))
+        .child(section_title(&format!("{} & Wartung", s.apo_status.backend_name), k))
         .child(
             subtle_label(
                 format!(
-                    "Status: {} ({} Peace-Filter erkannt)",
-                    s.apo_status.mode.label(),
-                    s.apo_status.peace_filter_count
+                    "Status: {} ({} {} erkannt)",
+                    s.apo_status.mode_label(),
+                    s.apo_status.peace_filter_count,
+                    if cfg!(target_os = "macos") {
+                        "SoundSource-Filter"
+                    } else {
+                        "Peace-Filter"
+                    }
                 ),
                 k,
             )
@@ -2792,7 +2819,7 @@ fn build_settings_drawer(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .wrap(),
         )
         .child(
-            Button::new("Peace-EQ wiederherstellen")
+            Button::new(s.apo.restore_label())
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(

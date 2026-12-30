@@ -5,6 +5,7 @@ use crate::dsp::FrequencyResponse;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     EqualizerApo,
+    SoundSource,
     // Extensible for future hardware/software targets:
     // MiniDsp,
     // CamillaDsp,
@@ -39,6 +40,32 @@ impl DeviceProfile {
             max_cut_db: -15.0,
             min_q: 0.5,
             max_q: 12.0,
+        }
+    }
+
+    pub fn soundsource_default() -> Self {
+        Self {
+            id: "soundsource-macos".into(),
+            name: "SoundSource (macOS)".into(),
+            format: ExportFormat::SoundSource,
+            max_bands: 20,
+            min_freq_hz: 24.0,
+            max_freq_hz: 18_000.0,
+            max_boost_db: 3.0,
+            max_cut_db: -15.0,
+            min_q: 0.5,
+            max_q: 12.0,
+        }
+    }
+
+    pub fn platform_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::soundsource_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::equalizer_apo_default()
         }
     }
 }
@@ -543,7 +570,7 @@ pub fn optimize_eq(
                        residual: &mut Vec<f64>,
                        eq_accum: &mut [f64],
                        pos_pk_accum: &[f64]| {
-        if profile.format != ExportFormat::EqualizerApo
+        if !matches!(profile.format, ExportFormat::EqualizerApo | ExportFormat::SoundSource)
             || profile.max_freq_hz < 4000.0
             || filters.len() >= profile.max_bands
         {
@@ -609,7 +636,7 @@ pub fn optimize_eq(
     // STAGE 1: Broad High-Shelf (HSC) for treble tilt in Full Range mode.
     // Note: Low-Shelf (LSC) is intentionally deferred until after top discrete bass modes are cut
     // so it never slams sub-bass roll-off & nulls into a shelf-vs-PK tug-of-war.
-    if profile.format == ExportFormat::EqualizerApo
+    if matches!(profile.format, ExportFormat::EqualizerApo | ExportFormat::SoundSource)
         && profile.max_freq_hz >= 4000.0
         && profile.max_bands >= 6
     {

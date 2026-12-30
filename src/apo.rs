@@ -18,6 +18,7 @@ pub enum ApoMode {
 }
 
 impl ApoMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::RuneEq => "Rune Room EQ Active",
@@ -55,6 +56,150 @@ pub struct ApoStatus {
     pub active_rune_eq: Option<ActiveRuneEqInfo>,
     #[allow(dead_code)]
     pub active_config_preview: String,
+    pub backend_name: &'static str,
+    pub short_name: &'static str,
+    pub external_eq_name: Option<String>,
+}
+
+impl ApoStatus {
+    pub fn mode_label(&self) -> String {
+        match self.mode {
+            ApoMode::RuneEq => "Rune Room EQ Active".to_string(),
+            ApoMode::PeaceEq => match &self.external_eq_name {
+                Some(name) => format!("{name} Active"),
+                None => "Peace EQ Active".to_string(),
+            },
+            ApoMode::Bypass => "Bypassed (EQ Off)".to_string(),
+            ApoMode::Custom => format!("Custom {} Config", self.short_name),
+            ApoMode::NotInstalled => format!("{} Not Found", self.backend_name),
+        }
+    }
+}
+
+pub enum EqManager {
+    #[cfg(target_os = "macos")]
+    SoundSource(crate::soundsource::SoundSourceManager),
+    #[cfg(not(target_os = "macos"))]
+    EqualizerApo(ApoManager),
+}
+
+impl Default for EqManager {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::SoundSource(crate::soundsource::SoundSourceManager::default())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::EqualizerApo(ApoManager::default())
+        }
+    }
+}
+
+impl EqManager {
+    pub fn status(&self) -> ApoStatus {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.status(),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.status(),
+        }
+    }
+
+    pub fn apply_rune_eq_with_meta(
+        &self,
+        solution: &EqSolution,
+        profile_name: &str,
+        target_name: &str,
+        history_id: Option<&str>,
+        name: Option<&str>,
+        source_label: Option<&str>,
+    ) -> Result<String, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.apply_rune_eq_with_meta(
+                solution,
+                profile_name,
+                target_name,
+                history_id,
+                name,
+                source_label,
+            ),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.apply_rune_eq_with_meta(
+                solution,
+                profile_name,
+                target_name,
+                history_id,
+                name,
+                source_label,
+            ),
+        }
+    }
+
+    pub fn set_measurement_flat(&self) -> Result<String, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.set_measurement_flat(),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.set_measurement_flat(),
+        }
+    }
+
+    pub fn reactivate_rune_eq(&self) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.reactivate_rune_eq(),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.reactivate_rune_eq(),
+        }
+    }
+
+    pub fn set_bypass(&self, preamp_db: Option<f64>) -> Result<String, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.set_bypass(preamp_db),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.set_bypass(preamp_db),
+        }
+    }
+
+    pub fn restore_previous(&self) -> Result<String, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(m) => m.restore_previous(),
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(m) => m.restore_previous(),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(_) => "SoundSource",
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(_) => "Equalizer APO",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(_) => "SoundSource",
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(_) => "APO",
+        }
+    }
+
+    pub fn restore_label(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::SoundSource(_) => "Vorheriges SoundSource-EQ wiederherstellen",
+            #[cfg(not(target_os = "macos"))]
+            Self::EqualizerApo(_) => "Peace-EQ wiederherstellen",
+        }
+    }
 }
 
 pub struct ApoManager {
@@ -106,6 +251,9 @@ impl ApoManager {
                 peace_filter_count: 0,
                 active_rune_eq: None,
                 active_config_preview: String::new(),
+                backend_name: "Equalizer APO",
+                short_name: "APO",
+                external_eq_name: None,
             };
         }
 
@@ -173,6 +321,13 @@ impl ApoManager {
             peace_filter_count,
             active_rune_eq,
             active_config_preview: active_config.trim().to_string(),
+            backend_name: "Equalizer APO",
+            short_name: "APO",
+            external_eq_name: if mode == ApoMode::PeaceEq {
+                Some("Peace EQ".to_string())
+            } else {
+                None
+            },
         }
     }
 
