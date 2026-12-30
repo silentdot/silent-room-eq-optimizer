@@ -1,0 +1,16 @@
+[package]
+name = "silent-room-eq-optimizer"
+version = "0.1.0"
+edition = "2024"
+description = "Native GPU-rendered Room EQ measurement & Equalizer APO optimizer built with Rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69", default-features = false, features = ["chart"] }
+cpal = "0.15"
+rustfft = "6.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

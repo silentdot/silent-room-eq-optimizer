@@ -1,0 +1,6 @@
+/target/
+*.png
+/exports/
+/recordings/
+.DS_Store
+Thumbs.db
