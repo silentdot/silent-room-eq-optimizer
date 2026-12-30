@@ -1576,7 +1576,9 @@ impl AppState {
     }
 
     pub fn confirm_permanent(&mut self) {
-        self.apply_to_apo();
+        if self.apo_status.mode != ApoMode::RuneEq {
+            self.apply_to_apo();
+        }
         if self.apo_status.mode == ApoMode::RuneEq {
             self.confirmed_permanent = true;
             self.notice = Some(Notice::Success(format!(

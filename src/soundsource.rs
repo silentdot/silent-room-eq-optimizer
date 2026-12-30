@@ -16,10 +16,14 @@ pub const BACKUP_MODELS_FILENAME: &str = "Models.backup.before_rune.plist";
 pub const BACKUP_PRESETS_FILENAME: &str = "Presets.backup.before_rune.plist";
 pub const META_FILENAME: &str = "silent_room_eq_meta.txt";
 pub const LAST_SETTINGS_FILENAME: &str = "silent_room_eq_last.plist";
+pub const LIVE_CONFIG_FILENAME: &str = "silent_room_eq_live.txt";
 
 pub const HEADPHONE_EQ_DESCRIPTOR: &str = "com.rogueamoeba.Headphone EQ";
+pub const LIVE_AU_DESCRIPTOR: &str = "aufx.Slnt.sreq";
+pub const LIVE_AU_BUNDLE_NAME: &str = "SilentRoomEQ.component";
 pub const RUNE_PROFILE_UUID: &str = "511E47E0-500D-4E00-8000-511E47E00001";
 pub const RUNE_EFFECT_UUID: &str = "511E47E0-500D-4E00-8000-511E47E00002";
+pub const LIVE_AU_EFFECT_UUID: &str = "511E47E0-500D-4E00-8000-511E47E00003";
 
 pub const RUNE_EQ_NAME_PREFIX: &str = "Silent Room EQ";
 pub const RUNE_BYPASS_NAME: &str = "Silent Room EQ (Bypass)";
@@ -29,6 +33,7 @@ pub struct SoundSourceManager {
     pub data_dir: PathBuf,
     #[allow(dead_code)]
     pub manage_process: bool,
+    pub prefer_live_au: bool,
 }
 
 impl Default for SoundSourceManager {
@@ -36,6 +41,7 @@ impl Default for SoundSourceManager {
         Self {
             data_dir: default_data_dir(),
             manage_process: cfg!(target_os = "macos"),
+            prefer_live_au: cfg!(target_os = "macos"),
         }
     }
 }
@@ -115,6 +121,16 @@ impl SoundSourceManager {
         Self {
             data_dir: data_dir.into(),
             manage_process: false,
+            prefer_live_au: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn new_with_live_au(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            manage_process: false,
+            prefer_live_au: true,
         }
     }
 
@@ -140,6 +156,51 @@ impl SoundSourceManager {
 
     pub fn last_settings_path(&self) -> PathBuf {
         self.data_dir.join(LAST_SETTINGS_FILENAME)
+    }
+
+    pub fn live_config_path(&self) -> PathBuf {
+        self.data_dir.join(LIVE_CONFIG_FILENAME)
+    }
+
+    fn au_available(&self) -> bool {
+        if !self.prefer_live_au {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.manage_process {
+                // Unit test mode with prefer_live_au = true
+                return true;
+            }
+            ensure_live_au_component_installed()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+
+    fn is_live_au_attached_in_models(&self) -> bool {
+        let Ok(root) = Value::from_file(self.models_path()) else {
+            return false;
+        };
+        let Some(au_eff) = find_live_au_effect(&root) else {
+            return false;
+        };
+        let au_enabled = au_eff
+            .get("enabled")
+            .and_then(Value::as_boolean)
+            .unwrap_or(false);
+        if !au_enabled {
+            return false;
+        }
+        // Make sure Headphone EQ is not also enabled on top of the Live AU
+        if let Some(hpeq) = find_headphone_eq_effect(&root) {
+            if hpeq.get("enabled").and_then(Value::as_boolean).unwrap_or(false) {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_installed(&self) -> bool {
@@ -208,6 +269,81 @@ impl SoundSourceManager {
                 external_eq_name: None,
             };
         };
+
+        // Fast-path: Live SilentRoomEQ Audio Unit is attached & enabled in SoundSource!
+        if let Some(au_eff) = find_live_au_effect(&root) {
+            if au_eff.get("enabled").and_then(Value::as_boolean).unwrap_or(false) {
+                let live = LiveAuConfig::load(&self.live_config_path());
+                let (mode, active_rune_eq, preview) = if live.enabled && live.mode == "eq" {
+                    let sidecar = SidecarMeta::load(&self.meta_path());
+                    let display_name = sidecar
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| RUNE_EQ_NAME_PREFIX.to_string());
+                    let target_curve_str = sidecar.target_curve.clone();
+                    let target_curve = target_curve_str
+                        .as_deref()
+                        .and_then(parse_target_curve_label);
+                    let target_for_fp = target_curve_str.as_deref().unwrap_or("unknown");
+                    let fingerprint =
+                        compute_eq_fingerprint(target_for_fp, live.preamp_db, &live.bands);
+                    let filter_count = if live.bands.is_empty() {
+                        sidecar.filter_count.unwrap_or(0)
+                    } else {
+                        live.bands.len()
+                    };
+                    let metadata = ParsedApoMetadata {
+                        history_id: sidecar.history_id.clone(),
+                        name: Some(display_name.clone()),
+                        created_unix: None,
+                        source_label: sidecar.source_label.clone(),
+                        profile_name: Some("SoundSource (macOS Live AU)".into()),
+                        target_curve: target_curve_str,
+                        before_rms_db: None,
+                        after_rms_db: None,
+                        preamp_db: live.preamp_db,
+                        filters: live.bands,
+                        fingerprint: fingerprint.clone(),
+                    };
+                    let preview = format!(
+                        "{display_name} · Live AU · Preamp {:.1} dB",
+                        live.preamp_db
+                    );
+                    let info = ActiveRuneEqInfo {
+                        history_id: sidecar.history_id,
+                        name: display_name,
+                        target_curve,
+                        preamp_db: live.preamp_db,
+                        filter_count,
+                        fingerprint,
+                        metadata,
+                    };
+                    (ApoMode::RuneEq, Some(info), preview)
+                } else {
+                    let preview = if live.preamp_db < -0.05 && live.enabled {
+                        format!("Bypassed (Live AU · Auto-Gain {:.1} dB)", live.preamp_db)
+                    } else {
+                        "Bypassed (Live AU · 0.0 dB)".to_string()
+                    };
+                    (ApoMode::Bypass, None, preview)
+                };
+
+                return ApoStatus {
+                    config_dir: self.data_dir.clone(),
+                    installed: true,
+                    writable,
+                    mode,
+                    has_backup,
+                    has_peace: false,
+                    peace_filter_count: 0,
+                    active_rune_eq,
+                    active_config_preview: preview,
+                    backend_name: "SoundSource",
+                    short_name: "SoundSource",
+                    external_eq_name: None,
+                };
+            }
+        }
 
         let Some(effect) = find_headphone_eq_effect(&root) else {
             return ApoStatus {
@@ -356,6 +492,33 @@ impl SoundSourceManager {
             filter_count: Some(solution.filters.len()),
         };
 
+        if self.au_available() {
+            let live = LiveAuConfig {
+                mode: "eq".into(),
+                enabled: true,
+                preamp_db: solution.preamp_db,
+                bands: solution.filters.clone(),
+            };
+            self.write_meta(&sidecar)?;
+            write_plist_xml_atomic(
+                &self.last_settings_path(),
+                &Value::Dictionary(node_settings.clone()),
+            )?;
+            self.write_live_au_config(&live)?;
+
+            if !self.is_live_au_attached_in_models() {
+                self.with_soundsource_stopped(|| {
+                    self.upsert_preset_if_present(&node_settings)?;
+                    self.attach_live_au_in_models()
+                })?;
+            }
+
+            return Ok(format!(
+                "Aktiviert: {label} ({} Filter · Live in SoundSource)",
+                solution.filters.len()
+            ));
+        }
+
         self.with_soundsource_stopped(|| {
             self.write_meta(&sidecar)?;
             write_plist_xml_atomic(
@@ -378,6 +541,20 @@ impl SoundSourceManager {
         }
         self.ensure_backup()?;
 
+        if self.au_available() {
+            let live = LiveAuConfig {
+                mode: "flat".into(),
+                enabled: true,
+                preamp_db: 0.0,
+                bands: Vec::new(),
+            };
+            self.write_live_au_config(&live)?;
+            if !self.is_live_au_attached_in_models() {
+                self.with_soundsource_stopped(|| self.attach_live_au_in_models())?;
+            }
+            return Ok("SoundSource live auf Flat (0 dB) gesetzt für saubere Rohmessung…".into());
+        }
+
         let node_settings = build_node_settings(RUNE_FLAT_NAME, 0.0, &[]);
         self.with_soundsource_stopped(|| self.update_models_effect(true, &node_settings))?;
 
@@ -393,6 +570,25 @@ impl SoundSourceManager {
         let Some(node_settings) = settings else {
             return Ok(());
         };
+
+        if self.au_available() {
+            let bands = parse_bands_from_settings(&node_settings);
+            let preamp_db = node_settings
+                .get("preamp")
+                .and_then(value_as_f64)
+                .unwrap_or(0.0);
+            let live = LiveAuConfig {
+                mode: "eq".into(),
+                enabled: true,
+                preamp_db,
+                bands,
+            };
+            self.write_live_au_config(&live)?;
+            if !self.is_live_au_attached_in_models() {
+                self.with_soundsource_stopped(|| self.attach_live_au_in_models())?;
+            }
+            return Ok(());
+        }
 
         self.with_soundsource_stopped(|| self.update_models_effect(true, &node_settings))
     }
@@ -416,6 +612,20 @@ impl SoundSourceManager {
             ),
         };
 
+        if self.au_available() {
+            let live = LiveAuConfig {
+                mode: "bypass".into(),
+                enabled,
+                preamp_db: matched_preamp,
+                bands: Vec::new(),
+            };
+            self.write_live_au_config(&live)?;
+            if !self.is_live_au_attached_in_models() {
+                self.with_soundsource_stopped(|| self.attach_live_au_in_models())?;
+            }
+            return Ok(msg);
+        }
+
         let node_settings = build_node_settings(RUNE_BYPASS_NAME, matched_preamp, &[]);
         self.with_soundsource_stopped(|| self.update_models_effect(enabled, &node_settings))?;
 
@@ -432,6 +642,13 @@ impl SoundSourceManager {
         }
         let backup_presets = self.backup_presets_path();
 
+        let _ = self.write_live_au_config(&LiveAuConfig {
+            mode: "bypass".into(),
+            enabled: false,
+            preamp_db: 0.0,
+            bands: Vec::new(),
+        });
+
         self.with_soundsource_stopped(|| {
             let models_bytes = fs::read(&backup_models)
                 .map_err(|e| format!("Failed to read Models.plist backup: {e}"))?;
@@ -446,6 +663,86 @@ impl SoundSourceManager {
         })?;
 
         Ok("Vorheriges SoundSource-EQ wiederhergestellt".into())
+    }
+
+    fn write_live_au_config(&self, cfg: &LiveAuConfig) -> Result<(), String> {
+        write_file_atomic(&self.live_config_path(), cfg.format().as_bytes())
+    }
+
+    /// Attach SilentRoomEQ.component (aufx.Slnt.sreq) to SoundSource System Output
+    /// and disable any competing Headphone EQ effect (its profile stays backed up).
+    fn attach_live_au_in_models(&self) -> Result<(), String> {
+        let mut root = Value::from_file(self.models_path())
+            .map_err(|e| format!("Failed to parse {}: {e}", self.models_path().display()))?;
+
+        let root_dict = root
+            .as_dictionary_mut()
+            .ok_or_else(|| "Models.plist root is not a dictionary".to_string())?;
+        let models = root_dict
+            .get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "Models.plist missing 'models' array".to_string())?;
+
+        let model_idx = find_output_device_model_index(models)
+            .ok_or_else(|| "No SSOutputDeviceModelSource found in Models.plist".to_string())?;
+
+        let model_dict = models[model_idx]
+            .as_dictionary_mut()
+            .ok_or_else(|| "Output device model is not a dictionary".to_string())?;
+
+        if !model_dict.contains_key("effects") {
+            model_dict.insert("effects".into(), Value::Array(Vec::new()));
+        }
+        let effects = model_dict
+            .get_mut("effects")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "Output device model 'effects' is not an array".to_string())?;
+
+        // Disable Headphone EQ so it never double-EQs alongside our Live AU
+        for item in effects.iter_mut() {
+            if let Some(d) = item.as_dictionary_mut() {
+                if d.get("nodeDescriptor").and_then(Value::as_string) == Some(HEADPHONE_EQ_DESCRIPTOR)
+                    || d.get("type").and_then(Value::as_string) == Some("SSHeadphoneEQModel")
+                {
+                    d.insert("enabled".into(), Value::Boolean(false));
+                }
+            }
+        }
+
+        let existing_au_idx = effects.iter().position(|item| {
+            item.as_dictionary().is_some_and(|d| {
+                d.get("nodeDescriptor").and_then(Value::as_string) == Some(LIVE_AU_DESCRIPTOR)
+                    || d.get("uuid").and_then(Value::as_string) == Some(LIVE_AU_EFFECT_UUID)
+            })
+        });
+
+        if let Some(idx) = existing_au_idx {
+            let effect = effects[idx]
+                .as_dictionary_mut()
+                .ok_or_else(|| "Live AU effect is not a dictionary".to_string())?;
+            effect.insert("enabled".into(), Value::Boolean(true));
+            effect.insert("name".into(), Value::String(RUNE_EQ_NAME_PREFIX.into()));
+            effect.insert(
+                "nodeDescriptor".into(),
+                Value::String(LIVE_AU_DESCRIPTOR.into()),
+            );
+            effect.insert("type".into(), Value::String("SSAudioUnitEffectModel".into()));
+        } else {
+            let mut effect = Dictionary::new();
+            effect.insert("enabled".into(), Value::Boolean(true));
+            effect.insert("name".into(), Value::String(RUNE_EQ_NAME_PREFIX.into()));
+            effect.insert(
+                "nodeDescriptor".into(),
+                Value::String(LIVE_AU_DESCRIPTOR.into()),
+            );
+            effect.insert("nodeSettings".into(), Value::Dictionary(Dictionary::new()));
+            effect.insert("type".into(), Value::String("SSAudioUnitEffectModel".into()));
+            effect.insert("uuid".into(), Value::String(LIVE_AU_EFFECT_UUID.into()));
+            effect.insert("version".into(), Value::Integer(1.into()));
+            effects.push(Value::Dictionary(effect));
+        }
+
+        write_plist_xml_atomic(&self.models_path(), &root)
     }
 
     fn write_meta(&self, meta: &SidecarMeta) -> Result<(), String> {
@@ -637,22 +934,33 @@ fn is_soundsource_running() -> bool {
 fn quit_soundsource() {
     use std::time::{Duration, Instant};
 
-    let _ = std::process::Command::new("osascript")
+    let osa_ok = std::process::Command::new("osascript")
         .args(["-e", "tell application \"SoundSource\" to quit"])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
 
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(2000) {
-        if !is_soundsource_running() {
-            return;
+    if osa_ok {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            if !is_soundsource_running() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(80));
     }
 
     let _ = std::process::Command::new("pkill")
-        .args(["-x", "SoundSource"])
+        .args(["-TERM", "-x", "SoundSource"])
         .status();
-    std::thread::sleep(Duration::from_millis(200));
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1000) {
+        if !is_soundsource_running() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -660,6 +968,177 @@ fn relaunch_soundsource() {
     let _ = std::process::Command::new("open")
         .args(["-g", "-a", "SoundSource"])
         .status();
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_live_au_component_installed() -> bool {
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    let installed_dir = PathBuf::from(&home)
+        .join("Library/Audio/Plug-Ins/Components")
+        .join(LIVE_AU_BUNDLE_NAME);
+    let installed_bin = installed_dir.join("Contents/MacOS/SilentRoomEQ");
+
+    // Check bundled copy inside Silent Room EQ.app/Contents/Resources or repo target/au
+    let bundled_src = std::env::current_exe().ok().and_then(|exe| {
+        let exe_dir = exe.parent()?;
+        let in_app = exe_dir
+            .parent()
+            .map(|c| c.join("Resources").join(LIVE_AU_BUNDLE_NAME));
+        if let Some(ref p) = in_app {
+            if p.join("Contents/MacOS/SilentRoomEQ").is_file() {
+                return in_app;
+            }
+        }
+        let in_target = exe_dir
+            .parent()
+            .map(|t| t.join("au").join(LIVE_AU_BUNDLE_NAME));
+        if let Some(ref p) = in_target {
+            if p.join("Contents/MacOS/SilentRoomEQ").is_file() {
+                return in_target;
+            }
+        }
+        None
+    });
+
+    if let Some(src) = bundled_src {
+        let needs_copy = if !installed_bin.is_file() {
+            true
+        } else {
+            let src_m = fs::metadata(src.join("Contents/MacOS/SilentRoomEQ"))
+                .and_then(|m| m.modified())
+                .ok();
+            let dst_m = fs::metadata(&installed_bin).and_then(|m| m.modified()).ok();
+            matches!((src_m, dst_m), (Some(s), Some(d)) if s > d)
+        };
+        if needs_copy {
+            if let Some(parent) = installed_dir.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::remove_dir_all(&installed_dir);
+            let _ = std::process::Command::new("cp")
+                .args(["-R"])
+                .arg(&src)
+                .arg(&installed_dir)
+                .status();
+            let _ = std::process::Command::new("killall")
+                .args(["-9", "AudioComponentRegistrar"])
+                .status();
+        }
+    }
+
+    installed_bin.is_file()
+}
+
+#[derive(Debug, Default, Clone)]
+struct LiveAuConfig {
+    mode: String,
+    enabled: bool,
+    preamp_db: f64,
+    bands: Vec<BiquadFilter>,
+}
+
+impl LiveAuConfig {
+    fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut cfg = Self::default();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "mode" => cfg.mode = v.to_string(),
+                "enabled" => cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false"),
+                "preamp_db" => {
+                    if let Ok(p) = v.parse::<f64>() {
+                        cfg.preamp_db = p;
+                    }
+                }
+                "band" => {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if parts.len() >= 4 {
+                        let type_code = parts[0].trim().parse::<i64>().unwrap_or(2);
+                        let freq_hz = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+                        let gain_db = parts[2].trim().parse::<f64>().unwrap_or(0.0);
+                        let q = parts[3].trim().parse::<f64>().unwrap_or(1.0);
+                        let enabled = parts
+                            .get(4)
+                            .and_then(|s| s.trim().parse::<i32>().ok())
+                            .map(|n| n != 0)
+                            .unwrap_or(true);
+                        if freq_hz > 0.0 {
+                            let filter_type = match type_code {
+                                1 => FilterType::LowShelf,
+                                3 => FilterType::HighShelf,
+                                _ => FilterType::Peaking,
+                            };
+                            cfg.bands.push(BiquadFilter {
+                                enabled,
+                                filter_type,
+                                freq_hz,
+                                gain_db,
+                                q,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    fn format(&self) -> String {
+        let mut out = String::new();
+        let mode = if self.mode.is_empty() {
+            "bypass"
+        } else {
+            self.mode.as_str()
+        };
+        out.push_str(&format!("mode={mode}\n"));
+        out.push_str(&format!("enabled={}\n", if self.enabled { 1 } else { 0 }));
+        out.push_str(&format!("preamp_db={:.4}\n", self.preamp_db));
+        for b in &self.bands {
+            let tc = match b.filter_type {
+                FilterType::LowShelf => 1,
+                FilterType::Peaking => 2,
+                FilterType::HighShelf => 3,
+            };
+            out.push_str(&format!(
+                "band={},{:.3},{:.4},{:.4},{}\n",
+                tc,
+                b.freq_hz,
+                b.gain_db,
+                b.q,
+                if b.enabled { 1 } else { 0 }
+            ));
+        }
+        out
+    }
+}
+
+fn find_live_au_effect(root: &Value) -> Option<&Dictionary> {
+    let models = root.as_dictionary()?.get("models")?.as_array()?;
+    let idx = find_output_device_model_index(models)?;
+    let effects = models[idx].as_dictionary()?.get("effects")?.as_array()?;
+    effects.iter().find_map(|item| {
+        let d = item.as_dictionary()?;
+        if d.get("nodeDescriptor").and_then(Value::as_string) == Some(LIVE_AU_DESCRIPTOR)
+            || d.get("uuid").and_then(Value::as_string) == Some(LIVE_AU_EFFECT_UUID)
+        {
+            Some(d)
+        } else {
+            None
+        }
+    })
 }
 
 fn find_output_device_model_index(models: &[Value]) -> Option<usize> {
@@ -1037,6 +1516,87 @@ mod tests {
         assert_eq!(restored.mode, ApoMode::PeaceEq);
         assert_eq!(restored.external_eq_name.as_deref(), Some("room correct"));
         assert_eq!(restored.peace_filter_count, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_au_attaches_once_then_ab_switches_without_touching_models_plist() {
+        let dir = std::env::temp_dir().join("silent_room_eq_ss_live_au_test");
+        write_fixture_soundsource_dir(&dir, "room correct");
+
+        let mgr = SoundSourceManager::new_with_live_au(&dir);
+        let meas = simulate_room_measurement(None);
+        let smoothed = meas.raw_response.smoothed(SmoothingMode::Var);
+        let profile = DeviceProfile::soundsource_default();
+        let sol = optimize_eq(&smoothed, TargetCurve::HarmanRoom, &profile, 48_000.0);
+
+        // 1. First apply attaches aufx.Slnt.sreq and disables Headphone EQ
+        let msg = mgr
+            .apply_rune_eq_with_meta(
+                &sol,
+                &profile.name,
+                "Harman Room",
+                Some("id_live_1"),
+                Some("Harman · Live"),
+                Some("Kombi-Messung"),
+            )
+            .unwrap();
+        assert!(msg.contains("Live in SoundSource"));
+        assert!(mgr.is_live_au_attached_in_models());
+        assert_eq!(mgr.status().mode, ApoMode::RuneEq);
+        assert_eq!(
+            mgr.status().active_rune_eq.as_ref().unwrap().filter_count,
+            sol.filters.len()
+        );
+
+        let models_before = fs::read(mgr.models_path()).unwrap();
+        let mtime_before = fs::metadata(mgr.models_path()).unwrap().modified().unwrap();
+
+        // 2. A/B Bypass with Auto-Gain -> MUST NOT modify Models.plist!
+        mgr.set_bypass(Some(-3.9)).unwrap();
+        assert_eq!(mgr.status().mode, ApoMode::Bypass);
+        let live_bypass = LiveAuConfig::load(&mgr.live_config_path());
+        assert_eq!(live_bypass.mode, "bypass");
+        assert!(live_bypass.enabled);
+        assert!((live_bypass.preamp_db - (-3.9)).abs() < 1e-3);
+        assert!(live_bypass.bands.is_empty());
+
+        // 3. Re-apply Studio curve -> MUST NOT modify Models.plist!
+        let sol_studio = optimize_eq(&smoothed, TargetCurve::StudioHouse, &profile, 48_000.0);
+        mgr.apply_rune_eq_with_meta(
+            &sol_studio,
+            &profile.name,
+            "Studio House",
+            Some("id_live_1"),
+            Some("Studio · Live"),
+            Some("Kombi-Messung"),
+        )
+        .unwrap();
+        assert_eq!(mgr.status().mode, ApoMode::RuneEq);
+        assert_eq!(
+            mgr.status().active_rune_eq.as_ref().unwrap().target_curve,
+            Some(TargetCurve::StudioHouse)
+        );
+
+        // 4. Flat & Reactivate -> MUST NOT modify Models.plist!
+        mgr.set_measurement_flat().unwrap();
+        assert_eq!(mgr.status().mode, ApoMode::Bypass);
+        mgr.reactivate_rune_eq().unwrap();
+        assert_eq!(mgr.status().mode, ApoMode::RuneEq);
+
+        // Verify Models.plist was completely untouched after initial attach
+        assert_eq!(fs::read(mgr.models_path()).unwrap(), models_before);
+        assert_eq!(
+            fs::metadata(mgr.models_path()).unwrap().modified().unwrap(),
+            mtime_before
+        );
+
+        // 5. Restore brings back original "room correct" Headphone EQ
+        mgr.restore_previous().unwrap();
+        let restored = mgr.status();
+        assert_eq!(restored.mode, ApoMode::PeaceEq);
+        assert_eq!(restored.external_eq_name.as_deref(), Some("room correct"));
 
         let _ = fs::remove_dir_all(&dir);
     }

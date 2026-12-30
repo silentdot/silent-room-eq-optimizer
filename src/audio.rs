@@ -333,12 +333,13 @@ fn run_sweep_blocking(
         }
     };
 
-    // Ensure the system EQ backend has reloaded flat (0 dB) before playing sweep audio
-    // (SoundSource on macOS relaunches in the background, so give it a bit more settle time).
-    #[cfg(target_os = "macos")]
-    thread::sleep(Duration::from_millis(1200));
-    #[cfg(not(target_os = "macos"))]
-    thread::sleep(Duration::from_millis(250));
+    // Ensure the system EQ backend has settled on Flat (0 dB) before playing sweep audio
+    // (Live AU settles in ~15 ms; 250 ms covers both Live AU and Equalizer APO safely).
+    if wait_or_stop(Duration::from_millis(250), cancel) {
+        drop(out_stream);
+        drop(in_stream);
+        return Err("Measurement cancelled".into());
+    }
 
     in_stream
         .play()

@@ -1391,9 +1391,12 @@ fn build_step_review(s: &AppState, k: &Kit) -> El {
         .label("EQ An / Aus")
         .fit()
         .on_pick(|s: &mut AppState, idx, _| {
+            let currently_on = s.apo_status.mode == ApoMode::RuneEq;
             if idx == 0 {
-                s.bypass_apo();
-            } else {
+                if currently_on || s.apo_status.mode != ApoMode::Bypass {
+                    s.bypass_apo();
+                }
+            } else if !currently_on {
                 s.apply_to_apo();
             }
         })
@@ -1758,14 +1761,18 @@ fn build_step_history(s: &AppState, k: &Kit) -> El {
         .fit()
         .on_pick(|s: &mut AppState, idx, _| {
             if idx == 0 {
-                s.bypass_from_history();
-            } else if let Some(id) = s
-                .selected_history_id
-                .clone()
-                .or_else(|| s.active_history_id.clone())
-                .or_else(|| s.history_entries.first().map(|e| e.id.clone()))
-            {
-                s.select_and_try_measurement(&id);
+                if s.apo_status.mode != ApoMode::Bypass {
+                    s.bypass_from_history();
+                }
+            } else if s.apo_status.mode != ApoMode::RuneEq {
+                if let Some(id) = s
+                    .selected_history_id
+                    .clone()
+                    .or_else(|| s.active_history_id.clone())
+                    .or_else(|| s.history_entries.first().map(|e| e.id.clone()))
+                {
+                    s.select_and_try_measurement(&id);
+                }
             }
         })
         .build(k);

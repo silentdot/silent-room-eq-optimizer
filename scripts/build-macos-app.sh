@@ -7,7 +7,11 @@ APP_NAME="Silent Room EQ.app"
 APP_DIR="${REPO_ROOT}/target/${APP_NAME}"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 BIN_SRC="${REPO_ROOT}/target/release/${BIN_NAME}"
+
+# Build & install native SilentRoomEQ.component AU for instant zero-dropout A/B in SoundSource
+"${REPO_ROOT}/scripts/build-macos-au.sh"
 
 if [[ ! -f "${BIN_SRC}" || "${1:-}" == "--rebuild" ]]; then
   echo "Building release binary..."
@@ -15,9 +19,12 @@ if [[ ! -f "${BIN_SRC}" || "${1:-}" == "--rebuild" ]]; then
 fi
 
 rm -rf "${APP_DIR}"
-mkdir -p "${MACOS_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_SRC}" "${MACOS_DIR}/${BIN_NAME}"
 chmod +x "${MACOS_DIR}/${BIN_NAME}"
+
+# Bundle the Audio Unit inside Resources so the app can auto-install/update it on launch
+cp -R "${REPO_ROOT}/target/au/SilentRoomEQ.component" "${RESOURCES_DIR}/SilentRoomEQ.component"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
