@@ -1636,20 +1636,17 @@ pub fn build_settings_drawer(
                         sreq.ui_widgets.divider_h(mut v, "set_div_update")
 
                         v.col("set_update_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
-                            v.row("set_ver_row", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
-                                let vst = v.style(ui.Style {
-                                    font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
-                                    color: .Some(sreq.ui_theme.ink_muted())
-                                })
-                                v.text("set_ver_lbl", "Version v${sreq.updater.CURRENT_VERSION}", vst)
-                                v.spacer("set_ver_sp", .Fill, .Fixed { pt: 0.0_f32 })
-                                match s.update_status.clone() {
-                                    .Some(st_msg) => {
-                                        v.text("set_upd_st", st_msg, vst)
-                                    }
-                                    .None => {}
-                                }
+                            let vst = v.style(ui.Style {
+                                font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+                                color: .Some(sreq.ui_theme.ink_muted())
                             })
+                            v.text_box("set_ver_lbl", "Version v${sreq.updater.CURRENT_VERSION}", .Fill, .Hug, vst)
+                            match s.update_status.clone() {
+                                .Some(st_msg) => {
+                                    v.text_box("set_upd_st", st_msg, .Fill, .Hug, vst)
+                                }
+                                .None => {}
+                            }
                             match s.update_available.clone() {
                                 .Some(info) => {
                                     sreq.ui_widgets.button(

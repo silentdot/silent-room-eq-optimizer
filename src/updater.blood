@@ -184,10 +184,8 @@ priv fn temp_dir() -> str needs { std.sys.Env } {
     }
 }
 
-/// Query GitHub Releases for a newer version than `CURRENT_VERSION`.
-pub fn check_for_update() -> Result<Option<ReleaseInfo>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let tmp = std.path.join_in(std.path.host_flavor(), temp_dir(), "sreq_latest_release.json")
-    let args: Vec<str> = [
+priv fn fetch_latest_release_json(tmp: str) -> bool needs { std.sys.Process } {
+    let curl_args: Vec<str> = [
         "-fsSL",
         "--max-time", "8",
         "-H", "Accept: application/vnd.github+json",
@@ -195,7 +193,40 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, str> needs { std.sys.Pr
         "-o", tmp.clone(),
         LATEST_RELEASE_API_URL.clone(),
     ]
-    if !run_cmd_ok("curl", args) {
+    if run_cmd_ok("curl", curl_args) {
+        return true
+    }
+    // Fallback for private repos when GitHub CLI (`gh`) is authenticated locally
+    if std.os.target() is .Windows {
+        let ps_cmd = "gh api repos/${GITHUB_REPO}/releases/latest | Set-Content -Path '${tmp}' -Encoding UTF8"
+        let ps_args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd]
+        run_cmd_ok("powershell", ps_args)
+    } else {
+        let sh_args: Vec<str> = ["-c", "gh api repos/${GITHUB_REPO}/releases/latest > \"${tmp}\""]
+        run_cmd_ok("sh", sh_args)
+    }
+}
+
+priv fn download_release_asset(info: ReleaseInfo, dest_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let dl_args: Vec<str> = ["-fsSL", "--max-time", "120", "-o", dest_path.clone(), info.asset_url.clone()]
+    if run_cmd_ok("curl", dl_args) {
+        return true
+    }
+    // Fallback for private repos via `gh release download`
+    let gh_args: Vec<str> = [
+        "release", "download", info.tag.clone(),
+        "--repo", GITHUB_REPO.clone(),
+        "--pattern", info.asset_name.clone(),
+        "--output", dest_path.clone(),
+        "--clobber",
+    ]
+    run_cmd_ok("gh", gh_args)
+}
+
+/// Query GitHub Releases for a newer version than `CURRENT_VERSION`.
+pub fn check_for_update() -> Result<Option<ReleaseInfo>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let tmp = std.path.join_in(std.path.host_flavor(), temp_dir(), "sreq_latest_release.json")
+    if !fetch_latest_release_json(tmp.clone()) {
         return .Err("Update-Prüfung fehlgeschlagen (keine Verbindung zu GitHub).")
     }
     let json = try { std.sys.Fs.read_text(tmp.clone())? } catch { _ => return .Err("Release-Antwort konnte nicht gelesen werden.") }
@@ -223,8 +254,7 @@ pub fn download_and_install_update(info: ReleaseInfo) -> Result<str, str> needs 
 
     if std.os.target() is .MacOs {
         let zip_path = "/tmp/SilentRoomEQ_update.zip"
-        let dl_args: Vec<str> = ["-fsSL", "--max-time", "120", "-o", zip_path.clone(), info.asset_url.clone()]
-        if !run_cmd_ok("curl", dl_args) {
+        if !download_release_asset(info.clone(), zip_path.clone()) {
             return .Err("Download von ${info.tag} fehlgeschlagen.")
         }
         let script = "sleep 1; rm -rf \"/Applications/Silent Room EQ.app\"; ditto -x -k \"${zip_path}\" \"/Applications\"; rm -f \"${zip_path}\"; open \"/Applications/Silent Room EQ.app\""
@@ -235,8 +265,7 @@ pub fn download_and_install_update(info: ReleaseInfo) -> Result<str, str> needs 
         .Ok("Update ${info.tag} geladen — App wird neu gestartet…")
     } else {
         let dl_path = std.path.join_in(std.path.host_flavor(), temp_dir(), "SilentRoomEQ_update.exe")
-        let dl_args: Vec<str> = ["-fsSL", "--max-time", "120", "-o", dl_path.clone(), info.asset_url.clone()]
-        if !run_cmd_ok("curl", dl_args) {
+        if !download_release_asset(info.clone(), dl_path.clone()) {
             return .Err("Download von ${info.tag} fehlgeschlagen.")
         }
         let ps1_path = std.path.join_in(std.path.host_flavor(), temp_dir(), "sreq_apply_update.ps1")
