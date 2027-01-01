@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(feature = "tooling")),
+    windows_subsystem = "windows"
+)]
+
 mod apo;
 mod audio;
 mod calibration;

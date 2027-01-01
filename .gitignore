@@ -1,5 +1,6 @@
 /target/
 *.png
+!assets/icon.png
 /exports/
 /recordings/
 .DS_Store

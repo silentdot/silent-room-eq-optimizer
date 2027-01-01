@@ -9,18 +9,65 @@ use crate::eq::{BiquadFilter, DeviceProfile, EqSolution, TargetCurve, optimize_e
 
 pub const DEFAULT_RECORDINGS_DIR: &str = "recordings";
 
+fn has_measurement_csv(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.file_name()
+                .to_str()
+                .map(|n| n.starts_with("measurement_") && n.ends_with(".csv"))
+                .unwrap_or(false)
+    })
+}
+
 pub fn default_recordings_dir() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
     let local = PathBuf::from(DEFAULT_RECORDINGS_DIR);
-    if local.is_dir() {
-        return local;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("Library/Application Support/SilentRoomEQ/recordings");
+    candidates.push(local.clone());
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(parent) = dir else { break };
+            let candidate = parent.join(DEFAULT_RECORDINGS_DIR);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+            dir = parent.parent();
         }
     }
-    local
+
+    #[cfg(target_os = "windows")]
+    let app_data_dir = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| PathBuf::from(d).join("SilentRoomEQ").join(DEFAULT_RECORDINGS_DIR));
+
+    #[cfg(target_os = "macos")]
+    let app_data_dir = std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join("Library/Application Support/SilentRoomEQ/recordings"));
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let app_data_dir: Option<PathBuf> = None;
+
+    if let Some(ref d) = app_data_dir {
+        if !candidates.contains(d) {
+            candidates.push(d.clone());
+        }
+    }
+
+    // 1. Prefer a candidate directory that already contains saved measurements.
+    if let Some(found) = candidates.iter().find(|d| d.is_dir() && has_measurement_csv(d)) {
+        return found.clone();
+    }
+    // 2. Otherwise prefer an existing recordings directory (e.g. repo root or install dir).
+    if let Some(found) = candidates.iter().find(|d| d.is_dir()) {
+        return found.clone();
+    }
+    // 3. Fall back to the persistent per-user app data directory (created on first save).
+    app_data_dir.unwrap_or(local)
 }
 
 #[derive(Debug, Clone)]

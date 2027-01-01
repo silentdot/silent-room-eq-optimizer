@@ -1396,15 +1396,23 @@ impl AppState {
         ) else {
             return;
         };
-        if let Ok(entry) = self
+        match self
             .history_store
             .save_measurement(meas, mode_tag, &smoothed, sol)
         {
-            self.current_measurement_id = Some(entry.id.clone());
-            self.history_entries = self.history_store.load_all();
-            self.selected_history_id = Some(entry.id);
-            self.refresh_history_smoothed_cache();
-            self.bump_content_rev();
+            Ok(entry) => {
+                self.current_measurement_id = Some(entry.id.clone());
+                self.history_entries = self.history_store.load_all();
+                self.selected_history_id = Some(entry.id);
+                self.refresh_history_smoothed_cache();
+                self.bump_content_rev();
+            }
+            Err(err) => {
+                self.notice = Some(Notice::Error(format!(
+                    "Messung konnte nicht im Verlauf gespeichert werden: {err}"
+                )));
+                self.bump_content_rev();
+            }
         }
     }
 
