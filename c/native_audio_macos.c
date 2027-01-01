@@ -914,3 +914,19 @@ int64_t na_dialog_save_csv(const uint8_t *default_name, uint64_t default_name_le
              safe);
     return na_run_osascript_path(cmd, out, cap);
 }
+
+/* No-op stubs for Windows-only titlebar symbols referenced by main.blood. */
+uint64_t blood_win_hwnd_for_host(uint64_t host) {
+    (void)host;
+    return 0;
+}
+
+uint32_t blood_win_set_titlebar(uint64_t hwnd, float height_pt, uint32_t flags,
+                                const float *rects, uint32_t rect_count) {
+    (void)hwnd;
+    (void)height_pt;
+    (void)flags;
+    (void)rects;
+    (void)rect_count;
+    return 0;
+}
