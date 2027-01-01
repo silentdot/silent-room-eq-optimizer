@@ -9,6 +9,7 @@ Thumbs.db
 
 # Blood toolchain build artifacts
 .blood/
+/silent-room-eq-optimizer
 *.exe
 *.pdb
 *.ilk

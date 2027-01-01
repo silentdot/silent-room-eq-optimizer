@@ -165,7 +165,7 @@ priv fn is_route(m: sreq.ui_state.AudioEvent) -> Nothing {
 // ---------------------------------------------------------------------------
 
 test "initial_defaults_match_ui_rs" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_defaults_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_defaults_missing_apo"
@@ -264,7 +264,7 @@ test "initial_defaults_match_ui_rs" {
         assert s.profile.max_cut_db == -15.0
         assert s.profile.min_q == 0.5
         assert s.profile.max_q == 12.0
-        assert s.profile.name == "Equalizer APO (Windows)"
+        assert s.profile.name == sreq.eq.DeviceProfile.platform_default().name
         match s.solution {
             .Some(_) => { assert false }
             .None => {}
@@ -384,7 +384,7 @@ test "initial_defaults_match_ui_rs" {
 // ---------------------------------------------------------------------------
 
 test "demo_scene_loaders_step1_step2_step3_demo" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_scene_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_scene_missing_apo"
@@ -597,7 +597,7 @@ test "demo_scene_loaders_step1_step2_step3_demo" {
 // ---------------------------------------------------------------------------
 
 test "optimizer_settings_recompute_solution_cleanly" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_settings_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_settings_missing_apo"
@@ -764,7 +764,7 @@ test "optimizer_settings_recompute_solution_cleanly" {
 // ---------------------------------------------------------------------------
 
 test "full_measurement_flow_saves_history_and_switches_to_review" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_flow_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_flow_missing_apo"
@@ -1019,7 +1019,7 @@ test "full_measurement_flow_saves_history_and_switches_to_review" {
 // ---------------------------------------------------------------------------
 
 test "sweep_flow_cancel_and_failure" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_sweep_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_sweep_missing_apo"
@@ -1233,7 +1233,7 @@ test "sweep_flow_cancel_and_failure" {
 // ---------------------------------------------------------------------------
 
 test "level_check_flow_flat_and_restore_apo" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_level_rec"
         remove_tree_quiet(rec)
         let apo_dir = "test_tmp/ui_level_apo"
@@ -1384,7 +1384,7 @@ test "level_check_flow_flat_and_restore_apo" {
 // ---------------------------------------------------------------------------
 
 test "apo_apply_bypass_restore_and_master_eq_transitions" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_apo_rec"
         remove_tree_quiet(rec)
         let apo_dir = "test_tmp/ui_apo_dir"
@@ -1421,7 +1421,7 @@ test "apo_apply_bypass_restore_and_master_eq_transitions" {
         let rune_text: str = std.sys.Fs.read_text(path_join(apo_dir, "rune_room_eq.txt"))?
         assert rune_text.contains("# Name:           Kombi-Messung · Harman Room")
         assert rune_text.contains("# Source Mode:    Kombi-Messung")
-        assert rune_text.contains("# Device Profile: Equalizer APO (Windows)")
+        assert rune_text.contains("# Device Profile: ${s.profile.name}")
         assert rune_text.contains("# Target Curve:   Harman Room")
         assert rune_text.contains("Device: all")
         assert rune_text.contains("Channel: all")
@@ -1520,7 +1520,7 @@ test "apo_apply_bypass_restore_and_master_eq_transitions" {
 // ---------------------------------------------------------------------------
 
 test "history_management_active_apo_matching_and_delete" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_hist_rec"
         remove_tree_quiet(rec)
         let apo_dir = "test_tmp/ui_hist_apo"
@@ -1730,7 +1730,7 @@ test "history_management_active_apo_matching_and_delete" {
 // ---------------------------------------------------------------------------
 
 test "source_switching_and_filter_toggle" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_src_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_src_missing_apo"
@@ -1879,7 +1879,7 @@ test "source_switching_and_filter_toggle" {
 // ---------------------------------------------------------------------------
 
 test "dropdowns_settings_and_spl_dock" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_ui_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_ui_missing_apo"
@@ -2094,7 +2094,7 @@ test "dropdowns_settings_and_spl_dock" {
 // ---------------------------------------------------------------------------
 
 test "active_eq_summary_label_and_backend_modes" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_label_rec"
         remove_tree_quiet(rec)
 
@@ -2182,7 +2182,7 @@ test "active_eq_summary_label_and_backend_modes" {
 // ---------------------------------------------------------------------------
 
 test "export_config_and_reset_all" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_reset_rec"
         remove_tree_quiet(rec)
         let apo_dir = "test_tmp/ui_reset_apo"
@@ -2216,7 +2216,7 @@ test "export_config_and_reset_all" {
         assert std.sys.Fs.exists(export_path)?
         let export_text: str = std.sys.Fs.read_text(export_path)?
         assert export_text.contains("# Name:           Kombi-Messung · Harman Room")
-        assert export_text.contains("# Device Profile: Equalizer APO (Windows)")
+        assert export_text.contains("# Device Profile: ${s.profile.name}")
         assert export_text.contains("# Target Curve:   Harman Room")
         assert export_text.contains("Preamp: ")
         assert export_text.contains("Filter 1:")
@@ -2331,7 +2331,7 @@ test "export_config_and_reset_all" {
 // ---------------------------------------------------------------------------
 
 test "tab_navigation_skip_phase_and_add_zone_actions" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec = "test_tmp/ui_nav_rec"
         remove_tree_quiet(rec)
         let missing_apo = "test_tmp/ui_nav_missing_apo"
@@ -2465,7 +2465,7 @@ test "tab_navigation_skip_phase_and_add_zone_actions" {
 }
 
 test "export_and_import_measurement_with_target_curves" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let rec_src = "test_tmp/ui_exp_src"
         let rec_dst = "test_tmp/ui_exp_dst"
         let export_file = "test_tmp/exported_room_measurement.csv"

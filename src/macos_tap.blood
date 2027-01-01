@@ -1,0 +1,1045 @@
+namespace sreq.macos_tap
+
+// Port of src/macos_tap.rs — native macOS Core Audio Process Tap backend.
+// The native C++/ObjC++ engine lives in macos/tap/ProcessTapEngine.mm and is
+// wrapped by the `NativeProcessTap` extern service below.
+
+pub const LIVE_CONFIG_FILENAME: str = "silent_room_eq_tap_live.txt"
+pub const META_FILENAME: str = "silent_room_eq_tap_meta.txt"
+pub const LAST_EQ_FILENAME: str = "silent_room_eq_tap_last_eq.txt"
+pub const BACKUP_LIVE_FILENAME: str = "silent_room_eq_tap_backup.txt"
+
+pub const RUNE_EQ_NAME_PREFIX: str = "Silent Room EQ"
+pub const BACKEND_NAME: str = "Core Audio Process Tap"
+pub const SHORT_NAME: str = "Process Tap"
+pub const RESTORE_LABEL: str = "Vorheriges EQ wiederherstellen"
+pub const PERMISSION_HINT: str = "Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme"
+
+// ---------------------------------------------------------------------------
+// Native C ABI (implemented by macos/tap/ProcessTapEngine.mm)
+// ---------------------------------------------------------------------------
+
+extern service NativeProcessTap {
+    fn is_supported() -> i32 = "sreq_tap_is_supported"
+    fn create_handle() -> u64 = "sreq_tap_create_handle"
+    fn destroy_handle(h: u64) = "sreq_tap_destroy_handle"
+    fn start_handle(h: u64, uid: [u8], mut err: [u8]) -> i32 = "sreq_tap_start_handle"
+    fn stop_handle(h: u64) = "sreq_tap_stop_handle"
+    fn set_eq_slices(h: u64, bypassed: i32, preamp_db: f64,
+                     kinds: [i32], freqs: [f64], gains: [f64], qs: [f64],
+                     enableds: [i32]) = "sreq_tap_set_eq_slices"
+    fn status_running(h: u64) -> i32 = "sreq_tap_status_running"
+    fn status_sample_rate(h: u64) -> f64 = "sreq_tap_status_sample_rate"
+    fn status_frames(h: u64) -> u64 = "sreq_tap_status_frames"
+    fn status_peak_in(h: u64) -> f32 = "sreq_tap_status_peak_in"
+    fn status_peak_out(h: u64) -> f32 = "sreq_tap_status_peak_out"
+    fn status_device(h: u64, mut out: [u8]) -> i64 = "sreq_tap_status_device"
+    fn status_error(h: u64, mut out: [u8]) -> i64 = "sreq_tap_status_error"
+    fn live_handle() -> u64 = "sreq_tap_live_handle"
+    fn live_handle_existing() -> u64 = "sreq_tap_live_handle_existing"
+    fn dsp_self_test(mut out_bypass_db: f64, mut out_eq_db: f64) -> i32 = "sreq_tap_dsp_self_test"
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn tmp_path(path: str) -> str {
+    std.path.with_extension_in(std.path.host_flavor(), path, "tmp") ?? path.clone()
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let r: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let r: Option<i32> = try { .Some(std.num.parse_i32(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn check_split(line: str) -> Option<(str, str)> {
+    let r: Result<std.text.Pair, std.NotFound> = try std.text.split_once(line, "=")
+    match r {
+        .Ok(p) => .Some((p.before.clone(), p.after.clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p)
+    match r {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn parent_opt(p: str) -> Option<str> {
+    let r: Result<str, std.NotFound> = try std.path.parent_in(std.path.host_flavor(), p)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    res
+}
+
+priv fn write_file_atomic(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    match parent_opt(path.clone()) {
+        .Some(parent) => {
+            let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent.clone())
+            match mk {
+                .Ok(_) => {}
+                .Err(e) => return .Err("Failed to create ${parent}: ${e}"),
+            }
+        }
+        .None => {}
+    }
+    let tmp = tmp_path(path.clone())
+    let wres: Result<(), std.sys.IoError> = try std.sys.write_text(tmp.clone(), text.clone())
+    match wres {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to write temp file ${tmp}: ${e}"),
+    }
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp.clone(), path.clone())
+    match rn {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("Failed to rename ${tmp} -> ${path}: ${e}"),
+    }
+}
+
+priv fn format_sample_rate_khz(sample_rate: f64) -> str {
+    if sample_rate <= 0.0 {
+        return ""
+    }
+    let khz = sample_rate / 1000.0
+    if std.f64.abs(khz - std.f64.round(khz)) < 0.05_f64 {
+        let out = std.text.fmt_f64_fixed(khz, 0u64)
+        out.push(" kHz")
+        out
+    } else {
+        let out = std.text.fmt_f64_fixed(khz, 1u64)
+        out.push(" kHz")
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar metadata (silent_room_eq_tap_meta.txt)
+// ---------------------------------------------------------------------------
+
+priv struct TapSidecarMeta {
+    history_id: Option<str> = .None
+    target_curve: Option<str> = .None
+    name: Option<str> = .None
+    source_label: Option<str> = .None
+    preamp_db: Option<f64> = .None
+    filter_count: Option<u64> = .None
+    fingerprint: Option<str> = .None
+}
+
+priv fn TapSidecarMeta.load(path: str) -> TapSidecarMeta needs { std.sys.Fs } {
+    let meta = TapSidecarMeta {}
+    let text_opt = read_text_opt(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return meta
+    }
+    for line in text.lines() {
+        match check_split(line.clone()) {
+            .Some(pair) => {
+                let (k, vraw) = pair
+                let v = std.text.trim(vraw)
+                if !v.is_empty() {
+                    let kt = std.text.trim(k)
+                    if kt == "history_id" {
+                        meta.history_id = .Some(v.clone())
+                    } else if kt == "target_curve" {
+                        meta.target_curve = .Some(v.clone())
+                    } else if kt == "name" {
+                        meta.name = .Some(v.clone())
+                    } else if kt == "source_label" {
+                        meta.source_label = .Some(v.clone())
+                    } else if kt == "preamp_db" {
+                        meta.preamp_db = parse_f64_opt(v)
+                    } else if kt == "filter_count" {
+                        meta.filter_count = parse_u64_opt(v)
+                    } else if kt == "fingerprint" {
+                        meta.fingerprint = .Some(v.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    meta
+}
+
+priv fn TapSidecarMeta.format(m: TapSidecarMeta) -> str {
+    let out = ""
+    match m.history_id.clone() {
+        .Some(v) => {
+            out.push("history_id=")
+            out.push(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.target_curve.clone() {
+        .Some(v) => {
+            out.push("target_curve=")
+            out.push(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.name.clone() {
+        .Some(v) => {
+            out.push("name=")
+            out.push(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.source_label.clone() {
+        .Some(v) => {
+            out.push("source_label=")
+            out.push(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.preamp_db {
+        .Some(v) => {
+            out.push("preamp_db=")
+            out.push(std.text.fmt_f64_fixed(v, 2u64))
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.filter_count {
+        .Some(v) => {
+            out.push("filter_count=")
+            out.push_u64(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.fingerprint.clone() {
+        .Some(v) => {
+            out.push("fingerprint=")
+            out.push(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live Process Tap config (silent_room_eq_tap_live.txt)
+//   mode=<eq|flat|bypass>
+//   enabled=<1|0>
+//   preamp_db=<:.4>
+//   band=<type 1|2|3>,<freq:.3>,<gain:.4>,<q:.4>,<enabled 0|1>
+// ---------------------------------------------------------------------------
+
+priv struct TapLiveConfig {
+    mode: str = ""
+    enabled: bool = false
+    preamp_db: f64 = 0.0
+    bands: Vec<sreq.eq.BiquadFilter> = []
+}
+
+priv fn TapLiveConfig.load(path: str) -> TapLiveConfig needs { std.sys.Fs } {
+    let text_opt = read_text_opt(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return TapLiveConfig {}
+    }
+    TapLiveConfig.parse(text)
+}
+
+priv fn TapLiveConfig.parse(text: str) -> TapLiveConfig {
+    let cfg = TapLiveConfig {}
+    for raw in text.lines() {
+        let line = std.text.trim(raw)
+        if !line.is_empty() && !line.starts_with("#") {
+            match check_split(line.clone()) {
+                .Some(pair) => {
+                    let (k, vraw) = pair
+                    let key = std.text.trim(k)
+                    let v = std.text.trim(vraw)
+                    if key == "mode" {
+                        cfg.mode = v.clone()
+                    } else if key == "enabled" {
+                        cfg.enabled = (v != "0") && !std.text.eq_ignore_ascii_case(v, "false")
+                    } else if key == "preamp_db" {
+                        match parse_f64_opt(v) {
+                            .Some(p) => { cfg.preamp_db = p }
+                            .None => {}
+                        }
+                    } else if key == "band" {
+                        let parts = std.text.split(v, ",")
+                        if parts.len() >= 4u64 {
+                            let type_code: i64 = parse_i64_opt(std.text.trim(parts[0].clone())) ?? 2i64
+                            let freq_hz: f64 = parse_f64_opt(std.text.trim(parts[1].clone())) ?? 0.0_f64
+                            let gain_db: f64 = parse_f64_opt(std.text.trim(parts[2].clone())) ?? 0.0_f64
+                            let q: f64 = parse_f64_opt(std.text.trim(parts[3].clone())) ?? 1.0_f64
+                            let en = true
+                            if parts.len() >= 5u64 {
+                                match parse_i32_opt(std.text.trim(parts[4].clone())) {
+                                    .Some(n) => { en = n != 0i32 }
+                                    .None => {}
+                                }
+                            }
+                            if freq_hz > 0.0_f64 {
+                                let ft: sreq.eq.FilterType = if type_code == 1i64 {
+                                    .LowShelf
+                                } else if type_code == 3i64 {
+                                    .HighShelf
+                                } else {
+                                    .Peaking
+                                }
+                                cfg.bands.push(sreq.eq.BiquadFilter {
+                                    enabled: en
+                                    filter_type: ft
+                                    freq_hz: freq_hz
+                                    gain_db: gain_db
+                                    q: q
+                                })
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    cfg
+}
+
+priv fn TapLiveConfig.format(cfg: TapLiveConfig) -> str {
+    let out = ""
+    let mode: str = if cfg.mode.is_empty() { "bypass".clone() } else { cfg.mode.clone() }
+    out.push("mode=")
+    out.push(mode)
+    out.push("\n")
+    out.push("enabled=")
+    if cfg.enabled {
+        out.push("1")
+    } else {
+        out.push("0")
+    }
+    out.push("\n")
+    out.push("preamp_db=")
+    out.push(std.text.fmt_f64_fixed(cfg.preamp_db, 4u64))
+    out.push("\n")
+    for b in cfg.bands {
+        let tc: i64 = match b.filter_type {
+            .LowShelf => 1i64
+            .Peaking => 2i64
+            .HighShelf => 3i64
+        }
+        out.push("band=")
+        out.push_i64(tc)
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(b.freq_hz, 3u64))
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(b.gain_db, 4u64))
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(b.q, 4u64))
+        out.push(",")
+        if b.enabled {
+            out.push("1")
+        } else {
+            out.push("0")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn TapLiveConfig.is_active_eq(cfg: TapLiveConfig) -> bool {
+    cfg.mode == "eq" && cfg.enabled
+}
+
+priv fn TapLiveConfig.is_bypass_preamp_only(cfg: TapLiveConfig) -> bool {
+    cfg.mode == "bypass" && cfg.enabled && cfg.preamp_db < -0.05_f64
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry snapshot
+// ---------------------------------------------------------------------------
+
+pub struct TapTelemetry {
+    pub supported: bool
+    pub running: bool
+    pub sample_rate: f64
+    pub frames_processed: u64
+    pub peak_in: f32
+    pub peak_out: f32
+    pub device_name: str
+    pub last_error: str
+}
+
+pub fn TapTelemetry.empty(supported: bool) -> TapTelemetry {
+    TapTelemetry {
+        supported: supported
+        running: false
+        sample_rate: 0.0
+        frames_processed: 0u64
+        peak_in: 0.0_f32
+        peak_out: 0.0_f32
+        device_name: ""
+        last_error: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFI helpers
+// ---------------------------------------------------------------------------
+
+priv fn ffi_supported() -> bool needs { NativeProcessTap } {
+    NativeProcessTap.is_supported() != 0i32
+}
+
+priv fn cstr_from_bytes(buf: std.bytes.Bytes, cap: u64) -> str {
+    let n = 0u64
+    while n < cap {
+        if buf.byte(n) == 0u8 {
+            break
+        }
+        n += 1u64
+    }
+    if n == 0u64 {
+        return ""
+    }
+    buf.to_str_range(0, n) ?? ""
+}
+
+priv fn read_status_device(h: u64) -> str needs { NativeProcessTap } {
+    let cap = 256u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let n = NativeProcessTap.status_device(h, mut sl)
+    if n <= 0i64 {
+        return ""
+    }
+    buf.to_str_range(0, n.to_u64()) ?? ""
+}
+
+priv fn read_status_error(h: u64) -> str needs { NativeProcessTap } {
+    let cap = 512u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let n = NativeProcessTap.status_error(h, mut sl)
+    if n <= 0i64 {
+        return ""
+    }
+    buf.to_str_range(0, n.to_u64()) ?? ""
+}
+
+priv fn push_live_config_to_handle(handle: u64, cfg: TapLiveConfig) needs { NativeProcessTap } {
+    let eq_active = cfg.is_active_eq()
+    let preamp_only = cfg.is_bypass_preamp_only()
+    let bypassed: i32 = if !(eq_active || preamp_only) { 1i32 } else { 0i32 }
+    let preamp_db: f64 = if eq_active || preamp_only { cfg.preamp_db } else { 0.0_f64 }
+
+    let kinds: Vec<i32> = Vec.new()
+    let freqs: Vec<f64> = Vec.new()
+    let gains: Vec<f64> = Vec.new()
+    let qs: Vec<f64> = Vec.new()
+    let enableds: Vec<i32> = Vec.new()
+    if eq_active {
+        for b in cfg.bands {
+            let kind: i32 = match b.filter_type {
+                .LowShelf => 1i32
+                .Peaking => 2i32
+                .HighShelf => 3i32
+            }
+            kinds.push(kind)
+            freqs.push(b.freq_hz)
+            gains.push(b.gain_db)
+            qs.push(b.q)
+            if b.enabled {
+                enableds.push(1i32)
+            } else {
+                enableds.push(0i32)
+            }
+        }
+    }
+    NativeProcessTap.set_eq_slices(
+        handle,
+        bypassed,
+        preamp_db,
+        kinds.view_of(),
+        freqs.view_of(),
+        gains.view_of(),
+        qs.view_of(),
+        enableds.view_of(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// MacosTapManager
+// ---------------------------------------------------------------------------
+
+pub struct MacosTapManager {
+    pub data_dir: str
+    pub manage_engine: bool
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => join_path(home, "Library/Application Support/SilentRoomEQ")
+        .None => "SilentRoomEQ".clone()
+    }
+}
+
+/// File-only manager (does not start or touch the native audio engine).
+pub fn MacosTapManager.new(data_dir: str) -> MacosTapManager {
+    MacosTapManager {
+        data_dir: data_dir.clone()
+        manage_engine: false
+    }
+}
+
+/// Full manager that also drives the native Process Tap audio engine.
+pub fn MacosTapManager.new_with_engine(data_dir: str) -> MacosTapManager {
+    MacosTapManager {
+        data_dir: data_dir.clone()
+        manage_engine: true
+    }
+}
+
+pub fn MacosTapManager.default() -> MacosTapManager needs { std.sys.Env } {
+    MacosTapManager.new_with_engine(default_data_dir())
+}
+
+pub fn MacosTapManager.live_config_path(m: MacosTapManager) -> str {
+    join_path(m.data_dir.clone(), LIVE_CONFIG_FILENAME)
+}
+
+pub fn MacosTapManager.meta_path(m: MacosTapManager) -> str {
+    join_path(m.data_dir.clone(), META_FILENAME)
+}
+
+pub fn MacosTapManager.last_eq_path(m: MacosTapManager) -> str {
+    join_path(m.data_dir.clone(), LAST_EQ_FILENAME)
+}
+
+pub fn MacosTapManager.backup_live_path(m: MacosTapManager) -> str {
+    join_path(m.data_dir.clone(), BACKUP_LIVE_FILENAME)
+}
+
+pub fn MacosTapManager.is_supported() -> bool needs { NativeProcessTap } {
+    ffi_supported()
+}
+
+pub fn MacosTapManager.backend_name(_m: MacosTapManager) -> str {
+    BACKEND_NAME.clone()
+}
+
+pub fn MacosTapManager.short_name(_m: MacosTapManager) -> str {
+    SHORT_NAME.clone()
+}
+
+pub fn MacosTapManager.restore_label(_m: MacosTapManager) -> str {
+    RESTORE_LABEL.clone()
+}
+
+pub fn MacosTapManager.start(m: MacosTapManager) -> Result<(), str> needs { std.sys.Fs, NativeProcessTap } {
+    if !m.manage_engine {
+        return .Err("Process Tap manager is file-only")
+    }
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    let handle = NativeProcessTap.live_handle()
+    if handle == 0u64 {
+        return .Err("Failed to create Core Audio Process Tap engine")
+    }
+    let live = TapLiveConfig.load(m.live_config_path())
+    push_live_config_to_handle(handle, live)
+
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let err_sl = err_buf.slice_mut(0, 256u64)
+    let rc = NativeProcessTap.start_handle(handle, "", mut err_sl)
+    if rc != 0i32 {
+        let msg = cstr_from_bytes(err_buf, 256u64)
+        let trimmed = std.text.trim(msg)
+        if trimmed.is_empty() {
+            return .Err("Failed to start Process Tap engine")
+        }
+        return .Err(trimmed)
+    }
+    .Ok(())
+}
+
+pub fn MacosTapManager.ensure_started_if_active(m: MacosTapManager) -> Result<(), str> needs { std.sys.Fs, NativeProcessTap } {
+    if !m.manage_engine {
+        return .Ok(())
+    }
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    let live = TapLiveConfig.load(m.live_config_path())
+    let needs_engine = live.is_active_eq() || live.is_bypass_preamp_only()
+    if !needs_engine {
+        m.update_existing_engine_handle(live)
+        return .Ok(())
+    }
+    if m.is_running() {
+        m.update_existing_engine_handle(live)
+        return .Ok(())
+    }
+    m.start()
+}
+
+pub fn MacosTapManager.stop(m: MacosTapManager) needs { NativeProcessTap } {
+    if !m.manage_engine {
+        return
+    }
+    let handle = NativeProcessTap.live_handle_existing()
+    if handle != 0u64 {
+        NativeProcessTap.stop_handle(handle)
+    }
+}
+
+pub fn MacosTapManager.is_running(m: MacosTapManager) -> bool needs { NativeProcessTap } {
+    if !m.manage_engine {
+        return false
+    }
+    let handle = NativeProcessTap.live_handle_existing()
+    if handle == 0u64 {
+        return false
+    }
+    NativeProcessTap.status_running(handle) != 0i32
+}
+
+pub fn MacosTapManager.telemetry(m: MacosTapManager) -> TapTelemetry needs { NativeProcessTap } {
+    if m.manage_engine {
+        let handle = NativeProcessTap.live_handle_existing()
+        if handle != 0u64 {
+            return TapTelemetry {
+                supported: true
+                running: NativeProcessTap.status_running(handle) != 0i32
+                sample_rate: NativeProcessTap.status_sample_rate(handle)
+                frames_processed: NativeProcessTap.status_frames(handle)
+                peak_in: NativeProcessTap.status_peak_in(handle)
+                peak_out: NativeProcessTap.status_peak_out(handle)
+                device_name: read_status_device(handle)
+                last_error: read_status_error(handle)
+            }
+        }
+    }
+    TapTelemetry.empty(ffi_supported())
+}
+
+/// Push `cfg` to an already-created engine handle (does not start a stopped engine).
+priv fn MacosTapManager.update_existing_engine_handle(m: MacosTapManager, cfg: TapLiveConfig) needs { NativeProcessTap } {
+    if !m.manage_engine {
+        return
+    }
+    let handle = NativeProcessTap.live_handle_existing()
+    if handle != 0u64 {
+        push_live_config_to_handle(handle, cfg)
+    }
+}
+
+priv fn MacosTapManager.ensure_backup(m: MacosTapManager) -> Result<(), str> needs { std.sys.Fs } {
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(m.data_dir.clone())
+    match mk {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to create ${m.data_dir}: ${e}"),
+    }
+    let backup = m.backup_live_path()
+    if path_exists(backup.clone()) {
+        return .Ok(())
+    }
+    let live_path = m.live_config_path()
+    if is_file(live_path.clone()) {
+        match read_text_opt(live_path.clone()) {
+            .Some(text) => {
+                match write_file_atomic(backup.clone(), text) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .None => return .Err("Failed to read ${live_path}"),
+        }
+    } else {
+        let default_cfg = TapLiveConfig {
+            mode: "bypass".clone()
+            enabled: false
+            preamp_db: 0.0
+            bands: []
+        }
+        match write_file_atomic(backup.clone(), TapLiveConfig.format(default_cfg)) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+priv fn MacosTapManager.write_live_config(m: MacosTapManager, cfg: TapLiveConfig) -> Result<(), str> needs { std.sys.Fs } {
+    write_file_atomic(m.live_config_path(), TapLiveConfig.format(cfg))
+}
+
+priv fn MacosTapManager.write_meta(m: MacosTapManager, meta: TapSidecarMeta) -> Result<(), str> needs { std.sys.Fs } {
+    write_file_atomic(m.meta_path(), TapSidecarMeta.format(meta))
+}
+
+priv fn MacosTapManager.write_last_eq(m: MacosTapManager, cfg: TapLiveConfig) -> Result<(), str> needs { std.sys.Fs } {
+    write_file_atomic(m.last_eq_path(), TapLiveConfig.format(cfg))
+}
+
+pub fn MacosTapManager.status(m: MacosTapManager) -> sreq.apo.ApoStatus
+    needs { std.sys.Fs, NativeProcessTap }
+{
+    let installed = ffi_supported()
+    if !installed {
+        return sreq.apo.ApoStatus {
+            config_dir: m.data_dir.clone()
+            installed: false
+            writable: false
+            mode: .NotInstalled
+            has_backup: false
+            has_peace: false
+            peace_filter_count: 0u64
+            active_rune_eq: .None
+            active_config_preview: ""
+            backend_name: BACKEND_NAME.clone()
+            short_name: SHORT_NAME.clone()
+            external_eq_name: .None
+            preamp_db: 0.0
+            status_detail: .Some("Erfordert macOS 14.2 oder neuer".clone())
+        }
+    }
+
+    let telemetry = m.telemetry()
+    let err_trim = std.text.trim(telemetry.last_error.clone())
+    let has_start_error = !err_trim.is_empty()
+    let writable = ffi_supported()
+    let status_detail = if telemetry.running {
+        let dev_raw = std.text.trim(telemetry.device_name.clone())
+        let dev = if dev_raw.is_empty() { "Audio-Ausgang".clone() } else { dev_raw }
+        let sr = format_sample_rate_khz(telemetry.sample_rate)
+        let base = if sr.is_empty() { dev } else { "${dev} · ${sr}" }
+        if has_start_error {
+            "${base} · Hinweis: ${err_trim}"
+        } else {
+            base
+        }
+    } else if has_start_error {
+        "Startfehler: ${err_trim} · Berechtigung prüfen: ${PERMISSION_HINT}"
+    } else {
+        "Bereit · Berechtigung: ${PERMISSION_HINT}"
+    }
+    let has_backup = is_file(m.backup_live_path())
+    let live = TapLiveConfig.load(m.live_config_path())
+    let sidecar = TapSidecarMeta.load(m.meta_path())
+
+    let mode: sreq.apo.ApoMode = .Bypass
+    let active_rune_eq: Option<sreq.apo.ActiveRuneEqInfo> = .None
+    let preview = ""
+    if live.is_active_eq() {
+        let display_name: str = match sidecar.name.clone() {
+            .Some(n) => n
+            .None => RUNE_EQ_NAME_PREFIX.clone()
+        }
+        let target_curve_str: Option<str> = sidecar.target_curve.clone()
+        let target_curve: Option<sreq.eq.TargetCurve> = match target_curve_str.clone() {
+            .Some(tc) => sreq.history.parse_target_curve_label(tc)
+            .None => .None
+        }
+        let target_for_fp: str = match target_curve_str.clone() {
+            .Some(tc) => tc
+            .None => "unknown".clone()
+        }
+        let computed_fingerprint = sreq.history.compute_eq_fingerprint(
+            target_for_fp,
+            live.preamp_db,
+            live.bands.clone(),
+        )
+        let fingerprint: str = if live.bands.len() == 0u64 {
+            match sidecar.fingerprint.clone() {
+                .Some(f) => f
+                .None => computed_fingerprint
+            }
+        } else {
+            computed_fingerprint
+        }
+        let filter_count: u64 = if live.bands.len() == 0u64 {
+            sidecar.filter_count ?? 0u64
+        } else {
+            live.bands.len()
+        }
+        let metadata = sreq.history.ParsedApoMetadata {
+            history_id: sidecar.history_id.clone()
+            name: .Some(display_name.clone())
+            created_unix: .None
+            source_label: sidecar.source_label.clone()
+            profile_name: .Some("Process Tap (macOS)".clone())
+            target_curve: target_curve_str.clone()
+            before_rms_db: .None
+            after_rms_db: .None
+            preamp_db: live.preamp_db
+            filters: live.bands.clone()
+            fingerprint: fingerprint.clone()
+        }
+        let preamp_s = std.text.fmt_f64_fixed(live.preamp_db, 1u64)
+        preview = "${display_name} · Process Tap · Preamp ${preamp_s} dB"
+        let info = sreq.apo.ActiveRuneEqInfo {
+            history_id: sidecar.history_id.clone()
+            name: display_name.clone()
+            target_curve: target_curve
+            preamp_db: live.preamp_db
+            filter_count: filter_count
+            fingerprint: fingerprint
+            metadata: metadata
+        }
+        mode = .RuneEq
+        active_rune_eq = .Some(info)
+    } else {
+        if live.mode == "flat" {
+            preview = "Flat (0 dB) für Messung · Process Tap".clone()
+        } else if live.mode == "bypass" && live.enabled && live.preamp_db < -0.05_f64 {
+            let preamp_s = std.text.fmt_f64_fixed(live.preamp_db, 1u64)
+            preview = "Bypassed (Process Tap · Auto-Gain ${preamp_s} dB)"
+        } else {
+            preview = "Bypassed (Process Tap · 0.0 dB)".clone()
+        }
+        mode = .Bypass
+        active_rune_eq = .None
+    }
+
+    sreq.apo.ApoStatus {
+        config_dir: m.data_dir.clone()
+        installed: true
+        writable: writable
+        mode: mode
+        has_backup: has_backup
+        has_peace: false
+        peace_filter_count: 0u64
+        active_rune_eq: active_rune_eq
+        active_config_preview: preview
+        backend_name: BACKEND_NAME.clone()
+        short_name: SHORT_NAME.clone()
+        external_eq_name: .None
+        preamp_db: live.preamp_db
+        status_detail: .Some(status_detail)
+    }
+}
+
+pub fn MacosTapManager.apply_rune_eq_with_meta(
+    m: MacosTapManager,
+    solution: sreq.eq.EqSolution,
+    _profile_name: str,
+    target_name: str,
+    history_id: Option<str>,
+    name: Option<str>,
+    source_label: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, NativeProcessTap } {
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let label: str = match name.clone() {
+        .Some(n) => n
+        .None => target_name.clone()
+    }
+    let live = TapLiveConfig {
+        mode: "eq".clone()
+        enabled: true
+        preamp_db: solution.preamp_db
+        bands: solution.filters.clone()
+    }
+    let fingerprint = sreq.history.compute_eq_fingerprint(
+        target_name.clone(),
+        solution.preamp_db,
+        solution.filters.clone(),
+    )
+    let sidecar = TapSidecarMeta {
+        history_id: history_id.clone()
+        target_curve: .Some(target_name.clone())
+        name: .Some(label.clone())
+        source_label: source_label.clone()
+        preamp_db: .Some(solution.preamp_db)
+        filter_count: .Some(solution.filters.len())
+        fingerprint: .Some(fingerprint)
+    }
+
+    match m.write_meta(sidecar) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match m.write_last_eq(live.clone()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match m.write_live_config(live) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match m.ensure_started_if_active() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let n = solution.filters.len()
+    .Ok("Aktiviert: ${label} (${n} Filter · Process Tap)")
+}
+
+pub fn MacosTapManager.set_measurement_flat(m: MacosTapManager) -> Result<str, str>
+    needs { std.sys.Fs, NativeProcessTap }
+{
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let live = TapLiveConfig {
+        mode: "flat".clone()
+        enabled: true
+        preamp_db: 0.0
+        bands: []
+    }
+    match m.write_live_config(live) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match m.ensure_started_if_active() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    .Ok("Process Tap temporär auf Flat (0 dB) gesetzt für saubere Rohmessung…")
+}
+
+pub fn MacosTapManager.reactivate_rune_eq(m: MacosTapManager) -> Result<(), str>
+    needs { std.sys.Fs, NativeProcessTap }
+{
+    if !ffi_supported() {
+        return .Ok(())
+    }
+    let last_path = m.last_eq_path()
+    if !is_file(last_path.clone()) {
+        return .Ok(())
+    }
+    let live = TapLiveConfig.load(last_path)
+    if !live.is_active_eq() {
+        return .Ok(())
+    }
+    match m.write_live_config(live) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    m.ensure_started_if_active()
+}
+
+pub fn MacosTapManager.set_bypass(m: MacosTapManager, preamp_db: Option<f64>) -> Result<str, str>
+    needs { std.sys.Fs, NativeProcessTap }
+{
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let enabled = false
+    let matched_preamp = 0.0
+    let msg = ""
+    match preamp_db {
+        .Some(db) if db < -0.05_f64 => {
+            enabled = true
+            matched_preamp = db
+            let db_s = std.text.fmt_f64_fixed(db, 1u64)
+            msg = "Bypassed (Auto-Gain matched at ${db_s} dB)"
+        }
+        _ => {
+            enabled = false
+            matched_preamp = 0.0
+            msg = "Process Tap bypassed (all filters off, 0.0 dB)".clone()
+        }
+    }
+    let live = TapLiveConfig {
+        mode: "bypass".clone()
+        enabled: enabled
+        preamp_db: matched_preamp
+        bands: []
+    }
+    match m.write_live_config(live) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match m.ensure_started_if_active() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    .Ok(msg)
+}
+
+pub fn MacosTapManager.restore_previous(m: MacosTapManager) -> Result<str, str>
+    needs { std.sys.Fs, NativeProcessTap }
+{
+    if !ffi_supported() {
+        return .Err("Core Audio Process Taps require macOS 14.2 or newer")
+    }
+    let backup = m.backup_live_path()
+    if !is_file(backup.clone()) {
+        return .Err("No Process Tap EQ backup found to restore")
+    }
+    let text = match read_text_opt(backup.clone()) {
+        .Some(t) => t
+        .None => return .Err("Failed to read ${backup}"),
+    }
+    let restored = TapLiveConfig.parse(text.clone())
+    match write_file_atomic(m.live_config_path(), text) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    if restored.is_active_eq() || restored.is_bypass_preamp_only() {
+        match m.ensure_started_if_active() {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        m.stop()
+    }
+    .Ok("Vorheriges Process Tap-EQ wiederhergestellt")
+}

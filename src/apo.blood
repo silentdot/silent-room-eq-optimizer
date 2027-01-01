@@ -84,6 +84,10 @@ pub struct ApoStatus {
     pub backend_name: str,
     pub short_name: str,
     pub external_eq_name: Option<str>,
+    /// Current preamp attenuation in dB (including loudness-matched bypass).
+    pub preamp_db: f64,
+    /// Backend-specific live status/details (e.g. Process Tap device + sample rate or permission hint).
+    pub status_detail: Option<str>,
 }
 
 pub fn ApoStatus.mode_label(s: ApoStatus) -> str {
@@ -119,7 +123,7 @@ pub struct ApoManager {
 }
 
 pub enum EqManager {
-    SoundSource(sreq.soundsource.SoundSourceManager)
+    ProcessTap(sreq.macos_tap.MacosTapManager)
     EqualizerApo(ApoManager)
 }
 
@@ -129,72 +133,89 @@ pub enum EqManager {
 
 pub fn EqManager.default() -> EqManager needs { std.sys.Env } {
     if std.os.target() is .MacOs {
-        .SoundSource(sreq.soundsource.SoundSourceManager.default())
+        .ProcessTap(sreq.macos_tap.MacosTapManager.default())
     } else {
         .EqualizerApo(ApoManager.default())
     }
 }
 
-pub fn EqManager.status(m: EqManager) -> ApoStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.status(m: EqManager) -> ApoStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.status(),
+        .ProcessTap(tap) => tap.status(),
         .EqualizerApo(apo) => apo.status(),
     }
 }
 
-pub fn EqManager.apply_rune_eq_with_meta(m: EqManager, solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.apply_rune_eq_with_meta(m: EqManager, solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.apply_rune_eq_with_meta(solution, profile_name, target_name, history_id, name, source_label),
+        .ProcessTap(tap) => tap.apply_rune_eq_with_meta(solution, profile_name, target_name, history_id, name, source_label),
         .EqualizerApo(apo) => apo.apply_rune_eq_with_meta(solution, profile_name, target_name, history_id, name, source_label),
     }
 }
 
-pub fn EqManager.set_measurement_flat(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.set_measurement_flat(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.set_measurement_flat(),
+        .ProcessTap(tap) => tap.set_measurement_flat(),
         .EqualizerApo(apo) => apo.set_measurement_flat(),
     }
 }
 
-pub fn EqManager.reactivate_rune_eq(m: EqManager) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.reactivate_rune_eq(m: EqManager) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.reactivate_rune_eq(),
+        .ProcessTap(tap) => tap.reactivate_rune_eq(),
         .EqualizerApo(apo) => apo.reactivate_rune_eq(),
     }
 }
 
-pub fn EqManager.set_bypass(m: EqManager, preamp_db: Option<f64>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.set_bypass(m: EqManager, preamp_db: Option<f64>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.set_bypass(preamp_db),
+        .ProcessTap(tap) => tap.set_bypass(preamp_db),
         .EqualizerApo(apo) => apo.set_bypass(preamp_db),
     }
 }
 
-pub fn EqManager.restore_previous(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn EqManager.restore_previous(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match m {
-        .SoundSource(ss) => ss.restore_previous(),
+        .ProcessTap(tap) => tap.restore_previous(),
         .EqualizerApo(apo) => apo.restore_previous(),
     }
 }
 
 pub fn EqManager.backend_name(m: EqManager) -> str {
     match m {
-        .SoundSource(_) => "SoundSource"
-        .EqualizerApo(_) => "Equalizer APO"
+        .ProcessTap(tap) => tap.backend_name()
+        .EqualizerApo(_) => "Equalizer APO".clone()
     }
 }
 
 pub fn EqManager.short_name(m: EqManager) -> str {
     match m {
-        .SoundSource(_) => "SoundSource"
-        .EqualizerApo(_) => "APO"
+        .ProcessTap(tap) => tap.short_name()
+        .EqualizerApo(_) => "APO".clone()
     }
 }
 
 pub fn EqManager.restore_label(m: EqManager) -> str {
     match m {
-        .SoundSource(_) => "Vorheriges SoundSource-EQ wiederherstellen"
-        .EqualizerApo(_) => "Peace-EQ wiederherstellen"
+        .ProcessTap(tap) => tap.restore_label()
+        .EqualizerApo(_) => "Peace-EQ wiederherstellen".clone()
+    }
+}
+
+pub fn EqManager.ensure_started_if_active(m: EqManager) -> Result<(), str>
+    needs { std.sys.Fs, sreq.macos_tap.NativeProcessTap }
+{
+    match m {
+        .ProcessTap(tap) => tap.ensure_started_if_active(),
+        .EqualizerApo(_) => .Ok(()),
+    }
+}
+
+/// Stops any live audio-processing engine managed by this backend.
+pub fn EqManager.stop(m: EqManager) needs { sreq.macos_tap.NativeProcessTap } {
+    match m {
+        .ProcessTap(tap) => tap.stop(),
+        .EqualizerApo(_) => {}
     }
 }
 
@@ -242,6 +263,8 @@ pub fn ApoManager.status(m: ApoManager) -> ApoStatus needs { std.sys.Fs } {
             backend_name: "Equalizer APO",
             short_name: "APO",
             external_eq_name: .None,
+            preamp_db: 0.0,
+            status_detail: .None,
         }
     }
 
@@ -279,6 +302,11 @@ pub fn ApoManager.status(m: ApoManager) -> ApoStatus needs { std.sys.Fs } {
         .None
     }
 
+    let preamp_db: f64 = match active_rune_eq.clone() {
+        .Some(info) => info.preamp_db,
+        .None => parse_apo_preamp_db(active_config.clone()),
+    }
+
     ApoStatus {
         config_dir: m.config_dir.clone(),
         installed: true,
@@ -292,6 +320,37 @@ pub fn ApoManager.status(m: ApoManager) -> ApoStatus needs { std.sys.Fs } {
         backend_name: "Equalizer APO",
         short_name: "APO",
         external_eq_name: if mode == ApoMode.PeaceEq { .Some("Peace EQ".clone()) } else { .None },
+        preamp_db: preamp_db,
+        status_detail: .None,
+    }
+}
+
+priv fn parse_apo_preamp_db(text: str) -> f64 {
+    for line in text.lines() {
+        match check_split_colon(line) {
+            .Some(pair) => {
+                let (key, value) = pair
+                if std.text.eq_ignore_ascii_case(std.text.trim(key), "preamp") {
+                    let tokens = std.text.split_whitespace(std.text.trim(value))
+                    if tokens.len() > 0u64 {
+                        match parse_f64_opt(tokens[0].clone()) {
+                            .Some(db) => return db
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    0.0
+}
+
+priv fn check_split_colon(line: str) -> Option<(str, str)> {
+    let r: Result<std.text.Pair, std.NotFound> = try std.text.split_once(line, ":")
+    match r {
+        .Ok(p) => .Some((p.before.clone(), p.after.clone()))
+        .Err(_) => .None
     }
 }
 

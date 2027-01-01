@@ -5,7 +5,7 @@ namespace sreq.eq
 @derive(Copy, Eq)
 pub enum ExportFormat {
     EqualizerApo
-    SoundSource
+    ProcessTap
 }
 
 pub struct DeviceProfile {
@@ -36,11 +36,11 @@ pub fn DeviceProfile.equalizer_apo_default() -> DeviceProfile {
     }
 }
 
-pub fn DeviceProfile.soundsource_default() -> DeviceProfile {
+pub fn DeviceProfile.macos_tap_default() -> DeviceProfile {
     DeviceProfile {
-        id: "soundsource-macos",
-        name: "SoundSource (macOS)",
-        format: ExportFormat.SoundSource,
+        id: "macos-process-tap",
+        name: "macOS Process Tap",
+        format: ExportFormat.ProcessTap,
         max_bands: 20,
         min_freq_hz: 24.0,
         max_freq_hz: 18_000.0,
@@ -53,7 +53,7 @@ pub fn DeviceProfile.soundsource_default() -> DeviceProfile {
 
 pub fn DeviceProfile.platform_default() -> DeviceProfile {
     if std.os.macos() {
-        DeviceProfile.soundsource_default()
+        DeviceProfile.macos_tap_default()
     } else {
         DeviceProfile.equalizer_apo_default()
     }
@@ -442,7 +442,7 @@ priv fn eval_filter_cost_fast(
 priv fn format_supports_shelves(format: ExportFormat) -> bool {
     match format {
         .EqualizerApo => true,
-        .SoundSource => true,
+        .ProcessTap => true,
     }
 }
 

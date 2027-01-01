@@ -1,0 +1,282 @@
+namespace sreq.macos_tap
+
+// Unit tests for the macOS Core Audio Process Tap backend
+// (`sreq.macos_tap`) and the native C++ DSP engine self-test.
+
+priv fn test_dir(name: str) -> str needs { std.sys.Env } {
+    join_path(join_path(std.sys.temp_dir(), "silent_room_eq_tap_tests"), name)
+}
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+}
+
+priv fn must_unit(r: Result<(), str>) {
+    match r {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+priv fn must_str(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn mode_is(st: sreq.apo.ApoStatus, want: sreq.apo.ApoMode) -> bool {
+    match (st.mode, want) {
+        (.RuneEq, .RuneEq) => true
+        (.PeaceEq, .PeaceEq) => true
+        (.Bypass, .Bypass) => true
+        (.Custom, .Custom) => true
+        (.NotInstalled, .NotInstalled) => true
+        _ => false
+    }
+}
+
+priv fn target_is(t: sreq.eq.TargetCurve, want: sreq.eq.TargetCurve) -> bool {
+    match (t, want) {
+        (.HarmanRoom, .HarmanRoom) => true
+        (.StudioHouse, .StudioHouse) => true
+        (.Flat, .Flat) => true
+        _ => false
+    }
+}
+
+priv fn sample_solution() -> sreq.eq.EqSolution {
+    let filters: Vec<sreq.eq.BiquadFilter> = [
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .LowShelf, freq_hz: 110.0, gain_db: 2.0, q: 0.71 },
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .Peaking, freq_hz: 64.0, gain_db: -6.5, q: 4.2 },
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .HighShelf, freq_hz: 4500.0, gain_db: -1.8, q: 0.71 },
+    ]
+    sreq.eq.EqSolution {
+        filters: filters
+        preamp_db: -2.5
+        auto_gain: sreq.eq.AutoGainMatch {
+            eq_loudness_delta_db: 0.0
+            matched_bypass_preamp_db: -2.5
+            eq_preamp_db: -2.5
+        }
+        target_curve_db: []
+        eq_curve_db: []
+        predicted_db: []
+        before_rms_db: 4.0
+        after_rms_db: 1.5
+        effective_min_freq_hz: 30.0
+        target_level_db: 75.0
+    }
+}
+
+test "sample_rate_formatting_is_compact_khz" {
+    assert format_sample_rate_khz(44_100.0) == "44.1 kHz"
+    assert format_sample_rate_khz(48_000.0) == "48 kHz"
+    assert format_sample_rate_khz(96_000.0) == "96 kHz"
+    assert format_sample_rate_khz(0.0) == ""
+}
+
+test "apply_rune_eq_persists_sidecar_and_status_after_restart" {
+    provide { NativeProcessTap, std.sys.Host } {
+        if !MacosTapManager.is_supported() {
+            return
+        }
+        let dir = test_dir("apply")
+        remove_tree_quiet(dir)
+
+        let mgr = MacosTapManager.new(dir)
+        let sol = sample_solution()
+        let msg = must_str(mgr.apply_rune_eq_with_meta(
+            sol,
+            "Process Tap (macOS)",
+            "Studio House",
+            .Some("measurement_tap_12345"),
+            .Some("Studio House · Kombiniert"),
+            .Some("Kombiniert"),
+        ))
+        assert msg.contains("Process Tap")
+        let live_exists: bool = std.sys.Fs.exists(mgr.live_config_path())?
+        let meta_exists: bool = std.sys.Fs.exists(mgr.meta_path())?
+        let last_exists: bool = std.sys.Fs.exists(mgr.last_eq_path())?
+        let backup_exists: bool = std.sys.Fs.exists(mgr.backup_live_path())?
+        assert live_exists
+        assert meta_exists
+        assert last_exists
+        assert backup_exists
+        assert mgr.live_config_path().contains("silent_room_eq_tap_live.txt")
+        assert mgr.meta_path().contains("silent_room_eq_tap_meta.txt")
+        assert mgr.last_eq_path().contains("silent_room_eq_tap_last_eq.txt")
+        assert mgr.backup_live_path().contains("silent_room_eq_tap_backup.txt")
+
+        let live_text: str = std.sys.Fs.read_text(mgr.live_config_path())?
+        assert live_text.contains("mode=eq")
+        assert live_text.contains("enabled=1")
+        assert live_text.contains("preamp_db=-2.5000")
+        assert live_text.contains("band=1,110.000,2.0000,0.7100,1")
+        assert live_text.contains("band=2,64.000,-6.5000,4.2000,1")
+        assert live_text.contains("band=3,4500.000,-1.8000,0.7100,1")
+
+        let meta_text: str = std.sys.Fs.read_text(mgr.meta_path())?
+        assert meta_text.contains("fingerprint=")
+        assert meta_text.contains("history_id=measurement_tap_12345")
+
+        // Simulate app restart with a fresh file-only manager instance.
+        let restarted = MacosTapManager.new(dir)
+        let status = restarted.status()
+        assert status.installed
+        assert status.writable
+        assert mode_is(status, sreq.apo.ApoMode.RuneEq)
+        assert status.backend_name == "Core Audio Process Tap"
+        assert status.short_name == "Process Tap"
+        assert restarted.backend_name() == "Core Audio Process Tap"
+        assert restarted.short_name() == "Process Tap"
+        assert restarted.restore_label() == "Vorheriges EQ wiederherstellen"
+        let detail = status.status_detail ?? ""
+        assert detail.contains("Bildschirm- & Systemaudioaufnahme")
+        assert status.active_config_preview.contains("Preamp -2.5 dB")
+        let .Some(active) = status.active_rune_eq else { assert false; return }
+        match active.history_id {
+            .Some(hid) => assert hid == "measurement_tap_12345"
+            .None => assert false
+        }
+        assert active.name == "Studio House · Kombiniert"
+        let .Some(tc) = active.target_curve else { assert false; return }
+        assert target_is(tc, sreq.eq.TargetCurve.StudioHouse)
+        assert active.filter_count == 3u64
+        assert std.f64.abs(active.preamp_db - (-2.5)) < 1e-6
+        assert active.fingerprint == sreq.history.compute_eq_fingerprint("Studio House", -2.5, sol.filters)
+        assert active.metadata.filters.len() == 3u64
+        assert std.f64.abs(status.preamp_db - (-2.5)) < 1e-6
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "loudness_matched_bypass_flat_reactivate_and_restore_lifecycle" {
+    provide { NativeProcessTap, std.sys.Host } {
+        if !MacosTapManager.is_supported() {
+            return
+        }
+        let dir = test_dir("lifecycle")
+        remove_tree_quiet(dir)
+
+        let mgr = MacosTapManager.new(dir)
+        let sol = sample_solution()
+        let _msg = must_str(mgr.apply_rune_eq_with_meta(
+            sol,
+            "Process Tap (macOS)",
+            "Harman Room",
+            .Some("id_tap_99"),
+            .Some("Harman · Tap"),
+            .Some("Test"),
+        ))
+        assert mode_is(mgr.status(), sreq.apo.ApoMode.RuneEq)
+
+        // Loudness-matched bypass
+        let bypass_msg = must_str(mgr.set_bypass(.Some(-4.8)))
+        assert bypass_msg.contains("-4.8 dB")
+        let bypass_status = mgr.status()
+        assert mode_is(bypass_status, sreq.apo.ApoMode.Bypass)
+        assert std.f64.abs(bypass_status.preamp_db - (-4.8)) < 1e-6
+        let live_bypass: str = std.sys.Fs.read_text(mgr.live_config_path())?
+        assert live_bypass.contains("mode=bypass")
+        assert live_bypass.contains("enabled=1")
+        assert live_bypass.contains("preamp_db=-4.8000")
+        assert !live_bypass.contains("band=")
+
+        // Flat for measurement
+        let flat_msg = must_str(mgr.set_measurement_flat())
+        assert flat_msg.contains("Flat")
+        assert mode_is(mgr.status(), sreq.apo.ApoMode.Bypass)
+        let live_flat: str = std.sys.Fs.read_text(mgr.live_config_path())?
+        assert live_flat.contains("mode=flat")
+        assert live_flat.contains("preamp_db=0.0000")
+
+        // Reactivate last Rune EQ
+        must_unit(mgr.reactivate_rune_eq())
+        let status = mgr.status()
+        assert mode_is(status, sreq.apo.ApoMode.RuneEq)
+        let .Some(active) = status.active_rune_eq else { assert false; return }
+        assert active.filter_count == sol.filters.len()
+
+        // 0 dB bypass
+        let _b = must_str(mgr.set_bypass(.None))
+        assert mode_is(mgr.status(), sreq.apo.ApoMode.Bypass)
+        let live_off: str = std.sys.Fs.read_text(mgr.live_config_path())?
+        assert live_off.contains("mode=bypass")
+        assert live_off.contains("enabled=0")
+        assert live_off.contains("preamp_db=0.0000")
+
+        // Restore previous state (captured before first apply = default bypass)
+        let restore_msg = must_str(mgr.restore_previous())
+        assert restore_msg.contains("wiederhergestellt")
+        let restored = mgr.status()
+        assert mode_is(restored, sreq.apo.ApoMode.Bypass)
+        assert restored.has_backup
+        let live_restored: str = std.sys.Fs.read_text(mgr.live_config_path())?
+        assert live_restored.contains("mode=bypass")
+        assert live_restored.contains("enabled=0")
+
+        // Restore without any backup reports an error.
+        let empty_dir = test_dir("no_backup")
+        remove_tree_quiet(empty_dir)
+        let empty_mgr = MacosTapManager.new(empty_dir)
+        match empty_mgr.restore_previous() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        remove_tree_quiet(empty_dir)
+        remove_tree_quiet(dir)
+    }
+}
+
+test "native_dsp_self_test_bypass_and_peaking_eq" {
+    provide { NativeProcessTap, std.sys.Host } {
+        if !MacosTapManager.is_supported() {
+            return
+        }
+        let bypass_db: f64 = 0.0
+        let eq_db: f64 = 0.0
+        let rc = NativeProcessTap.dsp_self_test(mut bypass_db, mut eq_db)
+        assert rc == 0i32
+        assert std.f64.abs(bypass_db) <= 0.1_f64
+        assert std.f64.abs(eq_db - (-12.0_f64)) <= 0.25_f64
+
+        // Raw handle lifecycle + status getters are safe without starting audio.
+        let h = NativeProcessTap.create_handle()
+        assert h != 0u64
+        let no_i32: Vec<i32> = Vec.new()
+        let no_f64: Vec<f64> = Vec.new()
+        NativeProcessTap.set_eq_slices(
+            h,
+            1i32,
+            0.0_f64,
+            no_i32.view_of(),
+            no_f64.view_of(),
+            no_f64.view_of(),
+            no_f64.view_of(),
+            no_i32.view_of(),
+        )
+        assert NativeProcessTap.status_running(h) == 0i32
+        assert NativeProcessTap.status_frames(h) == 0u64
+        assert std.f32.abs(NativeProcessTap.status_peak_in(h)) <= 1e-6_f32
+        assert std.f32.abs(NativeProcessTap.status_peak_out(h)) <= 1e-6_f32
+        assert NativeProcessTap.status_sample_rate(h) >= 0.0_f64
+        let dev_buf = std.bytes.Bytes.zeroed(256u64)
+        let dev_sl = dev_buf.slice_mut(0, 256u64)
+        let dev_n = NativeProcessTap.status_device(h, mut dev_sl)
+        assert dev_n >= 0i64
+        let err_buf = std.bytes.Bytes.zeroed(512u64)
+        let err_sl = err_buf.slice_mut(0, 512u64)
+        let err_n = NativeProcessTap.status_error(h, mut err_sl)
+        assert err_n >= 0i64
+        NativeProcessTap.stop_handle(h)
+        NativeProcessTap.destroy_handle(h)
+        // Invalid handle is tolerated as a no-op.
+        NativeProcessTap.stop_handle(h)
+        NativeProcessTap.destroy_handle(h)
+    }
+}

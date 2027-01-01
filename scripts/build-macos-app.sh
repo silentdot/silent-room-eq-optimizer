@@ -10,21 +10,16 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 BIN_SRC="${REPO_ROOT}/${BIN_NAME}"
 
-# Build & install native SilentRoomEQ.component AU for instant zero-dropout A/B in SoundSource
-"${REPO_ROOT}/scripts/build-macos-au.sh"
+# Build the native Core Audio Process Tap engine archive first.
+"${REPO_ROOT}/scripts/build-macos-tap.sh"
 
-if [[ ! -f "${BIN_SRC}" || "${1:-}" == "--rebuild" ]]; then
-  echo "Building release binary..."
-  (cd "${REPO_ROOT}" && blood build --release --opt 3 -o "${BIN_NAME}")
-fi
+echo "Building release binary..."
+(cd "${REPO_ROOT}" && blood build --release --opt 3 -o "${BIN_NAME}")
 
 rm -rf "${APP_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_SRC}" "${MACOS_DIR}/${BIN_NAME}"
 chmod +x "${MACOS_DIR}/${BIN_NAME}"
-
-# Bundle the Audio Unit inside Resources so the app can auto-install/update it on launch
-cp -R "${REPO_ROOT}/target/au/SilentRoomEQ.component" "${RESOURCES_DIR}/SilentRoomEQ.component"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,15 +37,17 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>14.2</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Silent Room EQ needs microphone access to measure room acoustics (e.g., with a miniDSP UMIK-1).</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Silent Room EQ uses Core Audio Process Tap to capture and apply room EQ to system audio.</string>
 </dict>
 </plist>
 PLIST

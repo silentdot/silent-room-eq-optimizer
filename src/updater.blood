@@ -1,7 +1,7 @@
 /// GitHub Releases auto-updater for Silent Room EQ (Windows + macOS).
 namespace sreq.updater
 
-pub const CURRENT_VERSION: str = "0.1.0"
+pub const CURRENT_VERSION: str = "0.2.0"
 pub const GITHUB_REPO: str = "silentdot/silent-room-eq-optimizer"
 pub const LATEST_RELEASE_API_URL: str = "https://api.github.com/repos/silentdot/silent-room-eq-optimizer/releases/latest"
 

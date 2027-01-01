@@ -24,7 +24,7 @@ shareable extern service WinChrome {
 }
 
 pub const WINDOW_TITLE_WINDOWS: str = "Silent Room EQ — UMIK-1 & Equalizer APO"
-pub const WINDOW_TITLE_MACOS: str = "Silent Room EQ — UMIK-1 & SoundSource"
+pub const WINDOW_TITLE_MACOS: str = "Silent Room EQ — UMIK-1 & Process Tap"
 pub const WINDOW_INITIAL_W: f32 = 1240.0_f32
 pub const WINDOW_INITIAL_H: f32 = 840.0_f32
 pub const WINDOW_MIN_W: f32 = 920.0_f32
@@ -239,7 +239,7 @@ pub fn execute_action(
     move action: sreq.ui_state.AudioAction,
     now_ns: u64,
     mut events_out: Vec<sreq.ui_state.AudioEvent>,
-) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+) needs { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Fs, std.sys.Env, std.sys.Process } {
     match move action {
         .DiscoverHardware => {
             let devices = sreq.audio.list_audio_devices()
@@ -363,7 +363,7 @@ pub fn execute_actions(
     mut engine: sreq.audio.AudioEngine,
     move actions: Vec<sreq.ui_state.AudioAction>,
     now_ns: u64,
-) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let events_out: Vec<sreq.ui_state.AudioEvent> = Vec.new()
     for action in move actions {
         execute_action(mut engine, move action, now_ns, mut events_out)
@@ -405,7 +405,7 @@ pub fn apply_msg(
     mut s: sreq.ui_state.AppState,
     move msg: sreq.ui_state.Msg,
     now_ns: u64,
-) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) needs { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let is_tick = msg is .Tick
     let actions = sreq.ui_state.update(mut s, move msg)
     let feedback = execute_actions(mut engine, move actions, now_ns)
@@ -428,7 +428,7 @@ pub fn start_initial(
     mut s: sreq.ui_state.AppState,
     scene: Option<sreq.ui_state.DemoScene>,
     now_ns: u64,
-) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) needs { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     match scene {
         .Some(sc) => {
             let actions = s.load_scene(sc)
@@ -480,7 +480,7 @@ pub fn configure_titlebar(host: u64, ww: f32) -> u32 needs { sreq.WinChrome } {
 // ---------------------------------------------------------------------------
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sreq.audio.NativeAudio, ui.WindowHost, sreq.WinChrome } {
+    provide { std.sys.Host, sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, ui.WindowHost, sreq.WinChrome } {
         let is_macos = is_macos_target()
         let args = std.os.args()
         let scene = parse_cli_args(args.view_of())

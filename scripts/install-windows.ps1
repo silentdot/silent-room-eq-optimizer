@@ -80,7 +80,7 @@ $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Silen
 New-Item -Path $UninstallKey -Force | Out-Null
 $ExeSizeKB = [int][Math]::Ceiling((Get-Item $ExeDest).Length / 1024)
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "Silent Room EQ"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.1.0"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.2.0"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "SilentDot"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$ExeDest,0"

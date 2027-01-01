@@ -1145,3 +1145,77 @@ int64_t na_dialog_save_csv(const uint8_t *default_name, uint64_t default_name_le
     }
     return (int64_t)(written - 1);
 }
+
+/* ------------------------------------------------------------------------- */
+/* No-op stubs for macOS Core Audio Process Tap FFI (satisfy linking and     */
+/* report unsupported at runtime on Windows).                                */
+/* ------------------------------------------------------------------------- */
+
+int32_t sreq_tap_is_supported(void) { return 0; }
+
+uint64_t sreq_tap_create_handle(void) { return 0; }
+void sreq_tap_destroy_handle(uint64_t h) { (void)h; }
+void sreq_tap_stop_handle(uint64_t h) { (void)h; }
+
+int32_t sreq_tap_start_handle(uint64_t h, const uint8_t *uid, uint64_t uid_len,
+                              uint8_t *err, uint64_t err_cap) {
+    (void)h;
+    (void)uid;
+    (void)uid_len;
+    if (err && err_cap > 0) {
+        const char *msg = "Core Audio Process Taps require macOS 14.2 or newer";
+        size_t n = strlen(msg);
+        if (n > (size_t)err_cap - 1) n = (size_t)err_cap - 1;
+        memcpy(err, msg, n);
+        err[n] = 0;
+    }
+    return -1;
+}
+
+void sreq_tap_set_eq_slices(uint64_t h, int32_t bypassed, double preamp_db,
+                            const int32_t *kinds, uint64_t n_kinds,
+                            const double *freqs, uint64_t n_freqs,
+                            const double *gains, uint64_t n_gains,
+                            const double *qs, uint64_t n_qs,
+                            const int32_t *enableds, uint64_t n_enableds) {
+    (void)h;
+    (void)bypassed;
+    (void)preamp_db;
+    (void)kinds;
+    (void)n_kinds;
+    (void)freqs;
+    (void)n_freqs;
+    (void)gains;
+    (void)n_gains;
+    (void)qs;
+    (void)n_qs;
+    (void)enableds;
+    (void)n_enableds;
+}
+
+int32_t sreq_tap_status_running(uint64_t h) { (void)h; return 0; }
+double sreq_tap_status_sample_rate(uint64_t h) { (void)h; return 0.0; }
+uint64_t sreq_tap_status_frames(uint64_t h) { (void)h; return 0; }
+float sreq_tap_status_peak_in(uint64_t h) { (void)h; return 0.0f; }
+float sreq_tap_status_peak_out(uint64_t h) { (void)h; return 0.0f; }
+
+int64_t sreq_tap_status_device(uint64_t h, uint8_t *out, uint64_t cap) {
+    (void)h;
+    if (out && cap > 0) out[0] = 0;
+    return 0;
+}
+
+int64_t sreq_tap_status_error(uint64_t h, uint8_t *out, uint64_t cap) {
+    (void)h;
+    if (out && cap > 0) out[0] = 0;
+    return 0;
+}
+
+uint64_t sreq_tap_live_handle(void) { return 0; }
+uint64_t sreq_tap_live_handle_existing(void) { return 0; }
+
+int32_t sreq_tap_dsp_self_test(double *out_bypass_db, double *out_eq_db) {
+    if (out_bypass_db) *out_bypass_db = 0.0;
+    if (out_eq_db) *out_eq_db = 0.0;
+    return -1;
+}

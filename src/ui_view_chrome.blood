@@ -1438,7 +1438,7 @@ pub fn build_settings_drawer(
     let maint_title = s.apo_status.backend_name.clone()
     let mode_label = backend_status(s.apo_status)
     let filter_count = sreq.ui_theme.fmt_u(s.apo_status.peace_filter_count)
-    let filter_word = if std.os.target() is .MacOs { "SoundSource-Filter" } else { "Peace-Filter" }
+    let filter_word = if std.os.target() is .MacOs { "Process-Tap-Filter" } else { "Peace-Filter" }
     let status_line = if s.apo_status.peace_filter_count > 0u64 { "${mode_label} · ${filter_count} ${filter_word}" } else { mode_label }
     let restore_label = s.apo.restore_label()
     let restore_disabled = !s.apo_status.installed

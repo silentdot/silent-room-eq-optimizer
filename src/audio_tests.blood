@@ -77,7 +77,7 @@ test "sinc resampler preserves high freq sine 48k to 44k1" {
 }
 
 test "list_audio_devices finds real input and output devices" {
-    provide { NativeAudio } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap } {
         let list = list_audio_devices()
         let outputs = enumerate_devices(0)
         let inputs = enumerate_devices(1)
@@ -112,7 +112,7 @@ test "list_audio_devices finds real input and output devices" {
 }
 
 test "session lifecycle: input-only capture start, drain, stop, close" {
-    provide { NativeAudio, std.sys.Host } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let inputs = enumerate_devices(1)
         if inputs.len() == 0u64 {
             return
@@ -140,7 +140,7 @@ test "session lifecycle: input-only capture start, drain, stop, close" {
 }
 
 test "live SPL meter starts, emits calibrated readings and resets" {
-    provide { NativeAudio, std.sys.Host } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let list = list_audio_devices()
         if list.inputs.len() == 0u64 {
             return
@@ -181,7 +181,7 @@ fn test_input_count() -> u64 needs { sreq.audio.NativeAudio } {
 }
 
 test "provided NativeAudio is callable from closures (ui.app timer callback pattern)" {
-    provide { NativeAudio } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap } {
         let count = 0u64
         let done = false
         test_outer_call() {
@@ -194,7 +194,7 @@ test "provided NativeAudio is callable from closures (ui.app timer callback patt
 }
 
 test "audio engine aggregator: start, poll, cancel, stop, shutdown" {
-    provide { NativeAudio, std.sys.Host } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let e = AudioEngine.new()
         assert !e.has_active_job()
 
@@ -263,18 +263,34 @@ test "audio engine aggregator: start, poll, cancel, stop, shutdown" {
 }
 
 test "session start failure reports a clean error" {
-    provide { NativeAudio } {
-        let mut_se = session_open_raw("this-endpoint-does-not-exist", true, "", false)
-        assert mut_se.h != 0u64
-        let res = mut_se.start()
-        assert res.is_err()
-        let msg = match res {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap } {
+        // On Windows/CoreAudio non-macOS an unknown endpoint ID fails resolution.
+        // (macOS na_resolve_device falls back to the default device for unknown UIDs.)
+        if !(std.os.target() is .MacOs) {
+            let mut_se = session_open_raw("this-endpoint-does-not-exist", true, "", false)
+            assert mut_se.h != 0u64
+            let res = mut_se.start()
+            assert res.is_err()
+            let msg = match res {
+                .Ok(_) => ""
+                .Err(e) => e
+            }
+            assert !msg.is_empty()
+            assert msg.len() > 5u64
+            mut_se.close()
+        }
+        // A session with no enabled streams is a deterministic clean error on every platform.
+        let empty_se = session_open_raw("", false, "", false)
+        assert empty_se.h != 0u64
+        let res_empty = empty_se.start()
+        assert res_empty.is_err()
+        let msg_empty = match res_empty {
             .Ok(_) => ""
             .Err(e) => e
         }
-        assert !msg.is_empty()
-        assert msg.len() > 5u64
-        mut_se.close()
+        assert !msg_empty.is_empty()
+        assert msg_empty.len() > 5u64
+        empty_se.close()
     }
 }
 
@@ -283,7 +299,7 @@ test "session start failure reports a clean error" {
 // Skipped gracefully when the virtual cable is not installed.
 @timeout(ms: 120000)
 test "hardware loopback suite: routing, sweep, level check, trueplay" {
-    provide { NativeAudio, std.sys.Host } {
+    provide { NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let list = list_audio_devices()
         let in_opt = find_name_prefix(list.inputs, "cable output")
         let out_opt = find_name_prefix(list.outputs, "cable input")

@@ -476,7 +476,7 @@ pub struct AppState {
     pub history_solution: Option<sreq.eq.EqSolution>
     pub show_history_filters: bool
 
-    // EQ backend state (Equalizer APO on Windows, SoundSource on macOS)
+    // EQ backend state (Equalizer APO on Windows, Core Audio Process Tap on macOS)
     pub auto_gain_match: bool
     pub apo: sreq.apo.EqManager
     pub apo_status: sreq.apo.ApoStatus
@@ -544,19 +544,19 @@ pub fn duration_at(idx: u64) -> f64 {
 // Construction & defaults
 // ---------------------------------------------------------------------------
 
-pub fn AppState.new() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.new() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let store = sreq.history.MeasurementHistoryStore.default()
     let eq = sreq.apo.EqManager.default()
     AppState.from_parts(move store, move eq)
 }
 
-pub fn AppState.new_with_recordings_dir(dir: str) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.new_with_recordings_dir(dir: str) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let store = sreq.history.MeasurementHistoryStore.new(dir)
     let eq = sreq.apo.EqManager.default()
     AppState.from_parts(move store, move eq)
 }
 
-pub fn AppState.new_with_backend(dir: str, move eq: sreq.apo.EqManager) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.new_with_backend(dir: str, move eq: sreq.apo.EqManager) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let store = sreq.history.MeasurementHistoryStore.new(dir)
     AppState.from_parts(move store, move eq)
 }
@@ -564,7 +564,7 @@ pub fn AppState.new_with_backend(dir: str, move eq: sreq.apo.EqManager) -> AppSt
 priv fn AppState.from_parts(
     move store: sreq.history.MeasurementHistoryStore,
     move eq: sreq.apo.EqManager,
-) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let apo_status = eq.status()
     let state = AppState {
         step: Screen.Prepare,
@@ -765,7 +765,7 @@ pub fn AppState.start_background_init(mut s: AppState) -> Vec<AudioAction> {
     actions
 }
 
-pub fn AppState.apply_refreshed_devices(mut s: AppState, move devices: AudioDeviceList) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.apply_refreshed_devices(mut s: AppState, move devices: AudioDeviceList) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.devices = devices
     if s.selected_input.is_none() {
         s.selected_input = s.devices.recommended_input.clone()
@@ -785,7 +785,11 @@ pub fn AppState.apply_refreshed_devices(mut s: AppState, move devices: AudioDevi
 // History / backend sync
 // ---------------------------------------------------------------------------
 
-pub fn AppState.sync_history_with_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.sync_history_with_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
+    match s.apo.ensure_started_if_active() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
     let st = s.apo.status()
     s.apo_status = st
     let entries = s.history_store.load_all()
@@ -913,7 +917,7 @@ pub fn AppState.active_eq_summary_label(s: AppState) -> str {
     }
 }
 
-pub fn AppState.open_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.open_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.sync_history_with_apo()
     match s.active_history_id.clone() {
         .Some(aid) => {
@@ -927,7 +931,7 @@ pub fn AppState.open_history(mut s: AppState) needs { std.sys.Fs, std.sys.Proces
     s.bump_content_rev()
 }
 
-pub fn AppState.select_and_try_measurement(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.select_and_try_measurement(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.selected_history_id = .Some(id.clone())
     if opt_str_eq(s.active_history_id.clone(), id) {
         s.history_target_curve = s.active_history_target
@@ -936,13 +940,13 @@ pub fn AppState.select_and_try_measurement(mut s: AppState, id: str) needs { std
     s.apply_selected_history_to_apo()
 }
 
-pub fn AppState.set_history_target_curve(mut s: AppState, tc: sreq.eq.TargetCurve) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.set_history_target_curve(mut s: AppState, tc: sreq.eq.TargetCurve) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.history_target_curve = tc
     s.recompute_history_solution()
     s.apply_selected_history_to_apo()
 }
 
-pub fn AppState.apply_selected_history_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.apply_selected_history_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let entry_opt = s.selected_history_entry()
     let entry = match entry_opt {
         .Some(e) => e,
@@ -979,13 +983,14 @@ pub fn AppState.apply_selected_history_to_apo(mut s: AppState) needs { std.sys.F
             s.notice = .Some(Notice.success(msg))
         }
         .Err(err) => {
+            s.apo_status = s.apo.status()
             s.notice = .Some(Notice.error(err))
         }
     }
     s.bump_content_rev()
 }
 
-pub fn AppState.bypass_from_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.bypass_from_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let preamp: Option<f64> = .None
     if s.auto_gain_match {
         match s.history_solution.clone() {
@@ -1000,6 +1005,7 @@ pub fn AppState.bypass_from_history(mut s: AppState) needs { std.sys.Fs, std.sys
             s.notice = .Some(Notice.info(msg))
         }
         .Err(err) => {
+            s.apo_status = s.apo.status()
             s.notice = .Some(Notice.error(err))
         }
     }
@@ -1101,8 +1107,12 @@ pub fn AppState.toggle_live_meter(mut s: AppState) -> Vec<AudioAction> {
     }
 }
 
-pub fn AppState.ensure_flat_for_measurement(mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if s.apo_status.installed && s.apo_status.writable && s.apo_status.mode != sreq.apo.ApoMode.Bypass {
+pub fn AppState.ensure_flat_for_measurement(mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
+    if s.apo_status.installed
+        && s.apo_status.writable
+        && (s.apo_status.mode != sreq.apo.ApoMode.Bypass
+            || std.f64.abs(s.apo_status.preamp_db) > 0.05_f64)
+    {
         let res = s.apo.set_measurement_flat()
         match res {
             .Ok(msg) => {
@@ -1116,7 +1126,7 @@ pub fn AppState.ensure_flat_for_measurement(mut s: AppState) -> Option<str> need
     .None
 }
 
-pub fn AppState.start_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.start_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     let stop_m = s.stop_live_meter()
     for a in move stop_m { actions.push(a) }
@@ -1151,7 +1161,7 @@ pub fn AppState.start_level_check(mut s: AppState) -> Vec<AudioAction> needs { s
     actions
 }
 
-pub fn AppState.stop_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.stop_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.stop_level_check_internal(true, true)
 }
 
@@ -1159,7 +1169,7 @@ pub fn AppState.stop_level_check_internal(
     mut s: AppState,
     restore_apo: bool,
     restart_live_meter: bool,
-) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     if s.level_check_running {
         actions.push(AudioAction.StopLevelCheck)
@@ -1182,7 +1192,7 @@ pub fn AppState.stop_level_check_internal(
     actions
 }
 
-pub fn AppState.start_selected_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.start_selected_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     let a1 = s.stop_level_check_internal(false, false)
     for a in move a1 { actions.push(a) }
@@ -1209,7 +1219,7 @@ pub fn AppState.start_selected_measurement(mut s: AppState) -> Vec<AudioAction> 
     actions
 }
 
-pub fn AppState.start_additional_zone(mut s: AppState, zone: MeasurementZone) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.start_additional_zone(mut s: AppState, zone: MeasurementZone) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     let a1 = s.stop_level_check_internal(false, false)
     for a in move a1 { actions.push(a) }
@@ -1223,7 +1233,7 @@ pub fn AppState.start_additional_zone(mut s: AppState, zone: MeasurementZone) ->
     actions
 }
 
-pub fn AppState.start_real_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.start_real_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     let a1 = s.stop_level_check_internal(false, false)
     for a in move a1 { actions.push(a) }
@@ -1279,7 +1289,7 @@ pub fn AppState.cancel_active_measurement(mut s: AppState) -> Vec<AudioAction> {
     actions
 }
 
-pub fn AppState.start_trueplay_scan(mut s: AppState, max_sec: f64) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.start_trueplay_scan(mut s: AppState, max_sec: f64) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     if !(s.measure_phase is .Idle) {
         return actions
@@ -1333,7 +1343,7 @@ pub fn AppState.stop_trueplay_scan(s: AppState) -> Vec<AudioAction> {
     actions
 }
 
-pub fn AppState.finish_and_go_review(mut s: AppState, msg: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.finish_and_go_review(mut s: AppState, msg: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     s.sync_active_measurement()
     s.recompute_eq()
@@ -1456,13 +1466,13 @@ pub fn AppState.recompute_eq(mut s: AppState) {
     s.bump_content_rev()
 }
 
-pub fn AppState.set_active_eq_source(mut s: AppState, src: ActiveEqSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.set_active_eq_source(mut s: AppState, src: ActiveEqSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.active_eq_source = src
     s.sync_active_measurement()
     s.recompute_and_live_apply()
 }
 
-pub fn AppState.recompute_and_live_apply(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.recompute_and_live_apply(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.recompute_eq()
     s.recompute_history_solution()
     if s.step == Screen.Review
@@ -1480,7 +1490,7 @@ pub fn AppState.recompute_and_live_apply(mut s: AppState) needs { std.sys.Fs, st
     }
 }
 
-pub fn AppState.toggle_filter(mut s: AppState, index: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.toggle_filter(mut s: AppState, index: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let meas_opt = s.measurement.clone()
     let meas = match meas_opt {
         .Some(m) => m,
@@ -1564,7 +1574,7 @@ pub fn AppState.matched_bypass_preamp(s: AppState) -> Option<f64> {
     }
 }
 
-pub fn AppState.toggle_ab(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.toggle_ab(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
         s.bypass_apo()
     } else {
@@ -1572,7 +1582,7 @@ pub fn AppState.toggle_ab(mut s: AppState) needs { std.sys.Fs, std.sys.Process, 
     }
 }
 
-pub fn AppState.toggle_auto_gain_match(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.toggle_auto_gain_match(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     s.auto_gain_match = !s.auto_gain_match
     if s.apo_status.mode == sreq.apo.ApoMode.Bypass
         && s.apo_status.installed
@@ -1587,7 +1597,7 @@ pub fn AppState.toggle_auto_gain_match(mut s: AppState) needs { std.sys.Fs, std.
     s.bump_content_rev()
 }
 
-pub fn AppState.apply_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.apply_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let sol_opt = s.solution.clone()
     let sol = match sol_opt {
         .Some(v) => v,
@@ -1615,13 +1625,14 @@ pub fn AppState.apply_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Proces
             s.notice = .Some(Notice.success(msg))
         }
         .Err(err) => {
+            s.apo_status = s.apo.status()
             s.notice = .Some(Notice.error(err))
         }
     }
     s.bump_content_rev()
 }
 
-pub fn AppState.confirm_permanent(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.confirm_permanent(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     if s.apo_status.mode != sreq.apo.ApoMode.RuneEq {
         s.apply_to_apo()
     }
@@ -1633,7 +1644,7 @@ pub fn AppState.confirm_permanent(mut s: AppState) needs { std.sys.Fs, std.sys.P
     s.bump_content_rev()
 }
 
-pub fn AppState.bypass_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.bypass_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let preamp = s.matched_bypass_preamp()
     let res: Result<str, str> = s.apo.set_bypass(preamp)
     match res {
@@ -1642,13 +1653,14 @@ pub fn AppState.bypass_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process,
             s.notice = .Some(Notice.info(msg))
         }
         .Err(err) => {
+            s.apo_status = s.apo.status()
             s.notice = .Some(Notice.error(err))
         }
     }
     s.bump_content_rev()
 }
 
-pub fn AppState.restore_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.restore_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let res: Result<str, str> = s.apo.restore_previous()
     match res {
         .Ok(msg) => {
@@ -1657,13 +1669,14 @@ pub fn AppState.restore_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process
             s.notice = .Some(Notice.info(msg))
         }
         .Err(err) => {
+            s.apo_status = s.apo.status()
             s.notice = .Some(Notice.error(err))
         }
     }
     s.bump_content_rev()
 }
 
-pub fn AppState.toggle_master_eq(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.toggle_master_eq(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
         s.bypass_from_history()
     } else {
@@ -1686,6 +1699,21 @@ pub fn AppState.toggle_master_eq(mut s: AppState) needs { std.sys.Fs, std.sys.Pr
             .None => {
                 if s.solution.is_some() {
                     s.apply_to_apo()
+                } else if !s.apo_status.installed || !s.apo_status.writable {
+                    let backend = s.apo.backend_name()
+                    s.notice = .Some(Notice.error("EQ kann nicht aktiviert werden: ${backend} ist nicht verfügbar."))
+                    s.bump_content_rev()
+                } else {
+                    match s.apo.reactivate_rune_eq() {
+                        .Ok(_) => {
+                            s.sync_history_with_apo()
+                        }
+                        .Err(err) => {
+                            s.apo_status = s.apo.status()
+                            s.notice = .Some(Notice.error(err))
+                        }
+                    }
+                    s.bump_content_rev()
                 }
             }
         }
@@ -1990,7 +2018,7 @@ pub fn AppState.load_demo_measuring_scene(mut s: AppState) {
 
 /// Loads one of the dev scenes with the exact actions of `src/main.rs` `spec.scenes`
 /// (plus `step1`/`step2`/`step3`/`demo` aliases).
-pub fn AppState.load_scene(mut s: AppState, scene: DemoScene) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.load_scene(mut s: AppState, scene: DemoScene) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match scene {
         .Step1 | .Prepare => {
             s.step = Screen.Prepare
@@ -2039,14 +2067,14 @@ pub fn AppState.load_scene(mut s: AppState, scene: DemoScene) -> Vec<AudioAction
     Vec.new()
 }
 
-pub fn AppState.load_demo_scene_by_name(mut s: AppState, name: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.load_demo_scene_by_name(mut s: AppState, name: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match DemoScene.from_cli_name(name) {
         .Some(scene) => s.load_scene(scene),
         .None => Vec.new(),
     }
 }
 
-pub fn AppState.reset_all(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.reset_all(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
 
     // stop_live_meter
@@ -2103,7 +2131,7 @@ pub fn AppState.reset_all(mut s: AppState) -> Vec<AudioAction> needs { std.sys.F
 // Audio event pump (replaces Rust `poll_measurement`)
 // ---------------------------------------------------------------------------
 
-pub fn AppState.apply_audio_event(mut s: AppState, move ev: AudioEvent) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn AppState.apply_audio_event(mut s: AppState, move ev: AudioEvent) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match ev {
         .HardwareDiscovered { devices, calibrations } => {
             s.init_pending = false
@@ -2359,7 +2387,7 @@ pub fn AppState.apply_audio_event(mut s: AppState, move ev: AudioEvent) -> Vec<A
     }
 }
 
-priv fn AppState.finish_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn AppState.finish_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let actions: Vec<AudioAction> = Vec.new()
     s.level_check_running = false
     if s.level_check_restore_apo {
@@ -2379,7 +2407,7 @@ priv fn AppState.finish_level_check(mut s: AppState) -> Vec<AudioAction> needs {
 // update — Elm-style state transition (all UI messages, audio events, tick)
 // ---------------------------------------------------------------------------
 
-pub fn update(mut s: AppState, move msg: Msg) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn update(mut s: AppState, move msg: Msg) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     match msg {
         .Tick => Vec.new()
         .AudioEvent(ev) => s.apply_audio_event(move ev)

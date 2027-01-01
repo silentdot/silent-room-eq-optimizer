@@ -10,7 +10,7 @@ priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
 }
 
-priv fn make_state(tag: str) -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn make_state(tag: str) -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let rec = "test_tmp/rec_${tag}"
     let apo_dir = "test_tmp/apo_${tag}"
     let eq = sreq.apo.EqManager.EqualizerApo(sreq.apo.ApoManager.new(apo_dir))
@@ -156,7 +156,7 @@ test "cli ignores unknown flags/names and later flags win" {
 
 test "window title switches by platform and sizes match spec" {
     assert window_title(false) == "Silent Room EQ — UMIK-1 & Equalizer APO"
-    assert window_title(true) == "Silent Room EQ — UMIK-1 & SoundSource"
+    assert window_title(true) == "Silent Room EQ — UMIK-1 & Process Tap"
     assert WINDOW_INITIAL_W == 1240.0_f32
     assert WINDOW_INITIAL_H == 840.0_f32
     assert WINDOW_MIN_W == 920.0_f32
@@ -385,7 +385,7 @@ test "level check and trueplay events map to ui_state events" {
 // ---------------------------------------------------------------------------
 
 test "audio action dispatch starts, stops, cancels and shuts down engine jobs" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let now = 5_000_000_000u64
         let evs: Vec<sreq.ui_state.AudioEvent> = Vec.new()
@@ -465,7 +465,7 @@ test "audio action dispatch starts, stops, cancels and shuts down engine jobs" {
 }
 
 test "discover and refresh actions produce hardware and devices events" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let now = 1_000_000_000u64
         let evs: Vec<sreq.ui_state.AudioEvent> = Vec.new()
@@ -503,7 +503,7 @@ test "discover and refresh actions produce hardware and devices events" {
 }
 
 test "poll_engine on an idle engine returns no events" {
-    provide { sreq.audio.NativeAudio } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap } {
         let engine = sreq.audio.AudioEngine.new()
         let evs = poll_engine(mut engine, 1_000_000_000u64)
         assert evs.len() == 0u64
@@ -516,7 +516,7 @@ test "poll_engine on an idle engine returns no events" {
 // ---------------------------------------------------------------------------
 
 test "apply_msg feeds RefreshDevices action/event round-trip through update" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let s = make_state("refresh")
         let now = 1_000_000_000u64
@@ -532,7 +532,7 @@ test "apply_msg feeds RefreshDevices action/event round-trip through update" {
 }
 
 test "apply_msg Tick with idle engine does not mutate state" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let s = make_state("tick")
         let rev_before = s.content_rev
@@ -543,7 +543,7 @@ test "apply_msg Tick with idle engine does not mutate state" {
 }
 
 test "start_initial with --demo scene loads Review and skips hardware discovery" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let s = make_state("start_demo")
         start_initial(mut engine, mut s, .Some(sreq.ui_state.DemoScene.Demo), 1_000_000_000u64)
@@ -558,7 +558,7 @@ test "start_initial with --demo scene loads Review and skips hardware discovery"
 }
 
 test "start_initial without scene triggers DiscoverHardware then StartLiveMeter" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let s = make_state("start_auto")
         start_initial(mut engine, mut s, .None, 1_000_000_000u64)
@@ -577,7 +577,7 @@ test "start_initial without scene triggers DiscoverHardware then StartLiveMeter"
 }
 
 test "state lifecycle: RunDemo then CancelMeasurement dispatch stays consistent" {
-    provide { sreq.audio.NativeAudio, std.sys.Host } {
+    provide { sreq.audio.NativeAudio, sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let engine = sreq.audio.AudioEngine.new()
         let s = make_state("lifecycle")
         let now = 2_000_000_000u64
@@ -604,7 +604,7 @@ test "state lifecycle: RunDemo then CancelMeasurement dispatch stays consistent"
 // ---------------------------------------------------------------------------
 
 test "draw_app renders Prepare, Measuring, Review and History headlessly" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         remove_tree_quiet("test_tmp/rec_draw_screens")
         remove_tree_quiet("test_tmp/apo_draw_screens")
         let s = make_state("draw_screens")
@@ -656,7 +656,7 @@ test "draw_app keeps workspace geometry stable under the settings drawer" {
     assert sreq.ui_view.content_width(700.0_f32, sreq.ui_state.Screen.Prepare) == 444.0_f32
     assert sreq.ui_view.content_width(300.0_f32, sreq.ui_state.Screen.History) == 432.0_f32
 
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = make_state("draw_settings")
         let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
@@ -690,7 +690,7 @@ test "draw_app keeps workspace geometry stable under the settings drawer" {
 }
 
 test "draw_app shows notice banner, select scrim and settings drawer overlays" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = make_state("draw_overlays")
         let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
@@ -735,7 +735,7 @@ test "draw_app shows notice banner, select scrim and settings drawer overlays" {
 }
 
 test "draw_app Prepare Demo button and scrim click dispatch through the real view" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = make_state("draw_click")
         let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
@@ -798,7 +798,7 @@ test "draw_app Prepare Demo button and scrim click dispatch through the real vie
 }
 
 test "draw_app renders the iso_spl and demo_settings scenes with the drawer open" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = make_state("draw_scenes")
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1240.0_f32, 840.0_f32)
         let sh = ui.FakeShell {}
@@ -836,13 +836,13 @@ priv fn update_view_test(
     mut s: sreq.ui_state.AppState,
     move msg: sreq.ui_state.Msg,
     move cmds: ui.Cmds<sreq.ui_state.Msg>,
-) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let _ = sreq.ui_state.update(mut s, move msg)
     move cmds
 }
 
 test "settings motion keeps the analyzer and inspector fixed on every frame" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = make_state("settings_motion")
         let _ = s.load_scene(.Demo)
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1240.0_f32, 840.0_f32)
@@ -884,7 +884,7 @@ test "settings motion keeps the analyzer and inspector fixed on every frame" {
 }
 
 test "minimum window keeps all workspaces usable, including reduced motion" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         for scene in [sreq.ui_state.DemoScene.Prepare, .LevelCheck, .Measuring, .Demo, .DemoSettings, .IsoSpl, .History] {
             let s = make_state("min_window")
             if scene == sreq.ui_state.DemoScene.History {

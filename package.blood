@@ -1,6 +1,6 @@
 Package {
     name: "silent_room_eq"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "sreq.main"
     src: "src"
     toolchain: "0.0.30"
@@ -19,7 +19,7 @@ Package {
     ]
     test_caps: [.Fs, .Env, .Clock, .Process]
     ffi: .Some { value: Ffi {
-        symbols: ["na_*", "blood_win_*"]
+        symbols: ["na_*", "blood_win_*", "sreq_tap_*"]
         windows: Link {
             c_sources: ["c/native_audio_win.c"]
             include_dirs: ["c"]
@@ -31,7 +31,9 @@ Package {
             c_sources: ["c/native_audio_macos.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c23"]
-            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+            lib_dirs: ["target/tap"]
+            libs: ["processtap", "c++"]
+            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation", "Foundation"]
         }
     } }
 }

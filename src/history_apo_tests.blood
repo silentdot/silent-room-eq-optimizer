@@ -46,6 +46,8 @@ priv fn make_status_base() -> sreq.apo.ApoStatus {
         backend_name: "Equalizer APO".clone(),
         short_name: "APO".clone(),
         external_eq_name: .None,
+        preamp_db: 0.0,
+        status_detail: .None,
     }
 }
 
@@ -54,7 +56,7 @@ priv fn make_status_base() -> sreq.apo.ApoStatus {
 // ===========================================================================
 
 test "saves_loads_computes_all_three_eq_profiles_and_deletes_measurement" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("history_meas")
         remove_tree_quiet(dir)
 
@@ -101,7 +103,7 @@ test "saves_loads_computes_all_three_eq_profiles_and_deletes_measurement" {
 }
 
 test "loads_legacy_recording_csv_without_metadata_headers" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("history_legacy")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -146,7 +148,7 @@ test "formats_and_parses_equalizer_apo_roundtrip" {
 }
 
 test "loudness_matched_bypass_is_detected_as_bypass_with_preamp" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("apo_bypass")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -167,7 +169,7 @@ test "loudness_matched_bypass_is_detected_as_bypass_with_preamp" {
 }
 
 test "status_detects_active_rune_eq_identity_after_restart" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("apo_active")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -309,7 +311,7 @@ test "compute_eq_fingerprint_matches_rust_format" {
 }
 
 test "save_measurement_writes_exact_csv_headers_calibration_and_last_file" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("history_csv_exact")
         remove_tree_quiet(dir)
 
@@ -369,7 +371,7 @@ test "save_measurement_writes_exact_csv_headers_calibration_and_last_file" {
 }
 
 test "parse_measurement_csv_defaults_and_row_filtering" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("history_parse_edges")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -423,7 +425,7 @@ test "parse_measurement_csv_defaults_and_row_filtering" {
 }
 
 test "combined_and_room_companion_sorting_and_hiding" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("history_hiding")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -451,7 +453,7 @@ test "combined_and_room_companion_sorting_and_hiding" {
 }
 
 test "default_recordings_dir_prefers_existing_recordings_candidate" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let had_recordings: bool = try { std.sys.Fs.exists("recordings")? } catch { _ => false }
         if had_recordings {
             // Never touch a pre-existing recordings directory.
@@ -566,7 +568,7 @@ test "parse_apo_filters_handles_case_types_off_and_incomplete_lines" {
 }
 
 test "apo_flat_bypass_reactivate_and_restore_cycle" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("apo_cycle")
         remove_tree_quiet(dir)
         std.sys.Fs.make_dir_all(dir)?
@@ -702,7 +704,7 @@ test "apo_flat_bypass_reactivate_and_restore_cycle" {
 }
 
 test "apo_not_installed_and_error_messages" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("apo_missing_dir")
         remove_tree_quiet(dir)
         let mgr = sreq.apo.ApoManager.new(dir)
@@ -778,11 +780,11 @@ test "apo_mode_labels_and_status_mode_label_variants" {
 
     let st = make_status_base()
     assert st.mode_label() == "Custom APO Config"
-    st.short_name = "SoundSource".clone()
-    st.backend_name = "SoundSource".clone()
-    assert st.mode_label() == "Custom SoundSource Config"
+    st.short_name = "Process Tap".clone()
+    st.backend_name = "Core Audio Process Tap".clone()
+    assert st.mode_label() == "Custom Process Tap Config"
     st.mode = .NotInstalled
-    assert st.mode_label() == "SoundSource Not Found"
+    assert st.mode_label() == "Core Audio Process Tap Not Found"
     st.mode = .PeaceEq
     st.external_eq_name = .None
     assert st.mode_label() == "Peace EQ Active"
@@ -794,13 +796,13 @@ test "apo_mode_labels_and_status_mode_label_variants" {
     assert st.mode_label() == "Bypassed (EQ Off)"
 }
 
-test "eq_manager_facade_dispatches_to_apo_and_soundsource" {
-    provide { std.sys.Host } {
+test "eq_manager_facade_dispatches_to_apo_and_process_tap" {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let auto = sreq.apo.EqManager.default()
         if std.os.target() is .MacOs {
-            assert auto.backend_name() == "SoundSource"
-            assert auto.short_name() == "SoundSource"
-            assert auto.restore_label() == "Vorheriges SoundSource-EQ wiederherstellen"
+            assert auto.backend_name() == "Core Audio Process Tap"
+            assert auto.short_name() == "Process Tap"
+            assert auto.restore_label() == "Vorheriges EQ wiederherstellen"
         } else {
             assert auto.backend_name() == "Equalizer APO"
             assert auto.short_name() == "APO"
@@ -841,37 +843,62 @@ test "eq_manager_facade_dispatches_to_apo_and_soundsource" {
         assert restore_msg == "Restored original config.txt (Peace EQ)"
         remove_tree_quiet(dir)
 
-        let ss: sreq.apo.EqManager = .SoundSource(sreq.soundsource.SoundSourceManager.new(test_dir("ss_data")))
-        assert ss.backend_name() == "SoundSource"
-        assert ss.short_name() == "SoundSource"
-        assert ss.restore_label() == "Vorheriges SoundSource-EQ wiederherstellen"
-        let ss_status = ss.status()
-        assert ss_status.mode == sreq.apo.ApoMode.NotInstalled
-        assert ss_status.backend_name == "SoundSource"
-        assert ss_status.short_name == "SoundSource"
-        assert ss_status.mode_label() == "SoundSource Not Found"
-        match ss.apply_rune_eq_with_meta(sol, profile.name, "Harman Room", .None, .None, .None) {
-            .Ok(_) => assert false,
-            .Err(_) => {}
+        let tap_dir = test_dir("tap_data");
+        remove_tree_quiet(tap_dir);
+        let tap: sreq.apo.EqManager = .ProcessTap(sreq.macos_tap.MacosTapManager.new(tap_dir))
+        assert tap.backend_name() == "Core Audio Process Tap"
+        assert tap.short_name() == "Process Tap"
+        assert tap.restore_label() == "Vorheriges EQ wiederherstellen"
+        let tap_status = tap.status()
+        assert tap_status.backend_name == "Core Audio Process Tap"
+        assert tap_status.short_name == "Process Tap"
+        if sreq.macos_tap.MacosTapManager.is_supported() {
+            assert tap_status.installed
+            assert tap_status.writable
+            assert tap_status.mode == sreq.apo.ApoMode.Bypass
+            match tap_status.status_detail {
+                .Some(d) => assert d.contains("Bildschirm- & Systemaudioaufnahme")
+                .None => assert false
+            }
+            let tap_msg: str = ok_or(tap.apply_rune_eq_with_meta(sol, profile.name, "Harman Room", .Some("h_tap"), .None, .None), "")
+            assert tap_msg.contains("Process Tap")
+            assert tap.status().mode == sreq.apo.ApoMode.RuneEq
+            let tap_flat: str = ok_or(tap.set_measurement_flat(), "")
+            assert tap_flat.contains("Flat")
+            assert tap.status().mode == sreq.apo.ApoMode.Bypass
+            assert unit_ok(tap.reactivate_rune_eq())
+            assert tap.status().mode == sreq.apo.ApoMode.RuneEq
+            let tap_bypass: str = ok_or(tap.set_bypass(.Some(-3.0)), "")
+            assert tap_bypass.contains("-3.0 dB")
+            let tap_restore: str = ok_or(tap.restore_previous(), "")
+            assert tap_restore.contains("wiederhergestellt")
+        } else {
+            assert tap_status.mode == sreq.apo.ApoMode.NotInstalled
+            assert tap_status.mode_label() == "Core Audio Process Tap Not Found"
+            match tap.apply_rune_eq_with_meta(sol, profile.name, "Harman Room", .None, .None, .None) {
+                .Ok(_) => assert false,
+                .Err(_) => {}
+            }
+            match tap.set_measurement_flat() {
+                .Ok(_) => assert false,
+                .Err(_) => {}
+            }
+            match tap.set_bypass(.None) {
+                .Ok(_) => assert false,
+                .Err(_) => {}
+            }
+            match tap.restore_previous() {
+                .Ok(_) => assert false,
+                .Err(_) => {}
+            }
+            assert unit_ok(tap.reactivate_rune_eq())
         }
-        match ss.set_measurement_flat() {
-            .Ok(_) => assert false,
-            .Err(_) => {}
-        }
-        match ss.set_bypass(.None) {
-            .Ok(_) => assert false,
-            .Err(_) => {}
-        }
-        match ss.restore_previous() {
-            .Ok(_) => assert false,
-            .Err(_) => {}
-        }
-        assert unit_ok(ss.reactivate_rune_eq())
+        remove_tree_quiet(tap_dir)
     }
 }
 
 test "export_file_saving_writes_into_exports" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let dir: str = test_dir("exports_test")
         remove_tree_quiet(dir)
         let content = "# Exported config\nPreamp: -1.0 dB\n"

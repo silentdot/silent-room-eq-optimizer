@@ -12,7 +12,7 @@ priv fn near(a: f32, b: f32) -> bool {
     std.f32.abs(a - b) <= 0.05_f32
 }
 
-priv fn new_state() -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn new_state() -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     sreq.ui_state.AppState.new_with_recordings_dir(
         r"C:\Users\chris\AppData\Local\Temp\opencode\work_ui_view_chrome_missing_recordings",
     )
@@ -150,7 +150,7 @@ priv fn test_update(
     mut s: sreq.ui_state.AppState,
     move msg: sreq.ui_state.Msg,
     move cmds: ui.Cmds<sreq.ui_state.Msg>,
-) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, sreq.macos_tap.NativeProcessTap } {
     let _actions = sreq.ui_state.update(mut s, move msg)
     move cmds
 }
@@ -188,7 +188,7 @@ priv fn assert_absent<Msg>(w: ui.Scene<Msg>, id: ui.Id, label: str) needs { std.
 // ── 1. Titlebar ─────────────────────────────────────────────────────────────
 
 test "titlebar renders windows and macOS chrome cleanly and wires settings" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     let w = ui.Scene.open<sreq.ui_state.Msg>(2048u64, 1220.0_f32, 800.0_f32)
@@ -228,7 +228,7 @@ test "titlebar renders windows and macOS chrome cleanly and wires settings" {
 // ── 2. Prepare screen ───────────────────────────────────────────────────────
 
 test "prepare screen renders normal state, notice dismiss and zone pick cleanly" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     s.apo_status.mode = sreq.apo.ApoMode.RuneEq
@@ -272,7 +272,7 @@ test "prepare screen renders normal state, notice dismiss and zone pick cleanly"
 }
 
 test "prepare screen renders calibrated and uncalibrated level-check cards cleanly" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     force_not_installed(mut s)
@@ -311,7 +311,7 @@ test "prepare screen renders calibrated and uncalibrated level-check cards clean
 // ── 3. Measuring screen ─────────────────────────────────────────────────────
 
 test "measuring screen renders TruePlay live chart cleanly and cancel wires state" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     force_not_installed(mut s)
     s.step = sreq.ui_state.Screen.Measuring
@@ -362,7 +362,7 @@ test "measuring screen renders TruePlay live chart cleanly and cancel wires stat
 }
 
 test "measuring screen renders sweep progress and phase-2 interstitial cleanly" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     force_not_installed(mut s)
     s.step = sreq.ui_state.Screen.Measuring
@@ -406,7 +406,7 @@ test "measuring screen renders sweep progress and phase-2 interstitial cleanly" 
 // ── 4. Club SPL Panel ───────────────────────────────────────────────────────
 
 test "spl club panel renders ISO/DIN hero telemetry and table cleanly and toggles" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     force_not_installed(mut s)
@@ -440,7 +440,7 @@ test "spl club panel renders ISO/DIN hero telemetry and table cleanly and toggle
 // ── 5. Hardware & System Settings drawer ────────────────────────────────────
 
 test "settings drawer renders hardware controls cleanly and wires pick/close" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     force_not_installed(mut s)
@@ -486,7 +486,7 @@ test "settings drawer renders hardware controls cleanly and wires pick/close" {
 }
 
 test "settings drawer shows open dropdown overlay, picks option, dismisses on scrim click" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     force_not_installed(mut s)
@@ -532,7 +532,7 @@ test "settings drawer shows open dropdown overlay, picks option, dismisses on sc
 }
 
 test "settings drawer backdrop scrim emits Msg.CloseSettings on outside click" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
     let s = new_state()
     seed_hardware(mut s)
     force_not_installed(mut s)
@@ -550,7 +550,7 @@ test "settings drawer backdrop scrim emits Msg.CloseSettings on outside click" {
 }
 
 test "device menus stay anchored and empty devices cannot be selected" {
-    provide { std.sys.Host } {
+    provide { sreq.macos_tap.NativeProcessTap, std.sys.Host } {
         let s = new_state()
         s.show_settings = true
         let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 920.0_f32, 640.0_f32)
