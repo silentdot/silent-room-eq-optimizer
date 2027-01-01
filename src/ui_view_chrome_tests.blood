@@ -1,0 +1,587 @@
+﻿namespace sreq.ui_view_chrome_tests
+
+// Headless FakeShell + OutlineText + ui.lint_layout tests for sreq.ui_view_chrome.
+// Covers Titlebar (Windows + macOS), Prepare (normal, history, notice, level check,
+// calibrated + uncalibrated), Measuring (TruePlay live chart, sweep progress, phase 2),
+// SPL dock (collapsed + expanded ISO/DIN panel) and the Settings drawer (open, dropdown
+// open, scrim dismiss, close, channel pick, auto-gain toggle).
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 0.05_f32
+}
+
+priv fn new_state() -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    sreq.ui_state.AppState.new_with_recordings_dir(
+        r"C:\Users\chris\AppData\Local\Temp\opencode\work_ui_view_chrome_missing_recordings",
+    )
+}
+
+priv fn force_not_installed(mut s: sreq.ui_state.AppState) {
+    s.apo_status.installed = false
+    s.apo_status.writable = false
+    s.apo_status.mode = sreq.apo.ApoMode.NotInstalled
+    s.apo_status.has_backup = false
+    s.apo_status.has_peace = false
+    s.apo_status.active_rune_eq = .None
+    s.apo_status.peace_filter_count = 0u64
+}
+
+priv fn seed_hardware(mut s: sreq.ui_state.AppState) {
+    let inputs: Vec<str> = Vec.new()
+    inputs.push("UMIK-1 #7167223")
+    inputs.push("Mikrofon (Realtek Audio)")
+    let outputs: Vec<str> = Vec.new()
+    outputs.push("Lautsprecher (Realtek Audio)")
+    outputs.push("Kopfhörer (USB DAC)")
+    s.devices = sreq.ui_state.AudioDeviceList {
+        inputs: inputs
+        outputs: outputs
+        recommended_input: .Some("UMIK-1 #7167223")
+        recommended_output: .Some("Lautsprecher (Realtek Audio)")
+    }
+    s.selected_input = .Some("UMIK-1 #7167223")
+    s.selected_output = .Some("Lautsprecher (Realtek Audio)")
+    let cals: Vec<sreq.calibration.CalibrationFile> = Vec.new()
+    cals.push(sreq.calibration.CalibrationFile {
+        path: "90deg.txt"
+        display_name: "UMIK-1 #7167223 (90° Room)"
+        serial_number: .Some("7167223")
+        sens_factor_db: 0.0_f64
+        is_90deg: true
+        points: Vec.new()
+    })
+    cals.push(sreq.calibration.CalibrationFile {
+        path: "0deg.txt"
+        display_name: "UMIK-1 #7167223 (0° On-Axis)"
+        serial_number: .Some("7167223")
+        sens_factor_db: 0.0_f64
+        is_90deg: false
+        points: Vec.new()
+    })
+    s.calibrations = cals
+    s.selected_cal_idx = .Some(0u64)
+}
+
+priv fn make_history_entry() -> sreq.history.MeasurementHistoryEntry {
+    sreq.history.MeasurementHistoryEntry {
+        id: "hist_1"
+        name: "Messung 1"
+        mode_tag: "combined"
+        created_unix: 0u64
+        sample_rate: 48000u32
+        calibration_used: .None
+        raw_response: sreq.dsp.FrequencyResponse {
+            freqs: Vec.new()
+            spl_db: Vec.new()
+            label: ""
+        }
+        file_path: "recordings/measurement_1.csv"
+    }
+}
+
+priv fn make_live_reading() -> sreq.dsp.LiveSplReading {
+    sreq.dsp.LiveSplReading {
+        rms_dbfs: -41.4_f32
+        peak_dbfs: -31.2_f32
+        dba_fast: 73.8_f32
+        dbb_fast: 76.2_f32
+        dbc_fast: 78.6_f32
+        dba_slow: 73.5_f32
+        dbb_slow: 75.9_f32
+        dbc_slow: 78.4_f32
+        laeq_short: 73.6_f32
+        lbeq_short: 76.0_f32
+        lceq_short: 78.5_f32
+        laeq_long: 70.9_f32
+        lbeq_long: 73.2_f32
+        lceq_long: 75.5_f32
+        lc_peak: 86.2_f32
+        elapsed_sec: 142u32
+    }
+}
+
+// ── Draw harnesses ──────────────────────────────────────────────────────────
+
+priv fn draw_titlebar_win(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    v.col("page", ui.Box.fill(), |mut v| {
+        sreq.ui_view_chrome.build_titlebar(mut v, s, false)
+    })
+}
+
+priv fn draw_titlebar_mac(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    v.col("page", ui.Box.fill(), |mut v| {
+        sreq.ui_view_chrome.build_titlebar(mut v, s, true)
+    })
+}
+
+priv fn draw_prepare(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: bg }, |mut v| {
+        sreq.ui_view_chrome.build_prepare_screen(mut v, s, 0u64, 1172.0_f32)
+    })
+}
+
+priv fn draw_measuring(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: bg }, |mut v| {
+        sreq.ui_view_chrome.build_measuring_screen(mut v, s, 230_000_000u64, 1172.0_f32)
+    })
+}
+
+priv fn draw_spl_dock(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: bg }, |mut v| {
+        v.spacer("top_space", .Fill, .Fill)
+        sreq.ui_view_chrome.build_spl_footer_dock(mut v, s)
+    })
+}
+
+priv fn draw_drawer(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.stack("page", ui.Box.fill(), |mut v| {
+        v.col("main_bg", ui.Box { w: .Fill, h: .Fill, style: bg }, |mut v| { v.decorative() })
+        sreq.ui_view_chrome.build_settings_drawer(mut v, s)
+    })
+}
+
+priv fn test_update(
+    mut s: sreq.ui_state.AppState,
+    move msg: sreq.ui_state.Msg,
+    move cmds: ui.Cmds<sreq.ui_state.Msg>,
+) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _actions = sreq.ui_state.update(mut s, move msg)
+    move cmds
+}
+
+priv fn assert_clean<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if findings.len() > 0u64 {
+        let f = findings[0u64]
+        let msg = "${label}: ${findings.len()} layout finding(s); first: ${f.rule.slug()} — ${f.detail} @ x=${f.rect.x} y=${f.rect.y} w=${f.rect.w} h=${f.rect.h} measured=${f.measured} limit=${f.limit} node=${f.node}"
+        std.r#test.fail_msg(msg)
+    }
+}
+
+priv fn assert_no_canvas_overflow<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let canv = w.slab.v.decl.canvases
+    for i in 0..canv.len() {
+        if canv[i].dropped != 0u32 {
+            std.r#test.fail_msg("${label}: canvas ${i} dropped ${canv[i].dropped} primitives")
+        }
+    }
+}
+
+priv fn assert_has<Msg>(w: ui.Scene<Msg>, id: ui.Id, label: str) needs { std.test.Asserts } {
+    if w.rect_of(id) is .None {
+        std.r#test.fail_msg("missing rect: ${label}")
+    }
+}
+
+priv fn assert_absent<Msg>(w: ui.Scene<Msg>, id: ui.Id, label: str) needs { std.test.Asserts } {
+    if w.rect_of(id) is .Some(_) {
+        std.r#test.fail_msg("unexpected rect: ${label}")
+    }
+}
+
+// ── 1. Titlebar ─────────────────────────────────────────────────────────────
+
+test "titlebar renders windows and macOS chrome cleanly and wires settings" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    let w = ui.Scene.open<sreq.ui_state.Msg>(2048u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_titlebar_win)
+    assert_clean(w, "titlebar windows")
+    assert_no_canvas_overflow(w, "titlebar windows")
+
+    let top = ui.key("page").child("titlebar").child("titlebar_top")
+    let lead = top.child("titlebar_lead")
+    let right = top.child("titlebar_right")
+    assert_has(w, lead.child("titlebar_brand"), "titlebar_brand")
+    assert_has(w, lead.child("titlebar_brand").child("brand_mark").child("waves"), "brand waves")
+    assert_has(w, right.child("btn_toggle_settings"), "btn_toggle_settings")
+
+    let .Some(traffic) = w.rect_of(lead.child("titlebar_traffic_spacer")) else { assert false; return }
+    assert near(traffic.w, 14.0_f32)
+    let .Some(caption) = w.rect_of(right.child("titlebar_caption_spacer")) else { assert false; return }
+    assert near(caption.w, 138.0_f32)
+
+    // Settings toggle emits Msg.ToggleSettings -> state flips.
+    w.input_with(mut s, .Activate { id: right.child("btn_toggle_settings") }, draw_titlebar_win, test_update)
+    assert s.show_settings
+
+    // macOS traffic-light spacer 74 and caption tail 14.
+    let w2 = ui.Scene.open<sreq.ui_state.Msg>(2048u64, 1220.0_f32, 800.0_f32)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw_titlebar_mac)
+    assert_clean(w2, "titlebar macos")
+    let .Some(mac_traffic) = w2.rect_of(lead.child("titlebar_traffic_spacer")) else { assert false; return }
+    assert near(mac_traffic.w, 74.0_f32)
+    let .Some(mac_caption) = w2.rect_of(right.child("titlebar_caption_spacer")) else { assert false; return }
+    assert near(mac_caption.w, 14.0_f32)
+    }
+}
+
+// ── 2. Prepare screen ───────────────────────────────────────────────────────
+
+test "prepare screen renders normal state, notice dismiss and zone pick cleanly" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    s.apo_status.mode = sreq.apo.ApoMode.RuneEq
+    s.apo_status.installed = true
+    s.apo_status.writable = true
+    s.apo_status.has_backup = true
+    s.history_entries.push(make_history_entry())
+    s.active_history_id = .Some("hist_1")
+    s.notice = .Some(sreq.ui_state.Notice.info("Aktualisiert: 2 Eingänge, 2 Ausgänge erkannt."))
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_prepare)
+    assert_clean(w, "prepare normal")
+    assert_no_canvas_overflow(w, "prepare normal")
+
+    let inner = ui.key("page").child("prepare_scroll").child("prepare_center").child("prepare_inner")
+    assert_has(w, inner.child("notice_banner"), "notice_banner")
+    assert_has(w, inner.child("notice_banner").child("btn_dismiss_notice"), "dismiss_notice")
+    assert_has(w, inner.child("hw_strip").child("chip_mic"), "chip_mic")
+    assert_has(w, inner.child("hw_strip").child("chip_out"), "chip_out")
+    assert_has(w, inner.child("hw_strip").child("chip_apo"), "chip_apo")
+    assert_has(w, inner.child("mode_section").child("mode_cards").child("mode_listen"), "mode_listen")
+    assert_has(w, inner.child("mode_section").child("mode_cards").child("mode_room"), "mode_room")
+    assert_has(w, inner.child("mode_section").child("mode_cards").child("mode_combined"), "mode_combined")
+    assert_has(w, inner.child("mode_section").child("room_map"), "shared room map")
+    assert_has(w, inner.child("level_check_card").child("level_header").child("btn_level_check"), "btn_level_check")
+    assert_has(w, inner.child("level_check_card").child("cta_row").child("btn_start_wizard"), "btn_start_wizard")
+    assert_has(w, inner.child("level_check_card").child("cta_row").child("btn_quick_sweep"), "btn_quick_sweep")
+    assert_has(w, inner.child("level_check_card").child("cta_row").child("btn_demo_wizard"), "btn_demo_wizard")
+
+    // Notice dismiss emits DismissNotice -> notice cleared.
+    w.input_with(mut s, .Activate { id: inner.child("notice_banner").child("btn_dismiss_notice") }, draw_prepare, test_update)
+    assert s.notice.is_none()
+
+    // Zone card click emits SelectZone(RoomScan) -> selection updates.
+    let room_card_id = inner.child("mode_section").child("mode_cards").child("mode_room")
+    w.input_with(mut s, .Activate { id: room_card_id }, draw_prepare, test_update)
+    assert s.selected_scan_zone == sreq.ui_state.MeasurementZone.RoomScan
+    }
+}
+
+test "prepare screen renders calibrated and uncalibrated level-check cards cleanly" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    force_not_installed(mut s)
+    s.level_check_running = true
+    s.level_check_has_result = true
+    s.level_check_rms = -41.4_f32
+    s.level_check_peak = -31.2_f32
+    s.level_check_reading = .Some(make_live_reading())
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_prepare)
+    assert_clean(w, "prepare level check calibrated")
+    assert_no_canvas_overflow(w, "prepare level check calibrated")
+    let inner = ui.key("page").child("prepare_scroll").child("prepare_center").child("prepare_inner")
+    assert_has(w, inner.child("level_check_card"), "level_check_card")
+    assert_has(w, inner.child("level_check_card").child("level_header").child("level_status_badge"), "level_status_badge")
+    assert_has(w, inner.child("level_check_card").child("level_header").child("level_value"), "level_value")
+    assert_has(w, inner.child("level_check_card").child("level_header").child("btn_level_check"), "btn_level_check running")
+    assert_has(w, inner.child("level_check_card").child("level_meter_box").child("level_segs"), "level_segs")
+
+    // Uncalibrated + fallback reading (level_check_reading None).
+    s.selected_cal_idx = .None
+    s.level_check_reading = .None
+    s.level_check_rms = -38.0_f32
+    s.level_check_peak = -20.0_f32
+    let w2 = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw_prepare)
+    assert_clean(w2, "prepare level check uncalibrated")
+    assert_no_canvas_overflow(w2, "prepare level check uncalibrated")
+    assert_has(w2, inner.child("level_check_card"), "level_check_card uncalibrated")
+    }
+}
+
+// ── 3. Measuring screen ─────────────────────────────────────────────────────
+
+test "measuring screen renders TruePlay live chart cleanly and cancel wires state" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    force_not_installed(mut s)
+    s.step = sreq.ui_state.Screen.Measuring
+    s.current_scan_zone = sreq.ui_state.MeasurementZone.ListeningPosition
+    s.measurement = .Some(sreq.dsp.simulate_room_measurement(.None))
+    s.refresh_review_smoothed_cache()
+    s.measure_phase = sreq.ui_state.MeasurementPhase.TruePlayRunning {
+        elapsed_sec: 11.4_f32
+        max_sec: 15.0_f32
+        frames_captured: 38u64
+        stability_pct: 92.0_f32
+        rms_dbfs: -24.5_f32
+    }
+    s.notice = .Some(sreq.ui_state.Notice.info("Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf."))
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(8192u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_measuring)
+    assert_clean(w, "measuring trueplay")
+    assert_no_canvas_overflow(w, "measuring trueplay")
+
+    let inner = ui.key("page").child("measuring_scroll").child("measuring_inner")
+    assert_has(w, inner.child("measuring_header"), "measuring_header")
+    assert_has(w, inner.child("notice_banner"), "measuring notice")
+    assert_has(w, inner.child("meas_stats_card"), "meas_stats_card")
+    assert_has(w, inner.child("meas_stats_card").child("meas_stats_row").child("meas_room_vis"), "meas_room_vis")
+    assert_has(w, inner.child("meas_stats_card").child("meas_stats_row").child("meas_mid").child("meas_progress"), "meas_progress")
+    let tiles = inner.child("meas_stats_card").child("meas_stats_row").child("meas_mid").child("meas_tiles")
+    assert_has(w, tiles.child("tp_frames"), "tp_frames")
+    assert_has(w, tiles.child("tp_stab"), "tp_stab")
+    assert_has(w, tiles.child("tp_rms"), "tp_rms")
+    assert_has(w, inner.child("meas_stats_card").child("meas_stats_row").child("meas_vu"), "meas_vu")
+    assert_has(w, inner.child("meas_chart_card"), "meas_chart_card")
+    assert_has(w, inner.child("meas_chart_card").child("meas_live_chart"), "meas_live_chart")
+    assert_has(w, inner.child("meas_chart_card").child("meas_live_chart").child("content").child("body").child("plot"), "live plot")
+    assert_has(w, inner.child("meas_actions").child("btn_finish_trueplay"), "btn_finish_trueplay")
+    assert_has(w, inner.child("meas_actions").child("btn_cancel_measure"), "btn_cancel_measure")
+
+    // Two plot series canvases + grid + animated room pulse.
+    assert w.slab.v.decl.canvases.len() >= 4u64
+
+    // Cancel emits Msg.CancelMeasurement -> reset to Prepare.
+    w.input_with(mut s, .Activate { id: inner.child("meas_actions").child("btn_cancel_measure").child("action") }, draw_measuring, test_update)
+    assert s.step == sreq.ui_state.Screen.Prepare
+    assert s.pending_room_phase == false
+    assert_has(w, ui.key("page").child("measuring_scroll"), "measuring still drawn")
+    }
+}
+
+test "measuring screen renders sweep progress and phase-2 interstitial cleanly" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    force_not_installed(mut s)
+    s.step = sreq.ui_state.Screen.Measuring
+    s.current_scan_zone = sreq.ui_state.MeasurementZone.ListeningPosition
+    s.measure_phase = sreq.ui_state.MeasurementPhase.Running {
+        fraction: 0.42_f32
+        rms_dbfs: -30.0_f32
+        stage: "Sweep läuft…"
+    }
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_measuring)
+    assert_clean(w, "measuring sweep")
+    assert_no_canvas_overflow(w, "measuring sweep")
+    let inner = ui.key("page").child("measuring_scroll").child("measuring_inner")
+    assert_has(w, inner.child("meas_stats_card"), "meas_stats_card")
+    assert_has(w, inner.child("meas_chart_empty"), "meas_chart_empty")
+    assert_absent(w, inner.child("meas_actions").child("btn_finish_trueplay"), "btn_finish_trueplay absent for sweep")
+    assert_has(w, inner.child("meas_actions").child("btn_cancel_measure"), "btn_cancel_measure sweep")
+
+    // Pending Phase 2 interstitial.
+    s.pending_room_phase = true
+    s.measure_phase = sreq.ui_state.MeasurementPhase.Idle
+    s.notice = .Some(sreq.ui_state.Notice.success("38 Messwerte für die Hörposition erfasst."))
+    let w2 = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw_measuring)
+    assert_clean(w2, "measuring phase2")
+    assert_no_canvas_overflow(w2, "measuring phase2")
+    let inner2 = ui.key("page").child("measuring_scroll").child("measuring_inner")
+    assert_has(w2, inner2.child("phase2_card"), "phase2_card")
+    assert_has(w2, inner2.child("phase2_card").child("phase2_row").child("phase2_room"), "phase2_room")
+    assert_has(w2, inner2.child("phase2_card").child("phase2_row").child("phase2_text").child("phase2_title"), "phase2_title")
+    assert_has(w2, inner2.child("phase2_card").child("phase2_row").child("phase2_text").child("phase2_actions").child("btn_start_phase2"), "btn_start_phase2")
+    assert_has(w2, inner2.child("phase2_card").child("phase2_row").child("phase2_text").child("phase2_actions").child("btn_skip_phase2"), "btn_skip_phase2")
+    assert_absent(w2, inner2.child("meas_stats_card"), "meas_stats_card absent in phase2")
+    }
+}
+
+// ── 4. Club SPL Panel ───────────────────────────────────────────────────────
+
+test "spl club panel renders ISO/DIN hero telemetry and table cleanly and toggles" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    force_not_installed(mut s)
+    s.live_meter_active = true
+    s.show_spl_iso_panel = true
+    s.live_spl = .Some(make_live_reading())
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(2048u64, 1020.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_spl_dock)
+    assert_clean(w, "spl club panel")
+
+    let panel = ui.key("page").child("spl_iso_panel")
+    let body = panel.child("spl_iso_body")
+    assert_has(w, body.child("iso_header").child("spl_cal_badge"), "spl_cal_badge")
+    assert_has(w, body.child("iso_header").child("spl_din_badge"), "spl_din_badge")
+    assert_has(w, body.child("iso_header").child("btn_reset_spl"), "btn_reset_spl")
+    assert_has(w, body.child("iso_header").child("btn_toggle_iso_spl"), "btn_toggle_iso_spl")
+    assert_has(w, body.child("spl_hero_tiles").child("spl_tile_dba"), "spl_tile_dba")
+    assert_has(w, body.child("spl_hero_tiles").child("spl_tile_dbc"), "spl_tile_dbc")
+    assert_has(w, body.child("iso_table").child("iso_row_a"), "iso_row_a")
+    assert_has(w, body.child("iso_table").child("iso_row_b"), "iso_row_b")
+    assert_has(w, body.child("iso_table").child("iso_row_c"), "iso_row_c")
+
+    // Toggle button emits Msg.ToggleSplIsoPanel -> collapses.
+    w.input_with(mut s, .Activate { id: body.child("iso_header").child("btn_toggle_iso_spl").child("action") }, draw_spl_dock, test_update)
+    assert !s.show_spl_iso_panel
+    }
+}
+
+// ── 5. Hardware & System Settings drawer ────────────────────────────────────
+
+test "settings drawer renders hardware controls cleanly and wires pick/close" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    force_not_installed(mut s)
+    s.show_settings = true
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+    assert_clean(w, "settings drawer open")
+
+    let layer = ui.key("page").child("settings_drawer_layer")
+    let shell = layer.child("settings_drawer_row").child("settings_panel_shell")
+    assert_has(w, layer.child("settings_scrim"), "settings_scrim")
+    assert_has(w, shell, "settings_panel_shell")
+    let .Some(shell_rect) = w.rect_of(shell) else { assert false; return }
+    assert near(shell_rect.w, 340.0_f32)
+    assert near(shell_rect.x, 880.0_f32)
+
+    let drawer = shell.child("settings_scroll").child("settings_drawer")
+    assert_has(w, drawer.child("drawer_header").child("btn_close_settings"), "btn_close_settings")
+    assert_has(w, drawer.child("drawer_audio_header").child("btn_refresh_devs"), "btn_refresh_devs")
+    assert_has(w, drawer.child("field_cal").child("cal_select").child("trigger").child("action"), "cal_select")
+    assert_has(w, drawer.child("field_input").child("input_select").child("trigger").child("action"), "input_select")
+    assert_has(w, drawer.child("field_output").child("output_select").child("trigger").child("action"), "output_select")
+    assert_has(w, drawer.child("field_channel").child("channel_seg"), "channel_seg")
+    assert_has(w, drawer.child("field_dur_lvl").child("field_dur").child("dur_seg"), "dur_seg")
+    assert_has(w, drawer.child("field_dur_lvl").child("field_lvl").child("lvl_seg"), "lvl_seg")
+    assert_has(w, drawer.child("apo_status_line"), "apo_status_line")
+    assert_has(w, drawer.child("btn_restore_peace"), "btn_restore_peace")
+    assert_has(w, drawer.child("btn_reset_drawer"), "btn_reset_drawer")
+    assert_absent(w, drawer.child("field_cal").child("cal_select").child("menu"), "cal menu closed")
+
+    // Channel segmented pick emits Msg.ChannelPick(1) -> Left.
+    let seg_left = drawer.child("field_channel").child("channel_seg").child("seg_1")
+    w.input_with(mut s, .Activate { id: seg_left }, draw_drawer, test_update)
+    assert s.channel_mode == sreq.ui_state.OutputChannelMode.Left
+
+    // Close button emits Msg.CloseSettings.
+    let close_id = drawer.child("drawer_header").child("btn_close_settings").child("action")
+    w.input_with(mut s, .Activate { id: close_id }, draw_drawer, test_update)
+    assert !s.show_settings
+    }
+}
+
+test "settings drawer shows open dropdown overlay, picks option, dismisses on scrim click" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    force_not_installed(mut s)
+    s.show_settings = true
+    s.open_dropdown = .Some(sreq.ui_state.DropdownId.Calibration)
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+    assert_clean(w, "settings drawer dropdown open")
+
+    let layer = ui.key("page").child("settings_drawer_layer")
+    assert_has(w, layer.child("settings_select_scrim"), "settings_select_scrim")
+    let cal = layer
+        .child("settings_drawer_row")
+        .child("settings_panel_shell")
+        .child("settings_scroll")
+        .child("settings_drawer")
+        .child("field_cal")
+        .child("cal_select")
+    let menu_id = cal.child("menu")
+    assert_has(w, menu_id, "cal_select menu")
+    let .Some(menu_ix) = w.slab.shown.find(menu_id) else { assert false; return }
+    assert w.slab.shown.style[menu_ix].overlay && !w.slab.shown.style[menu_ix].blocks_input
+    assert_has(w, menu_id.index(0u64).child("item"), "cal option 0")
+    assert_has(w, menu_id.index(1u64).child("item"), "cal option 1")
+
+    // Pick option 1 -> ChooseCalibration(1) updates index and closes dropdown.
+    w.input_with(mut s, .Activate { id: menu_id.index(1u64).child("item") }, draw_drawer, test_update)
+    assert s.selected_cal_idx == .Some(1u64)
+    assert s.open_dropdown.is_none()
+
+    // Reopen and dismiss with a pointer click on the overlay scrim outside the menu.
+    s.open_dropdown = .Some(sreq.ui_state.DropdownId.Calibration)
+    let w2 = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw_drawer)
+    w2.input_with(mut s, .Down { x: 40.0_f32, y: 400.0_f32 }, draw_drawer, test_update)
+    w2.input_with(mut s, .Up { x: 40.0_f32, y: 400.0_f32 }, draw_drawer, test_update)
+    assert s.open_dropdown.is_none()
+    assert s.show_settings
+    }
+}
+
+test "settings drawer backdrop scrim emits Msg.CloseSettings on outside click" {
+    provide { std.sys.Host } {
+    let s = new_state()
+    seed_hardware(mut s)
+    force_not_installed(mut s)
+    s.show_settings = true
+
+    let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+    assert_clean(w, "settings drawer scrim")
+
+    w.input_with(mut s, .Down { x: 60.0_f32, y: 400.0_f32 }, draw_drawer, test_update)
+    w.input_with(mut s, .Up { x: 60.0_f32, y: 400.0_f32 }, draw_drawer, test_update)
+    assert !s.show_settings
+    }
+}
+
+test "device menus stay anchored and empty devices cannot be selected" {
+    provide { std.sys.Host } {
+        let s = new_state()
+        s.show_settings = true
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 920.0_f32, 640.0_f32)
+        let sh = ui.FakeShell {}
+        let drawer = ui.key("page").child("settings_drawer_layer").child("settings_drawer_row")
+            .child("settings_panel_shell").child("settings_scroll").child("settings_drawer")
+        let input = drawer.child("field_input").child("input_select")
+        let trigger = input.child("trigger").child("action")
+        let output = drawer.child("field_output")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+        let .Some(box) = w.rect_of(trigger) else { assert false; return }
+        w.input_with(mut s, .Down { x: box.x + 12.0_f32, y: box.y + 12.0_f32 }, draw_drawer, test_update)
+        w.input_with(mut s, .Up { x: box.x + 12.0_f32, y: box.y + 12.0_f32 }, draw_drawer, test_update)
+        assert s.open_dropdown.is_none() && s.selected_input.is_none()
+
+        seed_hardware(mut s)
+        for i in 0..8u64 { s.devices.inputs.push("Mikrofon ${i}") }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+        let .Some(before) = w.rect_of(output) else { assert false; return }
+        w.input_with(mut s, .Activate { id: trigger }, draw_drawer, test_update)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+        let .Some(after) = w.rect_of(output) else { assert false; return }
+        assert before.y == after.y && before.h == after.h
+        let .Some(menu) = w.rect_of(input.child("menu")) else { assert false; return }
+        assert menu.h <= 170.0_f32 && menu.bottom() <= 640.0_f32
+        assert_clean(w, "scrollable device menu")
+        w.input_with(mut s, .Key { key: .Escape }, draw_drawer, test_update)
+        assert s.show_settings && s.open_dropdown.is_none()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_drawer)
+        w.input_with(mut s, .Key { key: .Escape }, draw_drawer, test_update)
+        assert !s.show_settings
+    }
+}

@@ -1,0 +1,1647 @@
+namespace sreq.soundsource
+
+// Port of src/soundsource.rs — SoundSource 6 (macOS) integration backend.
+// Includes the Live AU fast path (aufx / sreq / Slnt): the Audio Unit is
+// attached once to the output device in Models.plist (disabling Headphone EQ);
+// afterwards apply/bypass/flat/reactivate only rewrite silent_room_eq_live.txt
+// (plus the sidecar/last-settings plist), never Models.plist.
+
+pub const SOUNDSOURCE_APP_PATH: str = "/Applications/SoundSource.app"
+pub const MODELS_FILENAME: str = "Models.plist"
+pub const PRESETS_FILENAME: str = "Presets.plist"
+pub const BACKUP_MODELS_FILENAME: str = "Models.backup.before_rune.plist"
+pub const BACKUP_PRESETS_FILENAME: str = "Presets.backup.before_rune.plist"
+pub const META_FILENAME: str = "silent_room_eq_meta.txt"
+pub const LAST_SETTINGS_FILENAME: str = "silent_room_eq_last.plist"
+pub const LIVE_CONFIG_FILENAME: str = "silent_room_eq_live.txt"
+
+pub const HEADPHONE_EQ_DESCRIPTOR: str = "com.rogueamoeba.Headphone EQ"
+pub const LIVE_AU_DESCRIPTOR: str = "aufx.Slnt.sreq"
+pub const LIVE_AU_BUNDLE_NAME: str = "SilentRoomEQ.component"
+pub const RUNE_PROFILE_UUID: str = "511E47E0-500D-4E00-8000-511E47E00001"
+pub const RUNE_EFFECT_UUID: str = "511E47E0-500D-4E00-8000-511E47E00002"
+pub const LIVE_AU_EFFECT_UUID: str = "511E47E0-500D-4E00-8000-511E47E00003"
+
+pub const RUNE_EQ_NAME_PREFIX: str = "Silent Room EQ"
+pub const RUNE_BYPASS_NAME: str = "Silent Room EQ (Bypass)"
+pub const RUNE_FLAT_NAME: str = "Silent Room EQ (Flat)"
+
+pub struct SoundSourceManager {
+    pub data_dir: str
+    pub manage_process: bool
+    pub prefer_live_au: bool
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn tmp_path(path: str) -> str {
+    std.path.with_extension_in(std.path.host_flavor(), path, "tmp") ?? path.clone()
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(s)
+    match r {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    let r: Option<i32> = try { .Some(std.num.parse_i32(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+    r
+}
+
+priv fn check_split(line: str) -> Option<(str, str)> {
+    let r: Result<std.text.Pair, std.NotFound> = try std.text.split_once(line, "=")
+    match r {
+        .Ok(p) => .Some((p.before.clone(), p.after.clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn opt_str_is(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p)
+    match r {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+    match r {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn stat_opt(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(p)
+    match r {
+        .Ok(st) => .Some(st)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    res
+}
+
+priv fn parent_opt(p: str) -> Option<str> {
+    let r: Result<str, std.NotFound> = try std.path.parent_in(std.path.host_flavor(), p)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn load_plist_opt(path: str) -> Option<sreq.plist.PlistValue> needs { std.sys.Fs } {
+    match sreq.plist.from_file(path) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn load_plist(path: str) -> Result<sreq.plist.PlistValue, str> needs { std.sys.Fs } {
+    match sreq.plist.from_file(path) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err("Failed to parse ${path}: ${e}")
+    }
+}
+
+priv fn read_bytes_labeled(path: str, label: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let rb: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match rb {
+        .Ok(b) => .Ok(b)
+        .Err(e) => .Err("${label}: ${e}")
+    }
+}
+
+priv fn write_file_atomic(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let tmp = tmp_path(path)
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp.clone(), bytes)
+    match w {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to write temp file ${tmp}: ${e}")
+    }
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp.clone(), path.clone())
+    match rn {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("Failed to rename ${tmp} -> ${path}: ${e}")
+    }
+}
+
+priv fn write_plist_xml_atomic(path: str, value: sreq.plist.PlistValue) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = sreq.plist.to_xml_bytes(value)
+    write_file_atomic(path, bytes)
+}
+
+priv fn pv_get_str(v: sreq.plist.PlistValue, key: str) -> Option<str> {
+    match sreq.plist.dict_get(v, key) {
+        .Some(x) => match sreq.plist.as_str(x) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn pv_get_bool(v: sreq.plist.PlistValue, key: str) -> Option<bool> {
+    match sreq.plist.dict_get(v, key) {
+        .Some(x) => sreq.plist.as_bool(x)
+        .None => .None
+    }
+}
+
+priv fn value_as_f64(v: sreq.plist.PlistValue) -> Option<f64> {
+    match sreq.plist.as_f64(v) {
+        .Some(x) => .Some(x)
+        .None => match sreq.plist.as_u64(v) {
+            .Some(u) => .Some(u.to_f64())
+            .None => .None
+        }
+    }
+}
+
+priv fn pv_get_f64(v: sreq.plist.PlistValue, key: str) -> Option<f64> {
+    match sreq.plist.dict_get(v, key) {
+        .Some(x) => value_as_f64(x)
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar metadata (silent_room_eq_meta.txt)
+
+priv struct SidecarMeta {
+    history_id: Option<str> = .None
+    target_curve: Option<str> = .None
+    name: Option<str> = .None
+    source_label: Option<str> = .None
+    preamp_db: Option<f64> = .None
+    filter_count: Option<u64> = .None
+}
+
+priv fn SidecarMeta.load(path: str) -> SidecarMeta needs { std.sys.Fs } {
+    let meta = SidecarMeta {}
+    let text_opt = read_text_opt(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return meta
+    }
+    let lines = text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li].clone()
+        li += 1
+        let pair_opt = check_split(line)
+        match pair_opt {
+            .Some(pair) => {
+                let (k, vraw) = pair
+                let v = std.text.trim(vraw)
+                if !v.is_empty() {
+                    let kt = std.text.trim(k)
+                    if kt == "history_id" {
+                        meta.history_id = .Some(v.clone())
+                    } else if kt == "target_curve" {
+                        meta.target_curve = .Some(v.clone())
+                    } else if kt == "name" {
+                        meta.name = .Some(v.clone())
+                    } else if kt == "source_label" {
+                        meta.source_label = .Some(v.clone())
+                    } else if kt == "preamp_db" {
+                        meta.preamp_db = parse_f64_opt(v)
+                    } else if kt == "filter_count" {
+                        meta.filter_count = parse_u64_opt(v)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    meta
+}
+
+priv fn SidecarMeta.format(m: SidecarMeta) -> str {
+    let out = ""
+    match m.history_id {
+        .Some(v) => {
+            out.push("history_id=")
+            out.push(v.clone())
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.target_curve {
+        .Some(v) => {
+            out.push("target_curve=")
+            out.push(v.clone())
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.name {
+        .Some(v) => {
+            out.push("name=")
+            out.push(v.clone())
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.source_label {
+        .Some(v) => {
+            out.push("source_label=")
+            out.push(v.clone())
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.preamp_db {
+        .Some(v) => {
+            out.push("preamp_db=")
+            out.push(std.text.fmt_f64_fixed(v, 2))
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match m.filter_count {
+        .Some(v) => {
+            out.push("filter_count=")
+            out.push_u64(v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live AU config (silent_room_eq_live.txt) — exact format parsed by
+// macos/au/SilentRoomEQ.mm:
+//   mode=<eq|flat|bypass>
+//   enabled=<1|0>
+//   preamp_db=<:.4>
+//   band=<type 1|2|3>,<freq:.3>,<gain:.4>,<q:.4>,<enabled 0|1>
+
+priv struct LiveAuConfig {
+    mode: str = ""
+    enabled: bool = false
+    preamp_db: f64 = 0.0
+    bands: Vec<sreq.eq.BiquadFilter> = []
+}
+
+priv fn load_live_au_config(path: str) -> LiveAuConfig needs { std.sys.Fs } {
+    let cfg = LiveAuConfig {}
+    let text_opt = read_text_opt(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return cfg
+    }
+    let lines = text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw = lines[li].clone()
+        li += 1
+        let line = std.text.trim(raw)
+        if line.len() > 0 && !line.starts_with("#") {
+            let pair_opt = check_split(line.clone())
+            match pair_opt {
+                .Some(pair) => {
+                    let (k, vraw) = pair
+                    let key = std.text.trim(k)
+                    let v = std.text.trim(vraw)
+                    if key == "mode" {
+                        cfg.mode = v.clone()
+                    } else if key == "enabled" {
+                        cfg.enabled = (v != "0") && !std.text.eq_ignore_ascii_case(v, "false")
+                    } else if key == "preamp_db" {
+                        match parse_f64_opt(v) {
+                            .Some(p) => { cfg.preamp_db = p }
+                            .None => {}
+                        }
+                    } else if key == "band" {
+                        let parts = std.text.split(v, ",")
+                        if parts.len() >= 4 {
+                            let type_code: i64 = parse_i64_opt(std.text.trim(parts[0].clone())) ?? 2
+                            let freq_hz: f64 = parse_f64_opt(std.text.trim(parts[1].clone())) ?? 0.0
+                            let gain_db: f64 = parse_f64_opt(std.text.trim(parts[2].clone())) ?? 0.0
+                            let q: f64 = parse_f64_opt(std.text.trim(parts[3].clone())) ?? 1.0
+                            let en = true
+                            if parts.len() >= 5 {
+                                match parse_i32_opt(std.text.trim(parts[4].clone())) {
+                                    .Some(n) => { en = n != 0i32 }
+                                    .None => {}
+                                }
+                            }
+                            if freq_hz > 0.0 {
+                                let ft: sreq.eq.FilterType = if type_code == 1 {
+                                    .LowShelf
+                                } else if type_code == 3 {
+                                    .HighShelf
+                                } else {
+                                    .Peaking
+                                }
+                                cfg.bands.push(sreq.eq.BiquadFilter {
+                                    enabled: en
+                                    filter_type: ft
+                                    freq_hz
+                                    gain_db
+                                    q
+                                })
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    cfg
+}
+
+priv fn LiveAuConfig.format(cfg: LiveAuConfig) -> str {
+    let out = ""
+    let mode: str = if cfg.mode.is_empty() { "bypass" } else { cfg.mode.clone() }
+    out.push("mode=")
+    out.push(mode)
+    out.push("\n")
+    out.push("enabled=")
+    if cfg.enabled {
+        out.push("1")
+    } else {
+        out.push("0")
+    }
+    out.push("\n")
+    out.push("preamp_db=")
+    out.push(std.text.fmt_f64_fixed(cfg.preamp_db, 4))
+    out.push("\n")
+    let bi: u64 = 0
+    while bi < cfg.bands.len() {
+        let tc: i64 = match cfg.bands[bi].filter_type {
+            .LowShelf => 1
+            .Peaking => 2
+            .HighShelf => 3
+        }
+        out.push("band=")
+        out.push_i64(tc)
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(cfg.bands[bi].freq_hz, 3))
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(cfg.bands[bi].gain_db, 4))
+        out.push(",")
+        out.push(std.text.fmt_f64_fixed(cfg.bands[bi].q, 4))
+        out.push(",")
+        if cfg.bands[bi].enabled {
+            out.push("1")
+        } else {
+            out.push("0")
+        }
+        out.push("\n")
+        bi += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// nodeSettings helpers
+
+priv fn build_node_settings(
+    name: str,
+    preamp_db: f64,
+    filters: Vec<sreq.eq.BiquadFilter>,
+) -> sreq.plist.PlistValue {
+    let bands: Vec<sreq.plist.PlistValue> = []
+    let fi: u64 = 0
+    while fi < filters.len() {
+        let type_code: i64 = match filters[fi].filter_type {
+            .LowShelf => 1
+            .Peaking => 2
+            .HighShelf => 3
+        }
+        let entries: Vec<sreq.plist.PlistEntry> = []
+        entries.push(sreq.plist.PlistEntry { key: "enabled", value: .Bool(filters[fi].enabled) })
+        entries.push(sreq.plist.PlistEntry { key: "freq", value: .Real(filters[fi].freq_hz) })
+        entries.push(sreq.plist.PlistEntry { key: "gain", value: .Real(filters[fi].gain_db) })
+        entries.push(sreq.plist.PlistEntry { key: "q", value: .Real(filters[fi].q) })
+        entries.push(sreq.plist.PlistEntry { key: "slope", value: .Real(0.0) })
+        entries.push(sreq.plist.PlistEntry { key: "type", value: .Int(type_code) })
+        bands.push(.Dict(entries))
+        fi += 1
+    }
+    let settings: Vec<sreq.plist.PlistEntry> = []
+    settings.push(sreq.plist.PlistEntry { key: "bands", value: .Array(bands) })
+    settings.push(sreq.plist.PlistEntry { key: "custom", value: .Bool(false) })
+    settings.push(sreq.plist.PlistEntry { key: "name", value: .Str(name.clone()) })
+    settings.push(sreq.plist.PlistEntry { key: "preamp", value: .Real(preamp_db) })
+    settings.push(sreq.plist.PlistEntry { key: "provider", value: .Str("Manual") })
+    sreq.plist.PlistValue.Dict(settings)
+}
+
+priv fn parse_bands_from_settings(settings: sreq.plist.PlistValue) -> Vec<sreq.eq.BiquadFilter> {
+    let out: Vec<sreq.eq.BiquadFilter> = []
+    let bands_val = match sreq.plist.dict_get(settings, "bands") {
+        .Some(v) => v
+        .None => return out
+    }
+    let bands = match sreq.plist.as_array(bands_val) {
+        .Some(s) => s
+        .None => return out
+    }
+    let i: u64 = 0
+    while i < bands.len() {
+        let b = bands[i].clone()
+        if sreq.plist.as_dict(b.clone()).is_some() {
+            let enabled = pv_get_bool(b.clone(), "enabled") ?? true
+            let freq_hz = pv_get_f64(b.clone(), "freq") ?? 0.0
+            let gain_db = pv_get_f64(b.clone(), "gain") ?? 0.0
+            let q = pv_get_f64(b.clone(), "q") ?? 1.0
+            let type_code: i64 = match sreq.plist.dict_get(b.clone(), "type") {
+                .Some(t) => sreq.plist.as_i64(t) ?? 2
+                .None => 2
+            }
+            let ft: sreq.eq.FilterType = if type_code == 1 {
+                .LowShelf
+            } else if type_code == 3 {
+                .HighShelf
+            } else {
+                .Peaking
+            }
+            if freq_hz > 0.0 {
+                out.push(sreq.eq.BiquadFilter {
+                    enabled
+                    filter_type: ft
+                    freq_hz
+                    gain_db
+                    q
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Models.plist traversal helpers
+
+priv fn find_output_device_model_index(models: Vec<sreq.plist.PlistValue>) -> Option<u64> {
+    let first_output: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < models.len() {
+        let item = models[idx].clone()
+        if sreq.plist.as_dict(item.clone()).is_some() {
+            if opt_str_is(pv_get_str(item.clone(), "type"), "SSOutputDeviceModelSource") {
+                if opt_str_is(pv_get_str(item.clone(), "uuid"), "SystemOutputUUID") {
+                    return .Some(idx)
+                }
+                if first_output.is_none() {
+                    first_output = .Some(idx)
+                }
+            }
+        }
+        idx += 1
+    }
+    first_output
+}
+
+priv fn is_live_au_effect(v: sreq.plist.PlistValue) -> bool {
+    if sreq.plist.as_dict(v.clone()).is_none() {
+        return false
+    }
+    opt_str_is(pv_get_str(v.clone(), "nodeDescriptor"), LIVE_AU_DESCRIPTOR)
+        || opt_str_is(pv_get_str(v.clone(), "uuid"), LIVE_AU_EFFECT_UUID)
+}
+
+priv fn is_headphone_eq_effect(v: sreq.plist.PlistValue) -> bool {
+    if sreq.plist.as_dict(v.clone()).is_none() {
+        return false
+    }
+    opt_str_is(pv_get_str(v.clone(), "nodeDescriptor"), HEADPHONE_EQ_DESCRIPTOR)
+        || opt_str_is(pv_get_str(v.clone(), "type"), "SSHeadphoneEQModel")
+}
+
+priv fn output_effects(root: sreq.plist.PlistValue) -> Option<Vec<sreq.plist.PlistValue>> {
+    let models_val = match sreq.plist.dict_get(root, "models") {
+        .Some(v) => v
+        .None => return .None
+    }
+    let models = match sreq.plist.as_array(models_val) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let idx = match find_output_device_model_index(models.to_vec()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let effects_val = match sreq.plist.dict_get(models[idx].clone(), "effects") {
+        .Some(v) => v
+        .None => return .None
+    }
+    let effects = match sreq.plist.as_array(effects_val) {
+        .Some(s) => s
+        .None => return .None
+    }
+    .Some(effects.to_vec())
+}
+
+priv fn find_live_au_effect(root: sreq.plist.PlistValue) -> Option<sreq.plist.PlistValue> {
+    let effects = match output_effects(root) {
+        .Some(e) => e
+        .None => return .None
+    }
+    let i: u64 = 0
+    while i < effects.len() {
+        if is_live_au_effect(effects[i].clone()) {
+            return .Some(effects[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_headphone_eq_effect(root: sreq.plist.PlistValue) -> Option<sreq.plist.PlistValue> {
+    let effects = match output_effects(root) {
+        .Some(e) => e
+        .None => return .None
+    }
+    let i: u64 = 0
+    while i < effects.len() {
+        if is_headphone_eq_effect(effects[i].clone()) {
+            return .Some(effects[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers (macOS only at runtime; compiled on every host)
+
+priv fn run_command_success(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match r {
+        .Ok(out) => {
+            match out.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn run_command_quiet(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let _ = run_command_success(program, args)
+}
+
+priv fn is_soundsource_running() -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["-x", "SoundSource"]
+    run_command_success("pgrep", args)
+}
+
+priv fn quit_soundsource() needs { std.sys.Process, std.sys.Clock } {
+    let osa_args: Vec<str> = ["-e", "tell application \"SoundSource\" to quit"]
+    let osa_ok = run_command_success("osascript", osa_args)
+    if osa_ok {
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ms() < 1500 {
+            if !is_soundsource_running() {
+                return
+            }
+            std.time.sleep(std.time.millis(50))
+        }
+    }
+    let term_args: Vec<str> = ["-TERM", "-x", "SoundSource"]
+    run_command_quiet("pkill", term_args)
+    let timer2 = std.time.Timer.start()
+    while timer2.elapsed_ms() < 1000 {
+        if !is_soundsource_running() {
+            return
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+priv fn relaunch_soundsource() needs { std.sys.Process } {
+    let args: Vec<str> = ["-g", "-a", "SoundSource"]
+    run_command_quiet("open", args)
+}
+
+priv fn relaunch_soundsource_if(flag: bool) needs { std.sys.Process } {
+    if flag {
+        relaunch_soundsource()
+    }
+}
+
+priv fn ensure_live_au_component_installed() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let home_opt = std.sys.Env.var("HOME")
+    let home = match home_opt {
+        .Some(h) => h
+        .None => return false
+    }
+    let components = join_path(home, "Library/Audio/Plug-Ins/Components")
+    let installed_dir = join_path(components, LIVE_AU_BUNDLE_NAME)
+    let installed_bin = join_path(installed_dir.clone(), "Contents/MacOS/SilentRoomEQ")
+
+    let bundled_src: Option<str> = .None
+    let exe_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }
+    match exe_opt {
+        .Some(exe) => {
+            match parent_opt(exe) {
+                .Some(exe_dir) => {
+                    match parent_opt(exe_dir) {
+                        .Some(bundle_root) => {
+                            let in_app = join_path(join_path(bundle_root.clone(), "Resources"), LIVE_AU_BUNDLE_NAME)
+                            if is_file(join_path(in_app.clone(), "Contents/MacOS/SilentRoomEQ")) {
+                                bundled_src = .Some(in_app)
+                            } else {
+                                let in_target = join_path(join_path(bundle_root.clone(), "au"), LIVE_AU_BUNDLE_NAME)
+                                if is_file(join_path(in_target.clone(), "Contents/MacOS/SilentRoomEQ")) {
+                                    bundled_src = .Some(in_target)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match bundled_src {
+        .Some(src) => {
+            let needs_copy = true
+            if is_file(installed_bin.clone()) {
+                let src_bin = join_path(src.clone(), "Contents/MacOS/SilentRoomEQ")
+                let src_st = stat_opt(src_bin)
+                let dst_st = stat_opt(installed_bin.clone())
+                match (src_st, dst_st) {
+                    (.Some(s), .Some(d)) => { needs_copy = s.modified > d.modified }
+                    _ => { needs_copy = false }
+                }
+            }
+            if needs_copy {
+                match parent_opt(installed_dir.clone()) {
+                    .Some(parent) => {
+                        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+                        match mk {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => {}
+                }
+                let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(installed_dir.clone())
+                match rm {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                let cp_args: Vec<str> = ["-R", src.clone(), installed_dir.clone()]
+                run_command_quiet("cp", cp_args)
+                let kill_args: Vec<str> = ["-9", "AudioComponentRegistrar"]
+                run_command_quiet("killall", kill_args)
+            }
+        }
+        .None => {}
+    }
+    is_file(installed_bin)
+}
+
+priv fn with_soundsource_stopped<T>(
+    m: SoundSourceManager,
+    f: || -> Result<T, str>,
+) -> Result<T, str> needs { std.sys.Process, std.sys.Clock } {
+    let was_running = false
+    if (std.os.target() is .MacOs) && m.manage_process {
+        was_running = is_soundsource_running()
+        if was_running {
+            quit_soundsource()
+        }
+    }
+    defer relaunch_soundsource_if(was_running)
+    f()
+}
+
+// ---------------------------------------------------------------------------
+// SoundSourceManager
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => join_path(home, "Library/Application Support/SoundSource")
+        .None => "SoundSource"
+    }
+}
+
+pub fn SoundSourceManager.new(data_dir: str) -> SoundSourceManager {
+    SoundSourceManager {
+        data_dir: data_dir.clone()
+        manage_process: false
+        prefer_live_au: false
+    }
+}
+
+pub fn SoundSourceManager.new_with_live_au(data_dir: str) -> SoundSourceManager {
+    SoundSourceManager {
+        data_dir: data_dir.clone()
+        manage_process: false
+        prefer_live_au: true
+    }
+}
+
+pub fn SoundSourceManager.default() -> SoundSourceManager needs { std.sys.Env } {
+    SoundSourceManager {
+        data_dir: default_data_dir()
+        manage_process: std.os.target() is .MacOs
+        prefer_live_au: std.os.target() is .MacOs
+    }
+}
+
+pub fn SoundSourceManager.models_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, MODELS_FILENAME)
+}
+
+pub fn SoundSourceManager.presets_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, PRESETS_FILENAME)
+}
+
+pub fn SoundSourceManager.backup_models_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, BACKUP_MODELS_FILENAME)
+}
+
+pub fn SoundSourceManager.backup_presets_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, BACKUP_PRESETS_FILENAME)
+}
+
+pub fn SoundSourceManager.meta_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, META_FILENAME)
+}
+
+pub fn SoundSourceManager.last_settings_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, LAST_SETTINGS_FILENAME)
+}
+
+pub fn SoundSourceManager.live_config_path(m: SoundSourceManager) -> str {
+    join_path(m.data_dir, LIVE_CONFIG_FILENAME)
+}
+
+priv fn SoundSourceManager.au_available(m: SoundSourceManager) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !m.prefer_live_au {
+        return false
+    }
+    if std.os.target() is .MacOs {
+        if !m.manage_process {
+            // Unit test mode with prefer_live_au = true
+            return true
+        }
+        return ensure_live_au_component_installed()
+    }
+    true
+}
+
+priv fn is_live_au_attached_in_models(m: SoundSourceManager) -> bool needs { std.sys.Fs } {
+    let root_opt = load_plist_opt(m.models_path())
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return false
+    }
+    let au_eff = match find_live_au_effect(root.clone()) {
+        .Some(e) => e
+        .None => return false
+    }
+    let au_enabled = pv_get_bool(au_eff, "enabled") ?? false
+    if !au_enabled {
+        return false
+    }
+    match find_headphone_eq_effect(root.clone()) {
+        .Some(hpeq) => {
+            if pv_get_bool(hpeq, "enabled") ?? false {
+                return false
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn SoundSourceManager.is_installed(m: SoundSourceManager) -> bool needs { std.sys.Fs } {
+    path_exists(SOUNDSOURCE_APP_PATH) || is_file(m.models_path())
+}
+
+priv fn SoundSourceManager.check_writable(m: SoundSourceManager) -> bool needs { std.sys.Fs } {
+    let probe = join_path(m.data_dir, ".rune_write_probe.tmp")
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write(probe.clone(), std.bytes.of_str("ok"))
+    match w {
+        .Ok(_) => {
+            let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(probe.clone())
+            match rm {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn SoundSourceManager.ensure_backup(m: SoundSourceManager) -> Result<(), str> needs { std.sys.Fs } {
+    let backup_models = m.backup_models_path()
+    if !path_exists(backup_models.clone()) && is_file(m.models_path()) {
+        let r: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(m.models_path(), backup_models.clone())
+        match r {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Failed to back up Models.plist: ${e}")
+        }
+    }
+    let backup_presets = m.backup_presets_path()
+    if !path_exists(backup_presets.clone()) && is_file(m.presets_path()) {
+        let r: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(m.presets_path(), backup_presets.clone())
+        match r {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Failed to back up Presets.plist: ${e}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn SoundSourceManager.status(m: SoundSourceManager) -> sreq.apo.ApoStatus needs { std.sys.Fs } {
+    let installed = m.is_installed()
+    if !installed {
+        return sreq.apo.ApoStatus {
+            config_dir: m.data_dir.clone()
+            installed: false
+            writable: false
+            mode: .NotInstalled
+            has_backup: false
+            has_peace: false
+            peace_filter_count: 0
+            active_rune_eq: .None
+            active_config_preview: ""
+            backend_name: "SoundSource"
+            short_name: "SoundSource"
+            external_eq_name: .None
+        }
+    }
+
+    let writable = m.check_writable()
+    let has_backup = is_file(m.backup_models_path())
+    let st = sreq.apo.ApoStatus {
+        config_dir: m.data_dir.clone()
+        installed: true
+        writable
+        mode: .Bypass
+        has_backup
+        has_peace: false
+        peace_filter_count: 0
+        active_rune_eq: .None
+        active_config_preview: ""
+        backend_name: "SoundSource"
+        short_name: "SoundSource"
+        external_eq_name: .None
+    }
+    let root = match load_plist_opt(m.models_path()) {
+        .Some(r) => r
+        .None => return st
+    }
+
+    // Fast-path: Live SilentRoomEQ Audio Unit is attached & enabled in SoundSource!
+    match find_live_au_effect(root.clone()) {
+        .Some(au_eff) => {
+            if pv_get_bool(au_eff, "enabled") ?? false {
+                let live = load_live_au_config(m.live_config_path())
+                if live.enabled && live.mode == "eq" {
+                    let sidecar = SidecarMeta.load(m.meta_path())
+                    let display_name: str = match sidecar.name.clone() {
+                        .Some(n) => n
+                        .None => RUNE_EQ_NAME_PREFIX.clone()
+                    }
+                    let target_curve_str: Option<str> = sidecar.target_curve.clone()
+                    let target_curve: Option<sreq.eq.TargetCurve> = match target_curve_str.clone() {
+                        .Some(tc) => sreq.history.parse_target_curve_label(tc)
+                        .None => .None
+                    }
+                    let target_for_fp: str = match target_curve_str.clone() {
+                        .Some(tc) => tc
+                        .None => "unknown"
+                    }
+                    let fingerprint = sreq.history.compute_eq_fingerprint(target_for_fp, live.preamp_db, live.bands.clone())
+                    let filter_count: u64 = if live.bands.len() == 0 {
+                        sidecar.filter_count ?? 0
+                    } else {
+                        live.bands.len()
+                    }
+                    let metadata = sreq.history.ParsedApoMetadata {
+                        history_id: sidecar.history_id.clone()
+                        name: .Some(display_name.clone())
+                        created_unix: .None
+                        source_label: sidecar.source_label.clone()
+                        profile_name: .Some("SoundSource (macOS Live AU)")
+                        target_curve: target_curve_str.clone()
+                        before_rms_db: .None
+                        after_rms_db: .None
+                        preamp_db: live.preamp_db
+                        filters: live.bands.clone()
+                        fingerprint: fingerprint.clone()
+                    }
+                    let preview = "${display_name} · Live AU · Preamp ${std.text.fmt_f64_fixed(live.preamp_db, 1)} dB"
+                    let info = sreq.apo.ActiveRuneEqInfo {
+                        history_id: sidecar.history_id.clone()
+                        name: display_name.clone()
+                        target_curve
+                        preamp_db: live.preamp_db
+                        filter_count
+                        fingerprint
+                        metadata
+                    }
+                    st.mode = .RuneEq
+                    st.active_rune_eq = .Some(info)
+                    st.active_config_preview = preview
+                    return st
+                } else {
+                    let preview = if live.preamp_db < -0.05 && live.enabled {
+                        "Bypassed (Live AU · Auto-Gain ${std.text.fmt_f64_fixed(live.preamp_db, 1)} dB)"
+                    } else {
+                        "Bypassed (Live AU · 0.0 dB)"
+                    }
+                    st.mode = .Bypass
+                    st.active_rune_eq = .None
+                    st.active_config_preview = preview
+                    return st
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let effect = match find_headphone_eq_effect(root.clone()) {
+        .Some(e) => e
+        .None => return st
+    }
+    let enabled = pv_get_bool(effect.clone(), "enabled") ?? false
+    let settings_opt = sreq.plist.dict_get(effect.clone(), "nodeSettings")
+    let profile_name: str = match settings_opt.clone() {
+        .Some(sv) => match pv_get_str(sv, "name") {
+            .Some(n) => std.text.trim(n)
+            .None => ""
+        }
+        .None => ""
+    }
+    let bands: Vec<sreq.eq.BiquadFilter> = match settings_opt.clone() {
+        .Some(sv) => parse_bands_from_settings(sv)
+        .None => Vec.new()
+    }
+    let preamp_db: f64 = match settings_opt.clone() {
+        .Some(sv) => pv_get_f64(sv, "preamp") ?? 0.0
+        .None => 0.0
+    }
+
+    let is_bypass_or_flat = profile_name.starts_with(RUNE_BYPASS_NAME)
+        || profile_name.starts_with(RUNE_FLAT_NAME)
+    let is_rune_eq = profile_name.starts_with(RUNE_EQ_NAME_PREFIX) && !is_bypass_or_flat
+
+    if !enabled || is_bypass_or_flat {
+        st.mode = .Bypass
+        st.has_peace = false
+        st.peace_filter_count = 0
+        st.active_rune_eq = .None
+        st.external_eq_name = .None
+    } else if is_rune_eq {
+        let sidecar = SidecarMeta.load(m.meta_path())
+        let display_name: str = match sidecar.name.clone() {
+            .Some(n) => n
+            .None => {
+                let prefix = RUNE_EQ_NAME_PREFIX.clone()
+                prefix.push(" · ")
+                std.text.strip_prefix(profile_name, prefix) ?? profile_name.clone()
+            }
+        }
+        let target_curve_str: Option<str> = sidecar.target_curve.clone()
+        let target_curve: Option<sreq.eq.TargetCurve> = match target_curve_str.clone() {
+            .Some(tc) => sreq.history.parse_target_curve_label(tc)
+            .None => .None
+        }
+        let target_for_fp: str = match target_curve_str.clone() {
+            .Some(tc) => tc
+            .None => "unknown"
+        }
+        let fingerprint = sreq.history.compute_eq_fingerprint(target_for_fp, preamp_db, bands.clone())
+        let filter_count: u64 = if bands.len() == 0 {
+            sidecar.filter_count ?? 0
+        } else {
+            bands.len()
+        }
+        let metadata = sreq.history.ParsedApoMetadata {
+            history_id: sidecar.history_id.clone()
+            name: .Some(display_name.clone())
+            created_unix: .None
+            source_label: sidecar.source_label.clone()
+            profile_name: .Some("SoundSource (macOS)")
+            target_curve: target_curve_str.clone()
+            before_rms_db: .None
+            after_rms_db: .None
+            preamp_db
+            filters: bands.clone()
+            fingerprint: fingerprint.clone()
+        }
+        let info = sreq.apo.ActiveRuneEqInfo {
+            history_id: sidecar.history_id.clone()
+            name: display_name.clone()
+            target_curve
+            preamp_db
+            filter_count
+            fingerprint
+            metadata
+        }
+        st.mode = .RuneEq
+        st.external_eq_name = .None
+        st.has_peace = false
+        st.peace_filter_count = 0
+        st.active_rune_eq = .Some(info)
+    } else {
+        let ext_name: str = if profile_name.is_empty() { "Headphone EQ" } else { profile_name.clone() }
+        st.mode = .PeaceEq
+        st.external_eq_name = .Some(ext_name)
+        st.has_peace = true
+        st.peace_filter_count = bands.len()
+        st.active_rune_eq = .None
+    }
+
+    let preview = if enabled {
+        "${profile_name} · Preamp ${std.text.fmt_f64_fixed(preamp_db, 1)} dB"
+    } else {
+        "Bypassed (Headphone EQ Off)"
+    }
+    st.active_config_preview = preview
+    st
+}
+
+pub fn SoundSourceManager.apply_rune_eq_with_meta(
+    m: SoundSourceManager,
+    solution: sreq.eq.EqSolution,
+    _profile_name: str,
+    target_name: str,
+    history_id: Option<str>,
+    name: Option<str>,
+    source_label: Option<str>,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    if !m.is_installed() {
+        return .Err("SoundSource not found (data dir: ${m.data_dir})")
+    }
+    let _ = m.ensure_backup()?
+
+    let label: str = match name {
+        .Some(n) => n.clone()
+        .None => target_name.clone()
+    }
+    let profile_display_name = RUNE_EQ_NAME_PREFIX.clone()
+    profile_display_name.push(" · ")
+    profile_display_name.push(label.clone())
+    let node_settings = build_node_settings(profile_display_name, solution.preamp_db, solution.filters.clone())
+
+    let sidecar = SidecarMeta {
+        history_id: history_id.clone()
+        target_curve: .Some(target_name.clone())
+        name: .Some(label.clone())
+        source_label: source_label.clone()
+        preamp_db: .Some(solution.preamp_db)
+        filter_count: .Some(solution.filters.len())
+    }
+
+    if m.au_available() {
+        let live = LiveAuConfig {
+            mode: "eq"
+            enabled: true
+            preamp_db: solution.preamp_db
+            bands: solution.filters.clone()
+        }
+        m.write_meta(sidecar.clone())?
+        write_plist_xml_atomic(m.last_settings_path(), node_settings.clone())?
+        m.write_live_au_config(live)?
+
+        if !is_live_au_attached_in_models(m) {
+            let res = with_soundsource_stopped(m) {
+                m.upsert_preset_if_present(node_settings.clone())?
+                m.attach_live_au_in_models()
+            }
+            res?
+        }
+
+        let n = solution.filters.len()
+        return .Ok("Aktiviert: ${label} (${n} Filter · Live in SoundSource)")
+    }
+
+    let res = with_soundsource_stopped(m) {
+        m.write_meta(sidecar.clone())?
+        write_plist_xml_atomic(m.last_settings_path(), node_settings.clone())?
+        m.upsert_preset_if_present(node_settings.clone())?
+        m.update_models_effect(true, node_settings.clone())
+    }
+    res?
+
+    let n = solution.filters.len()
+    .Ok("Aktiviert: ${label} (${n} Filter in SoundSource)")
+}
+
+pub fn SoundSourceManager.set_measurement_flat(
+    m: SoundSourceManager,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    if !m.is_installed() {
+        return .Err("SoundSource not found")
+    }
+    let _ = m.ensure_backup()?
+
+    if m.au_available() {
+        let live = LiveAuConfig {
+            mode: "flat"
+            enabled: true
+            preamp_db: 0.0
+            bands: []
+        }
+        m.write_live_au_config(live)?
+        if !is_live_au_attached_in_models(m) {
+            let res = with_soundsource_stopped(m) { m.attach_live_au_in_models() }
+            res?
+        }
+        return .Ok("SoundSource live auf Flat (0 dB) gesetzt für saubere Rohmessung…")
+    }
+
+    let node_settings = build_node_settings(RUNE_FLAT_NAME, 0.0, [])
+    let res = with_soundsource_stopped(m) { m.update_models_effect(true, node_settings.clone()) }
+    res?
+
+    .Ok("SoundSource temporär auf Flat (0 dB) gesetzt für saubere Rohmessung…")
+}
+
+pub fn SoundSourceManager.reactivate_rune_eq(
+    m: SoundSourceManager,
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    if !m.is_installed() {
+        return .Ok(())
+    }
+
+    let settings_opt = m.load_last_rune_settings()
+    let node_settings = match settings_opt {
+        .Some(s) => s
+        .None => return .Ok(())
+    }
+
+    if m.au_available() {
+        let bands = parse_bands_from_settings(node_settings.clone())
+        let preamp_db = pv_get_f64(node_settings.clone(), "preamp") ?? 0.0
+        let live = LiveAuConfig {
+            mode: "eq"
+            enabled: true
+            preamp_db
+            bands
+        }
+        m.write_live_au_config(live)?
+        if !is_live_au_attached_in_models(m) {
+            let res = with_soundsource_stopped(m) { m.attach_live_au_in_models() }
+            res?
+        }
+        return .Ok(())
+    }
+
+    let res = with_soundsource_stopped(m) { m.update_models_effect(true, node_settings.clone()) }
+    res
+}
+
+pub fn SoundSourceManager.set_bypass(
+    m: SoundSourceManager,
+    preamp_db: Option<f64>,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    if !m.is_installed() {
+        return .Err("SoundSource not found")
+    }
+    let _ = m.ensure_backup()?
+
+    let enabled = false
+    let matched_preamp = 0.0
+    let msg = "SoundSource bypassed (all filters off, 0.0 dB)"
+    match preamp_db {
+        .Some(db) => {
+            if db < -0.05 {
+                enabled = true
+                matched_preamp = db
+                msg = "Bypassed (Auto-Gain matched at ${std.text.fmt_f64_fixed(db, 1)} dB)"
+            }
+        }
+        .None => {}
+    }
+
+    if m.au_available() {
+        let live = LiveAuConfig {
+            mode: "bypass"
+            enabled
+            preamp_db: matched_preamp
+            bands: []
+        }
+        m.write_live_au_config(live)?
+        if !is_live_au_attached_in_models(m) {
+            let res = with_soundsource_stopped(m) { m.attach_live_au_in_models() }
+            res?
+        }
+        return .Ok(msg)
+    }
+
+    let node_settings = build_node_settings(RUNE_BYPASS_NAME, matched_preamp, [])
+    let res = with_soundsource_stopped(m) { m.update_models_effect(enabled, node_settings.clone()) }
+    res?
+    .Ok(msg)
+}
+
+pub fn SoundSourceManager.restore_previous(
+    m: SoundSourceManager,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    if !m.is_installed() {
+        return .Err("SoundSource not found")
+    }
+    let backup_models = m.backup_models_path()
+    if !is_file(backup_models.clone()) {
+        return .Err("No SoundSource backup found to restore")
+    }
+    let backup_presets = m.backup_presets_path()
+
+    let bypass_cfg = LiveAuConfig {
+        mode: "bypass"
+        enabled: false
+        preamp_db: 0.0
+        bands: []
+    }
+    let _ = m.write_live_au_config(bypass_cfg)
+
+    let res = with_soundsource_stopped(m) {
+        let models_bytes = read_bytes_labeled(backup_models.clone(), "Failed to read Models.plist backup")?
+        write_file_atomic(m.models_path(), models_bytes)?
+        if is_file(backup_presets.clone()) {
+            let presets_bytes = read_bytes_labeled(backup_presets.clone(), "Failed to read Presets.plist backup")?
+            write_file_atomic(m.presets_path(), presets_bytes)?
+        }
+        .Ok(())
+    }
+    res?
+
+    .Ok("Vorheriges SoundSource-EQ wiederhergestellt")
+}
+
+priv fn SoundSourceManager.write_live_au_config(
+    m: SoundSourceManager,
+    cfg: LiveAuConfig,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let text = cfg.format()
+    write_file_atomic(m.live_config_path(), std.bytes.of_str(text))
+}
+
+/// Attach SilentRoomEQ.component (aufx.Slnt.sreq) to SoundSource System Output
+/// and disable any competing Headphone EQ effect (its profile stays backed up).
+priv fn SoundSourceManager.attach_live_au_in_models(
+    m: SoundSourceManager,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let root = load_plist(m.models_path())?
+    if sreq.plist.as_dict(root.clone()).is_none() {
+        return .Err("Models.plist root is not a dictionary")
+    }
+    let models_val = match sreq.plist.dict_get(root.clone(), "models") {
+        .Some(v) => v
+        .None => return .Err("Models.plist missing 'models' array")
+    }
+    let models_slice = match sreq.plist.as_array(models_val) {
+        .Some(s) => s
+        .None => return .Err("Models.plist missing 'models' array")
+    }
+    let models = models_slice.to_vec()
+    let model_idx = match find_output_device_model_index(models.clone()) {
+        .Some(i) => i
+        .None => return .Err("No SSOutputDeviceModelSource found in Models.plist")
+    }
+    let model = models[model_idx].clone()
+    if sreq.plist.as_dict(model.clone()).is_none() {
+        return .Err("Output device model is not a dictionary")
+    }
+    let effects_val = match sreq.plist.dict_get(model.clone(), "effects") {
+        .Some(v) => v
+        .None => sreq.plist.PlistValue.Array(Vec.new())
+    }
+    let effects_slice = match sreq.plist.as_array(effects_val) {
+        .Some(s) => s
+        .None => return .Err("Output device model 'effects' is not an array")
+    }
+    let effects = effects_slice.to_vec()
+
+    // Disable Headphone EQ so it never double-EQs alongside our Live AU
+    let ei: u64 = 0
+    while ei < effects.len() {
+        if is_headphone_eq_effect(effects[ei].clone()) {
+            let eff = effects[ei].clone()
+            let _ = sreq.plist.dict_set(mut eff, "enabled", .Bool(false))
+            effects[ei] = eff
+        }
+        ei += 1
+    }
+
+    let existing: Option<u64> = .None
+    let aj: u64 = 0
+    while aj < effects.len() {
+        if is_live_au_effect(effects[aj].clone()) {
+            existing = .Some(aj)
+            break
+        }
+        aj += 1
+    }
+
+    match existing {
+        .Some(idx) => {
+            let eff = effects[idx].clone()
+            if sreq.plist.as_dict(eff.clone()).is_none() {
+                return .Err("Live AU effect is not a dictionary")
+            }
+            let _ = sreq.plist.dict_set(mut eff, "enabled", .Bool(true))
+            let _ = sreq.plist.dict_set(mut eff, "name", .Str(RUNE_EQ_NAME_PREFIX.clone()))
+            let _ = sreq.plist.dict_set(mut eff, "nodeDescriptor", .Str(LIVE_AU_DESCRIPTOR.clone()))
+            let _ = sreq.plist.dict_set(mut eff, "type", .Str("SSAudioUnitEffectModel"))
+            effects[idx] = eff
+        }
+        .None => {
+            let entries: Vec<sreq.plist.PlistEntry> = []
+            entries.push(sreq.plist.PlistEntry { key: "enabled", value: .Bool(true) })
+            entries.push(sreq.plist.PlistEntry { key: "name", value: .Str(RUNE_EQ_NAME_PREFIX.clone()) })
+            entries.push(sreq.plist.PlistEntry { key: "nodeDescriptor", value: .Str(LIVE_AU_DESCRIPTOR.clone()) })
+            entries.push(sreq.plist.PlistEntry { key: "nodeSettings", value: .Dict(Vec.new()) })
+            entries.push(sreq.plist.PlistEntry { key: "type", value: .Str("SSAudioUnitEffectModel") })
+            entries.push(sreq.plist.PlistEntry { key: "uuid", value: .Str(LIVE_AU_EFFECT_UUID.clone()) })
+            entries.push(sreq.plist.PlistEntry { key: "version", value: .Int(1) })
+            effects.push(.Dict(entries))
+        }
+    }
+
+    let model_updated = model.clone()
+    let effects_value: sreq.plist.PlistValue = .Array(effects)
+    let _ = sreq.plist.dict_set(mut model_updated, "effects", move effects_value)
+    models[model_idx] = model_updated
+    let root_updated = root.clone()
+    let models_value: sreq.plist.PlistValue = .Array(models)
+    let _ = sreq.plist.dict_set(mut root_updated, "models", move models_value)
+    write_plist_xml_atomic(m.models_path(), root_updated)
+}
+
+priv fn SoundSourceManager.write_meta(
+    m: SoundSourceManager,
+    meta: SidecarMeta,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let text = meta.format()
+    write_file_atomic(m.meta_path(), std.bytes.of_str(text))
+}
+
+priv fn SoundSourceManager.load_last_rune_settings(
+    m: SoundSourceManager,
+) -> Option<sreq.plist.PlistValue> needs { std.sys.Fs } {
+    let last_opt = load_plist_opt(m.last_settings_path())
+    match last_opt {
+        .Some(v) => {
+            if sreq.plist.as_dict(v.clone()).is_some() {
+                return .Some(v)
+            }
+        }
+        .None => {}
+    }
+    let presets_opt = load_plist_opt(m.presets_path())
+    let presets_root = match presets_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let groups = match sreq.plist.as_array(presets_root) {
+        .Some(a) => a
+        .None => return .None
+    }
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let group = groups[gi].clone()
+        if sreq.plist.as_dict(group.clone()).is_some() && opt_str_is(pv_get_str(group.clone(), "uuid"), HEADPHONE_EQ_DESCRIPTOR) {
+            match sreq.plist.dict_get(group.clone(), "presets") {
+                .Some(presets_val) => {
+                    match sreq.plist.as_array(presets_val) {
+                        .Some(presets) => {
+                            let pi: u64 = 0
+                            while pi < presets.len() {
+                                let preset = presets[pi].clone()
+                                if sreq.plist.as_dict(preset.clone()).is_some() && opt_str_is(pv_get_str(preset.clone(), "uuid"), RUNE_PROFILE_UUID) {
+                                    match sreq.plist.dict_get(preset.clone(), "settings") {
+                                        .Some(settings_val) => {
+                                            if sreq.plist.as_dict(settings_val.clone()).is_some() {
+                                                return .Some(settings_val)
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                pi += 1
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        gi += 1
+    }
+    .None
+}
+
+priv fn SoundSourceManager.update_models_effect(
+    m: SoundSourceManager,
+    enabled: bool,
+    node_settings: sreq.plist.PlistValue,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let root = load_plist(m.models_path())?
+    if sreq.plist.as_dict(root.clone()).is_none() {
+        return .Err("Models.plist root is not a dictionary")
+    }
+    let models_val = match sreq.plist.dict_get(root.clone(), "models") {
+        .Some(v) => v
+        .None => return .Err("Models.plist missing 'models' array")
+    }
+    let models_slice = match sreq.plist.as_array(models_val) {
+        .Some(s) => s
+        .None => return .Err("Models.plist missing 'models' array")
+    }
+    let models = models_slice.to_vec()
+    let model_idx = match find_output_device_model_index(models.clone()) {
+        .Some(i) => i
+        .None => return .Err("No SSOutputDeviceModelSource found in Models.plist")
+    }
+    let model = models[model_idx].clone()
+    if sreq.plist.as_dict(model.clone()).is_none() {
+        return .Err("Output device model is not a dictionary")
+    }
+    let effects_val = match sreq.plist.dict_get(model.clone(), "effects") {
+        .Some(v) => v
+        .None => sreq.plist.PlistValue.Array(Vec.new())
+    }
+    let effects_slice = match sreq.plist.as_array(effects_val) {
+        .Some(s) => s
+        .None => return .Err("Output device model 'effects' is not an array")
+    }
+    let effects = effects_slice.to_vec()
+
+    let existing: Option<u64> = .None
+    let ei: u64 = 0
+    while ei < effects.len() {
+        if is_headphone_eq_effect(effects[ei].clone()) {
+            existing = .Some(ei)
+            break
+        }
+        ei += 1
+    }
+
+    match existing {
+        .Some(idx) => {
+            let eff = effects[idx].clone()
+            if sreq.plist.as_dict(eff.clone()).is_none() {
+                return .Err("Headphone EQ effect is not a dictionary")
+            }
+            let _ = sreq.plist.dict_set(mut eff, "enabled", .Bool(enabled))
+            let _ = sreq.plist.dict_set(mut eff, "nodeSettings", node_settings.clone())
+            effects[idx] = eff
+        }
+        .None => {
+            let entries: Vec<sreq.plist.PlistEntry> = []
+            entries.push(sreq.plist.PlistEntry { key: "enabled", value: .Bool(enabled) })
+            entries.push(sreq.plist.PlistEntry { key: "name", value: .Str("Headphone EQ") })
+            entries.push(sreq.plist.PlistEntry { key: "nodeDescriptor", value: .Str(HEADPHONE_EQ_DESCRIPTOR.clone()) })
+            entries.push(sreq.plist.PlistEntry { key: "type", value: .Str("SSHeadphoneEQModel") })
+            entries.push(sreq.plist.PlistEntry { key: "uuid", value: .Str(RUNE_EFFECT_UUID.clone()) })
+            entries.push(sreq.plist.PlistEntry { key: "version", value: .Int(1) })
+            entries.push(sreq.plist.PlistEntry { key: "nodeSettings", value: node_settings.clone() })
+            effects.push(.Dict(entries))
+        }
+    }
+
+    let model_updated = model.clone()
+    let effects_value: sreq.plist.PlistValue = .Array(effects)
+    let _ = sreq.plist.dict_set(mut model_updated, "effects", move effects_value)
+    models[model_idx] = model_updated
+    let root_updated = root.clone()
+    let models_value: sreq.plist.PlistValue = .Array(models)
+    let _ = sreq.plist.dict_set(mut root_updated, "models", move models_value)
+    write_plist_xml_atomic(m.models_path(), root_updated)
+}
+
+priv fn SoundSourceManager.upsert_preset_if_present(
+    m: SoundSourceManager,
+    node_settings: sreq.plist.PlistValue,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let path = m.presets_path()
+    if !is_file(path.clone()) {
+        return .Ok(())
+    }
+    let root = load_plist(path.clone())?
+    let groups_slice = match sreq.plist.as_array(root) {
+        .Some(g) => g
+        .None => return .Ok(())
+    }
+    let groups = groups_slice.to_vec()
+    let group_idx: Option<u64> = .None
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let g = groups[gi].clone()
+        if sreq.plist.as_dict(g.clone()).is_some() && opt_str_is(pv_get_str(g.clone(), "uuid"), HEADPHONE_EQ_DESCRIPTOR) {
+            group_idx = .Some(gi)
+            break
+        }
+        gi += 1
+    }
+    let idx = match group_idx {
+        .Some(i) => i
+        .None => return .Ok(())
+    }
+    let group = groups[idx].clone()
+    if sreq.plist.as_dict(group.clone()).is_none() {
+        return .Err("Preset group is not a dictionary")
+    }
+    if !sreq.plist.dict_contains(group.clone(), "presets") {
+        let empty: sreq.plist.PlistValue = .Array(Vec.new())
+        let _ = sreq.plist.dict_set(mut group, "presets", move empty)
+    }
+    let presets_val = match sreq.plist.dict_get(group.clone(), "presets") {
+        .Some(v) => v
+        .None => sreq.plist.PlistValue.Array(Vec.new())
+    }
+    let presets_slice = match sreq.plist.as_array(presets_val) {
+        .Some(a) => a
+        .None => return .Err("Preset group 'presets' is not an array")
+    }
+    let presets = presets_slice.to_vec()
+
+    let profile_entries: Vec<sreq.plist.PlistEntry> = []
+    profile_entries.push(sreq.plist.PlistEntry { key: "locked", value: .Bool(false) })
+    profile_entries.push(sreq.plist.PlistEntry { key: "name", value: .Str(RUNE_EQ_NAME_PREFIX.clone()) })
+    profile_entries.push(sreq.plist.PlistEntry { key: "settings", value: node_settings.clone() })
+    profile_entries.push(sreq.plist.PlistEntry { key: "type", value: .Str("HPEQProfile") })
+    profile_entries.push(sreq.plist.PlistEntry { key: "uuid", value: .Str(RUNE_PROFILE_UUID.clone()) })
+    profile_entries.push(sreq.plist.PlistEntry { key: "version", value: .Int(1) })
+
+    let existing: Option<u64> = .None
+    let pi: u64 = 0
+    while pi < presets.len() {
+        let p = presets[pi].clone()
+        if sreq.plist.as_dict(p.clone()).is_some() && opt_str_is(pv_get_str(p.clone(), "uuid"), RUNE_PROFILE_UUID) {
+            existing = .Some(pi)
+            break
+        }
+        pi += 1
+    }
+    match existing {
+        .Some(ei) => {
+            presets[ei] = .Dict(profile_entries)
+        }
+        .None => {
+            presets.push(.Dict(profile_entries))
+        }
+    }
+    let group_updated = group.clone()
+    let presets_value: sreq.plist.PlistValue = .Array(presets)
+    let _ = sreq.plist.dict_set(mut group_updated, "presets", move presets_value)
+    groups[idx] = group_updated
+    let root_value: sreq.plist.PlistValue = .Array(groups)
+    write_plist_xml_atomic(path, root_value)
+}

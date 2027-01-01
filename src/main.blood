@@ -1,0 +1,537 @@
+/// Application root: window + `ui.app.Runner` loop, CLI scene selection,
+/// audio engine ownership/dispatch, startup hardware discovery and the
+/// Windows unified-titlebar FFI setup.
+///
+/// Linear audio resources live here, never in `AppState`: the runner scope owns
+/// one `sreq.audio.AudioEngine`; `sreq.ui_state.update` returns `AudioAction`s
+/// which are executed against the engine, and engine polls are fed back as
+/// `Msg.AudioEvent(...)`.
+namespace sreq
+
+// ---------------------------------------------------------------------------
+// Window / runner identifiers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Win {
+    Main
+}
+
+/// Windows unified-titlebar FFI (implemented by the `ui` host's shell_win.c).
+shareable extern service WinChrome {
+    fn hwnd_for_host(host: u64) -> u64 = "blood_win_hwnd_for_host"
+    fn set_titlebar(hwnd: u64, height_pt: f32, flags: u32, @ptr rects: [f32], rect_count: u32) -> u32 = "blood_win_set_titlebar"
+}
+
+pub const WINDOW_TITLE_WINDOWS: str = "Silent Room EQ — UMIK-1 & Equalizer APO"
+pub const WINDOW_TITLE_MACOS: str = "Silent Room EQ — UMIK-1 & SoundSource"
+pub const WINDOW_INITIAL_W: f32 = 1240.0_f32
+pub const WINDOW_INITIAL_H: f32 = 840.0_f32
+pub const WINDOW_MIN_W: f32 = 920.0_f32
+pub const WINDOW_MIN_H: f32 = 640.0_f32
+pub const TITLEBAR_HEIGHT: f32 = 38.0_f32
+pub const TICK_MS: i64 = 33i64
+
+pub fn is_macos_target() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// Platform window title (spec §1.4).
+pub fn window_title(is_macos: bool) -> str {
+    if is_macos {
+        WINDOW_TITLE_MACOS.clone()
+    } else {
+        WINDOW_TITLE_WINDOWS.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI arguments
+// ---------------------------------------------------------------------------
+//
+// Supported flags:
+//   --demo                 load the simulated Review scene (DemoScene.Demo)
+//   --scene <name>         load a named scene (step1|step2|step3|demo|prepare|
+//                          level_check|measuring|demo_settings|history|iso_spl)
+//   --scene=<name>         same as above
+//
+// Later flags override earlier ones; unknown flags/scene names are ignored.
+
+pub fn parse_cli_args(args: [str]) -> Option<sreq.ui_state.DemoScene> {
+    let scene: Option<sreq.ui_state.DemoScene> = .None
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--demo" {
+            scene = .Some(sreq.ui_state.DemoScene.Demo)
+            i += 1u64
+        } else if arg == "--scene" {
+            if i + 1u64 < args.len() {
+                match sreq.ui_state.DemoScene.from_cli_name(args[i + 1u64]) {
+                    .Some(sc) => { scene = .Some(sc) }
+                    .None => {}
+                }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if arg.starts_with("--scene=") {
+            if arg.len() > 8u64 {
+                let name = arg[8u64..arg.len()]
+                match sreq.ui_state.DemoScene.from_cli_name(name) {
+                    .Some(sc) => { scene = .Some(sc) }
+                    .None => {}
+                }
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    scene
+}
+
+/// Terminal-friendly description of the resolved CLI options (used in tests).
+pub fn cli_scene_name(scene: Option<sreq.ui_state.DemoScene>) -> str {
+    match scene {
+        .Some(.Step1) => "step1".clone(),
+        .Some(.Step2) => "step2".clone(),
+        .Some(.Step3) => "step3".clone(),
+        .Some(.Demo) => "demo".clone(),
+        .Some(.Prepare) => "prepare".clone(),
+        .Some(.LevelCheck) => "level_check".clone(),
+        .Some(.Measuring) => "measuring".clone(),
+        .Some(.DemoSettings) => "demo_settings".clone(),
+        .Some(.History) => "history".clone(),
+        .Some(.IsoSpl) => "iso_spl".clone(),
+        .None => "".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel-mode and device-list conversions between ui_state and audio
+// ---------------------------------------------------------------------------
+
+pub fn channel_mode_to_audio(
+    m: sreq.ui_state.OutputChannelMode,
+) -> sreq.audio.OutputChannelMode {
+    match m {
+        .Stereo => .Both,
+        .Left => .Left,
+        .Right => .Right,
+    }
+}
+
+pub fn channel_mode_to_ui(
+    m: sreq.audio.OutputChannelMode,
+) -> sreq.ui_state.OutputChannelMode {
+    match m {
+        .Both => .Stereo,
+        .Left => .Left,
+        .Right => .Right,
+    }
+}
+
+pub fn device_list_to_ui(
+    l: sreq.audio.AudioDeviceList,
+) -> sreq.ui_state.AudioDeviceList {
+    sreq.ui_state.AudioDeviceList {
+        inputs: l.inputs.clone(),
+        outputs: l.outputs.clone(),
+        recommended_input: l.recommended_input.clone(),
+        recommended_output: l.recommended_output.clone(),
+    }
+}
+
+pub fn device_list_to_audio(
+    l: sreq.ui_state.AudioDeviceList,
+) -> sreq.audio.AudioDeviceList {
+    sreq.audio.AudioDeviceList {
+        inputs: l.inputs.clone(),
+        outputs: l.outputs.clone(),
+        default_input: l.recommended_input.clone(),
+        default_output: l.recommended_output.clone(),
+        recommended_input: l.recommended_input.clone(),
+        recommended_output: l.recommended_output.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine event -> ui_state.AudioEvent mapping
+// ---------------------------------------------------------------------------
+
+pub fn sweep_event_to_ui(
+    move ev: sreq.audio.SweepEvent,
+) -> sreq.ui_state.AudioEvent {
+    match move ev {
+        .Progress { fraction, input_rms_dbfs, stage } => sreq.ui_state.AudioEvent.SweepProgress {
+            fraction: fraction,
+            rms_dbfs: input_rms_dbfs,
+            stage: stage,
+        },
+        .Completed(result) => sreq.ui_state.AudioEvent.SweepCompleted(result),
+        .Failed(err) => sreq.ui_state.AudioEvent.SweepFailed(err),
+    }
+}
+
+pub fn live_meter_event_to_ui(
+    move ev: sreq.audio.LiveMeterEvent,
+) -> sreq.ui_state.AudioEvent {
+    match move ev {
+        .Reading(reading) => sreq.ui_state.AudioEvent.LiveMeterReading(reading),
+        .Failed(err) => sreq.ui_state.AudioEvent.LiveMeterFailed(err),
+    }
+}
+
+pub fn level_check_event_to_ui(
+    move ev: sreq.audio.LevelCheckEvent,
+) -> sreq.ui_state.AudioEvent {
+    match move ev {
+        .Level { reading, elapsed_sec, max_sec } => sreq.ui_state.AudioEvent.LevelCheckLevel {
+            reading: reading,
+            elapsed_sec: elapsed_sec,
+            max_sec: max_sec,
+        },
+        .Finished => sreq.ui_state.AudioEvent.LevelCheckFinished,
+        .Failed(err) => sreq.ui_state.AudioEvent.LevelCheckFailed(err),
+    }
+}
+
+pub fn trueplay_event_to_ui(
+    move ev: sreq.audio.TruePlayEvent,
+) -> sreq.ui_state.AudioEvent {
+    match move ev {
+        .Frame {
+            elapsed_sec,
+            max_sec,
+            frames_captured,
+            stability_pct,
+            rms_dbfs,
+            live_response,
+        } => sreq.ui_state.AudioEvent.TruePlayFrame {
+            elapsed_sec: elapsed_sec,
+            max_sec: max_sec,
+            frames_captured: frames_captured,
+            stability_pct: stability_pct,
+            rms_dbfs: rms_dbfs,
+            live_response: live_response,
+        },
+        .Completed { result, frames_captured } => sreq.ui_state.AudioEvent.TruePlayCompleted {
+            result: result,
+            frames_captured: frames_captured,
+        },
+        .Failed(err) => sreq.ui_state.AudioEvent.TruePlayFailed(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AudioAction execution
+// ---------------------------------------------------------------------------
+
+/// Execute one `AudioAction` against the audio engine.
+///
+/// `DiscoverHardware` / `RefreshDevices` enumerate devices (and UMIK-1
+/// calibration files for hardware discovery) and append the resulting
+/// `AudioEvent` to `events_out`; the caller feeds those back into
+/// `sreq.ui_state.update` as `Msg.AudioEvent(...)`.
+pub fn execute_action(
+    mut engine: sreq.audio.AudioEngine,
+    move action: sreq.ui_state.AudioAction,
+    now_ns: u64,
+    mut events_out: Vec<sreq.ui_state.AudioEvent>,
+) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env } {
+    match move action {
+        .DiscoverHardware => {
+            let devices = sreq.audio.list_audio_devices()
+            let calibrations = sreq.calibration.discover_umik_files()
+            events_out.push(sreq.ui_state.AudioEvent.HardwareDiscovered {
+                devices: device_list_to_ui(devices),
+                calibrations: calibrations,
+            })
+        }
+        .RefreshDevices => {
+            let devices = sreq.audio.list_audio_devices()
+            events_out.push(sreq.ui_state.AudioEvent.DevicesRefreshed {
+                devices: device_list_to_ui(devices),
+            })
+        }
+        .StartLiveMeter { input_device, calibration } => {
+            engine.start_meter(sreq.audio.LiveMeterConfig {
+                input_device: input_device,
+                calibration: calibration,
+            })
+        }
+        .StopLiveMeter => {
+            engine.stop_meter()
+        }
+        .ResetSplIntegrator => {
+            engine.reset_meter()
+        }
+        .StartLevelCheck {
+            input_device,
+            output_device,
+            max_duration_sec,
+            level_dbfs,
+            channel_mode,
+            calibration,
+        } => {
+            engine.start_level(sreq.audio.LevelCheckConfig {
+                input_device: input_device,
+                output_device: output_device,
+                max_duration_sec: max_duration_sec,
+                level_dbfs: level_dbfs,
+                channel_mode: channel_mode_to_audio(channel_mode),
+                calibration: calibration,
+            }, now_ns)
+        }
+        .StopLevelCheck => {
+            engine.stop_level()
+        }
+        .StartSweep {
+            input_device,
+            output_device,
+            duration_sec,
+            level_dbfs,
+            channel_mode,
+            calibration,
+            label,
+        } => {
+            engine.start_sweep(sreq.audio.SweepConfig {
+                input_device: input_device,
+                output_device: output_device,
+                duration_sec: duration_sec,
+                level_dbfs: level_dbfs,
+                channel_mode: channel_mode_to_audio(channel_mode),
+                calibration: calibration,
+                label: label,
+            }, now_ns)
+        }
+        .StartTruePlay {
+            input_device,
+            output_device,
+            max_duration_sec,
+            level_dbfs,
+            channel_mode,
+            calibration,
+        } => {
+            engine.start_trueplay(sreq.audio.TruePlayConfig {
+                input_device: input_device,
+                output_device: output_device,
+                max_duration_sec: max_duration_sec,
+                level_dbfs: level_dbfs,
+                channel_mode: channel_mode_to_audio(channel_mode),
+                calibration: calibration,
+            }, now_ns)
+        }
+        .StopTruePlay => {
+            engine.finish_trueplay()
+        }
+        .CancelMeasurement => {
+            engine.cancel_sweep()
+            engine.cancel_trueplay()
+        }
+        .PickImportMeasurement => {
+            match sreq.audio.dialog_open_csv() {
+                .Some(path) => {
+                    events_out.push(sreq.ui_state.AudioEvent.ImportPathPicked(path))
+                }
+                .None => {}
+            }
+        }
+        .PickExportMeasurement { default_name } => {
+            match sreq.audio.dialog_save_csv(default_name) {
+                .Some(path) => {
+                    events_out.push(sreq.ui_state.AudioEvent.ExportPathPicked(path))
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Execute a batch of actions in order; returns any immediate hardware events
+/// produced by `DiscoverHardware` / `RefreshDevices`.
+pub fn execute_actions(
+    mut engine: sreq.audio.AudioEngine,
+    move actions: Vec<sreq.ui_state.AudioAction>,
+    now_ns: u64,
+) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env } {
+    let events_out: Vec<sreq.ui_state.AudioEvent> = Vec.new()
+    for action in move actions {
+        execute_action(mut engine, move action, now_ns, mut events_out)
+    }
+    events_out
+}
+
+/// Poll every active engine session once and translate events for `ui_state`.
+pub fn poll_engine(
+    mut engine: sreq.audio.AudioEngine,
+    now_ns: u64,
+) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio } {
+    let out: Vec<sreq.ui_state.AudioEvent> = Vec.new()
+    let sweep_evs = engine.poll_sweep(now_ns)
+    for ev in move sweep_evs {
+        out.push(sweep_event_to_ui(move ev))
+    }
+    let meter_evs = engine.poll_meter(now_ns)
+    for ev in move meter_evs {
+        out.push(live_meter_event_to_ui(move ev))
+    }
+    let level_evs = engine.poll_level(now_ns)
+    for ev in move level_evs {
+        out.push(level_check_event_to_ui(move ev))
+    }
+    let tp_evs = engine.poll_trueplay(now_ns)
+    for ev in move tp_evs {
+        out.push(trueplay_event_to_ui(move ev))
+    }
+    out
+}
+
+/// Apply one UI message: run `ui_state.update`, execute returned actions,
+/// dispatch immediate hardware events back into `update`, and on `Msg.Tick`
+/// poll all engine sessions and feed every returned event back as
+/// `Msg.AudioEvent(...)`.
+pub fn apply_msg(
+    mut engine: sreq.audio.AudioEngine,
+    mut s: sreq.ui_state.AppState,
+    move msg: sreq.ui_state.Msg,
+    now_ns: u64,
+) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let is_tick = msg is .Tick
+    let actions = sreq.ui_state.update(mut s, move msg)
+    let feedback = execute_actions(mut engine, move actions, now_ns)
+    for ev in move feedback {
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.AudioEvent(move ev), now_ns)
+    }
+    if is_tick {
+        let polled = poll_engine(mut engine, now_ns)
+        for ev in move polled {
+            apply_msg(mut engine, mut s, sreq.ui_state.Msg.AudioEvent(move ev), now_ns)
+        }
+    }
+}
+
+/// Startup: load the CLI scene when requested, otherwise kick off hardware
+/// discovery via `AppState.start_background_init()` (→ `DiscoverHardware` →
+/// `HardwareDiscovered` → `StartLiveMeter`).
+pub fn start_initial(
+    mut engine: sreq.audio.AudioEngine,
+    mut s: sreq.ui_state.AppState,
+    scene: Option<sreq.ui_state.DemoScene>,
+    now_ns: u64,
+) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match scene {
+        .Some(sc) => {
+            let actions = s.load_scene(sc)
+            let feedback = execute_actions(mut engine, move actions, now_ns)
+            for ev in move feedback {
+                apply_msg(mut engine, mut s, sreq.ui_state.Msg.AudioEvent(move ev), now_ns)
+            }
+        }
+        .None => {
+            let actions = s.start_background_init()
+            let feedback = execute_actions(mut engine, move actions, now_ns)
+            for ev in move feedback {
+                apply_msg(mut engine, mut s, sreq.ui_state.Msg.AudioEvent(move ev), now_ns)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows unified titlebar geometry + FFI call
+// ---------------------------------------------------------------------------
+
+/// Exclusion rectangle (packed `[x, y, w, h]` in logical points) for the
+/// trailing Settings button (`116 pt` wide before the `138 pt` caption area).
+/// The rest of the slim 40 pt bar drags the window.
+pub fn titlebar_rects(ww: f32) -> [f32; 4] {
+    [
+        ww - 260.0_f32, 0.0_f32, 116.0_f32, TITLEBAR_HEIGHT,
+    ]
+}
+
+/// Configure the unified titlebar for the given `WindowHost` handle.
+/// Returns the host's `blood_win_set_titlebar` result (1 on success, 0 on
+/// non-Windows / missing hwnd).
+pub fn configure_titlebar(host: u64, ww: f32) -> u32 needs { sreq.WinChrome } {
+    if host == 0u64 {
+        return 0u32
+    }
+    let hwnd = WinChrome.hwnd_for_host(host)
+    if hwnd == 0u64 {
+        return 0u32
+    }
+    let rects = titlebar_rects(ww)
+    WinChrome.set_titlebar(hwnd, TITLEBAR_HEIGHT, 0u32, rects, 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sreq.audio.NativeAudio, ui.WindowHost, sreq.WinChrome } {
+        let is_macos = is_macos_target()
+        let args = std.os.args()
+        let scene = parse_cli_args(args.view_of())
+        let title = window_title(is_macos)
+
+        let state = sreq.ui_state.AppState.new()
+        let engine = sreq.audio.AudioEngine.new()
+
+        let startup_now = std.sys.Clock.now()
+        start_initial(mut engine, mut state, scene, startup_now)
+
+        let r = ui.app.Runner.open<Win, sreq.ui_state.Msg>()
+        defer r.close()
+
+        let running = true
+        let tb_w = 0.0_f32
+        while running {
+            let loop_now = std.sys.Clock.now()
+            let go = r.next(
+                mut state,
+                |_s, mut sh| {
+                    sh.window_with(Win.Main, title.clone(), ui.app.WindowSpec {
+                        kind: .Standard {
+                            initial_size: ui.Size { w: WINDOW_INITIAL_W, h: WINDOW_INITIAL_H },
+                            min: .Some(ui.Size { w: WINDOW_MIN_W, h: WINDOW_MIN_H }),
+                            toolbar: .Unified { sidebar_w: 0.0_f32 },
+                        },
+                    })
+                    sh.every("app_tick", std.time.millis(TICK_MS), sreq.ui_state.Msg.Tick)
+                },
+                |_w, s, mut v| {
+                    sreq.ui_view.draw_app(s, mut v, loop_now, is_macos)
+                },
+                |mut s, move msg, mut _cmds| {
+                    let now = std.sys.Clock.now()
+                    apply_msg(mut engine, mut s, move msg, now)
+                },
+            )
+            if !go {
+                running = false
+            } else if !is_macos {
+                // Re-send the unified-titlebar drag/exclusion configuration
+                // whenever the window width changes (or on the first turn).
+                let host = r.window_handle(Win.Main)
+                if host != 0u64 {
+                    let ww = match r.window(Win.Main) {
+                        .Some(info) => info.w,
+                        .None => WINDOW_INITIAL_W,
+                    }
+                    if tb_w != ww {
+                        let rc = configure_titlebar(host, ww)
+                        let _ = rc
+                        tb_w = ww
+                    }
+                }
+            }
+        }
+
+        engine.shutdown()
+        0u8
+    }
+}

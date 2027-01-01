@@ -1,0 +1,889 @@
+namespace sreq.dsp
+
+// ===========================================================================
+// Port of the 10 unit tests from `src/dsp.rs` plus FFT accuracy tests.
+// ===========================================================================
+
+fn normalize_to_peak_dbfs(raw: [f64], peak_dbfs: f64) -> Vec<f32> {
+    let target_peak = std.f64.pow(10.0, peak_dbfs / 20.0)
+    let peak = 1e-12
+    for i in 0..raw.len() {
+        let av = std.f64.abs(raw[i])
+        if av > peak {
+            peak = av
+        }
+    }
+    let g = target_peak / peak
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(raw.len())
+    for i in 0..raw.len() {
+        out.push((raw[i] * g).to_f32())
+    }
+    out
+}
+
+fn compute_ref_power(samples: [f32], sr: u32) -> Vec<f64> {
+    let freqs = FrequencyResponse.log_grid()
+    let plan = FftPlan.new(TRUEPLAY_FFT_LEN)
+    let hop = TRUEPLAY_FFT_LEN / 4
+    let ref_power = std.Vec.filled<f64>(freqs.len(), 0.0)
+    let frames = 0u64
+    let pos = 0u64
+    while pos + TRUEPLAY_FFT_LEN <= samples.len() {
+        let p = hann_power_on_grid_from(samples, pos, sr, freqs.view_of(), plan)
+        for i in 0..ref_power.len() {
+            ref_power[i] = ref_power[i] + p[i]
+        }
+        frames += 1
+        pos += hop
+    }
+    let denom_frames = max_u64(frames, 1u64).to_f64()
+    for i in 0..ref_power.len() {
+        ref_power[i] = std.f64.max(ref_power[i] / denom_frames, 1e-18)
+    }
+    ref_power
+}
+
+fn make_white_noise_signal(sr: u32, loop_sec: f64, peak_dbfs: f64) -> (Vec<f32>, Vec<f64>) {
+    let n = (sr.to_f64() * loop_sec).to_u64()
+    let state = 0x1234_5678_9ABC_DEF0u64
+    let raw: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let u = (state >> 11).to_f64() / 9007199254740992.0
+        raw.push(u * 2.0 - 1.0)
+    }
+    let samples = normalize_to_peak_dbfs(raw.view_of(), peak_dbfs)
+    let ref_power = compute_ref_power(samples.view_of(), sr)
+    (samples, ref_power)
+}
+
+fn make_random_pink_signal(sr: u32, loop_sec: f64, peak_dbfs: f64) -> (Vec<f32>, Vec<f64>) {
+    let n = (sr.to_f64() * loop_sec).to_u64()
+    let state = 0x5452_5545_504C_4159u64
+    let b0: f64 = 0.0
+    let b1: f64 = 0.0
+    let b2: f64 = 0.0
+    let b3: f64 = 0.0
+    let b4: f64 = 0.0
+    let b5: f64 = 0.0
+    let b6: f64 = 0.0
+    let raw: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let white = ((state >> 11).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        b0 = 0.99886 * b0 + white * 0.0555179
+        b1 = 0.99332 * b1 + white * 0.0750759
+        b2 = 0.96900 * b2 + white * 0.1538520
+        b3 = 0.86650 * b3 + white * 0.3104856
+        b4 = 0.55000 * b4 + white * 0.5329522
+        b5 = -0.7616 * b5 - white * 0.0168980
+        let pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11
+        b6 = white * 0.115926
+        let t = i.to_f64() / sr.to_f64()
+        let mod_env = 0.825 + 0.175 * std.f64.sin(2.0 * std.f64.PI * 0.75 * t)
+        raw.push(pink * mod_env)
+    }
+    let samples = normalize_to_peak_dbfs(raw.view_of(), peak_dbfs)
+    let ref_power = compute_ref_power(samples.view_of(), sr)
+    (samples, ref_power)
+}
+
+fn apply_room_mode_filter(input: [f32], sr: f64, pos_idx: u64) -> Vec<f32> {
+    // 8 spatial positions shift the desk comb notch slightly while bass room modes stay anchored
+    let comb_fc = 680.0 + (pos_idx.to_f64() - 3.5) * 38.0
+    let modes: [(f64, f64, f64); 7] = [
+        (32.0, 10.0, 7.0),
+        (45.0, 8.0, 8.0),
+        (82.0, 12.0, 4.5),
+        (112.0, -7.0, 6.0),
+        (145.0, 6.0, 7.5),
+        (comb_fc, 3.5, 4.0),
+        (2250.0, 3.2, 3.0),
+    ]
+
+    let buf: Vec<f64> = std.Vec.with_capacity<f64>(input.len())
+    for i in 0..input.len() {
+        buf.push(input[i].to_f64())
+    }
+    for m in modes {
+        let fc = m.0
+        let gain_db = m.1
+        let q = m.2
+        let a = std.f64.pow(10.0, gain_db / 40.0)
+        let w0 = 2.0 * std.f64.PI * fc / sr
+        let alpha = std.f64.sin(w0) / (2.0 * q)
+        let cos_w0 = std.f64.cos(w0)
+        let b0 = (1.0 + alpha * a) / (1.0 + alpha / a)
+        let b1 = (-2.0 * cos_w0) / (1.0 + alpha / a)
+        let b2 = (1.0 - alpha * a) / (1.0 + alpha / a)
+        let a1 = (-2.0 * cos_w0) / (1.0 + alpha / a)
+        let a2 = (1.0 - alpha / a) / (1.0 + alpha / a)
+        let x1 = 0.0
+        let x2 = 0.0
+        let y1 = 0.0
+        let y2 = 0.0
+        for s in mut buf {
+            let x = s
+            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            s = y
+        }
+    }
+
+    // Propagation delay ~12 ms
+    let delay = (sr * 0.012).to_u64()
+    let out = std.Vec.filled<f32>(buf.len(), 0.0_f32)
+    for i in delay..buf.len() {
+        out[i] = buf[i - delay].to_f32()
+    }
+    out
+}
+
+fn true_room_spatial_avg_db(sr: f64, freqs: [f64]) -> Vec<f64> {
+    let avg_power = std.Vec.filled<f64>(freqs.len(), 0.0)
+    let positions = 8u64
+    for pos in 0..positions {
+        let comb_fc = 680.0 + (pos.to_f64() - 3.5) * 38.0
+        let modes: [(f64, f64, f64); 7] = [
+            (32.0, 10.0, 7.0),
+            (45.0, 8.0, 8.0),
+            (82.0, 12.0, 4.5),
+            (112.0, -7.0, 6.0),
+            (145.0, 6.0, 7.5),
+            (comb_fc, 3.5, 4.0),
+            (2250.0, 3.2, 3.0),
+        ]
+        for i in 0..freqs.len() {
+            let f = freqs[i]
+            let db = 0.0
+            for m in modes {
+                let fc = m.0
+                let gain_db = m.1
+                let q = m.2
+                let a = std.f64.pow(10.0, gain_db / 40.0)
+                let w0 = 2.0 * std.f64.PI * fc / sr
+                let alpha = std.f64.sin(w0) / (2.0 * q)
+                let cos_w0 = std.f64.cos(w0)
+                let w = 2.0 * std.f64.PI * f / sr
+                let z1 = (std.f64.cos(w), -std.f64.sin(w))
+                let z2 = complex_mul(z1, z1)
+                let c0: (f64, f64) = (1.0 + alpha * a, 0.0)
+                let c1: (f64, f64) = (-2.0 * cos_w0, 0.0)
+                let c2: (f64, f64) = (1.0 - alpha * a, 0.0)
+                let d0: (f64, f64) = (1.0 + alpha / a, 0.0)
+                let d1: (f64, f64) = (-2.0 * cos_w0, 0.0)
+                let d2: (f64, f64) = (1.0 - alpha / a, 0.0)
+                let t1 = complex_mul(c1, z1)
+                let t2 = complex_mul(c2, z2)
+                let num = (c0.0 + t1.0 + t2.0, c0.1 + t1.1 + t2.1)
+                let u1 = complex_mul(d1, z1)
+                let u2 = complex_mul(d2, z2)
+                let den = (d0.0 + u1.0 + u2.0, d0.1 + u1.1 + u2.1)
+                let ratio = complex_div(num, den)
+                db += 20.0 * std.f64.log10(std.f64.max(std.f64.hypot(ratio.0, ratio.1), 1e-12))
+            }
+            avg_power[i] = avg_power[i] + std.f64.pow(10.0, db / 10.0)
+        }
+    }
+    let raw_db: Vec<f64> = std.Vec.with_capacity<f64>(freqs.len())
+    for i in 0..avg_power.len() {
+        raw_db.push(
+            10.0 * std.f64.log10(
+                std.f64.max(avg_power[i] / positions.to_f64(), 1e-18),
+            ),
+        )
+    }
+    let resp = FrequencyResponse { freqs: freqs.to_vec(), spl_db: raw_db, label: "Truth" }
+    let mid = resp.mean_db_in_range(300.0, 2000.0)
+    let offset = 75.0 - mid
+    let out: Vec<f64> = std.Vec.with_capacity<f64>(resp.spl_db.len())
+    for i in 0..resp.spl_db.len() {
+        out.push(resp.spl_db[i] + offset)
+    }
+    out
+}
+
+fn add_room_noise(sig: [f32], noise_rms_dbfs: f64, seed: u64) -> Vec<f32> {
+    let state = seed
+    let target_rms = std.f64.pow(10.0, noise_rms_dbfs / 20.0)
+    let rumble: f64 = 0.0
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(sig.len())
+    for i in 0..sig.len() {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let w = ((state >> 11).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        // 1/f low-frequency rumble + white mic self-noise
+        rumble = 0.992 * rumble + 0.08 * w
+        let n = (rumble * 2.8 + w * 0.35) * target_rms * 1.732
+        let nf = n.to_f32()
+        let v = sig[i] + nf
+        out.push(std.f32.clamp(v, -0.97_f32, 0.97_f32))
+    }
+    out
+}
+
+fn rmse_band(freqs: [f64], est: [f64], truth: [f64], f_lo: f64, f_hi: f64) -> f64 {
+    let n = min_u64(freqs.len(), min_u64(est.len(), truth.len()))
+    let sq = 0.0
+    let cnt = 0u64
+    for i in 0..n {
+        let f = freqs[i]
+        if f >= f_lo && f <= f_hi {
+            let d = est[i] - truth[i]
+            sq += d * d
+            cnt += 1
+        }
+    }
+    if cnt > 0 {
+        std.f64.sqrt(sq / cnt.to_f64())
+    } else {
+        0.0
+    }
+}
+
+fn nearest_freq_index(freqs: [f64], target: f64) -> u64 {
+    let best_i = 0u64
+    let best_d = std.f64.abs(freqs[0] - target)
+    for i in 1..freqs.len() {
+        let d = std.f64.abs(freqs[i] - target)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    best_i
+}
+
+fn first_freq_ge(freqs: [f64], target: f64) -> u64 {
+    for i in 0..freqs.len() {
+        if freqs[i] >= target {
+            return i
+        }
+    }
+    freqs.len() - 1
+}
+
+fn benchmark_signal(
+    loop_sig: [f32],
+    ref_power: Vec<f64>,
+    sr: u32,
+    truth_db: [f64],
+    freqs: [f64],
+) -> (f64, f64) {
+    let acc = TruePlayAccumulator.new(sr, ref_power)
+    let total_frames = 83u64
+    let last_resp: Option<FrequencyResponse> = .None
+    for frame_i in 0..total_frames {
+        let pos_idx = (frame_i * 8) / total_frames
+        let offset = (frame_i * 8640) % (loop_sig.len() - TRUEPLAY_FFT_LEN)
+        let chunk = loop_sig[offset..offset + TRUEPLAY_FFT_LEN]
+        let filtered = apply_room_mode_filter(chunk, sr.to_f64(), pos_idx)
+        let seed = 0xCAFE_0000u64 + frame_i * 997u64
+        let room_chunk = add_room_noise(filtered.view_of(), -42.0, seed)
+        let pushed = acc.push_frame(room_chunk.view_of(), .None)
+        match pushed {
+            .Some(resp) => { last_resp = .Some(resp) }
+            .None => {}
+        }
+    }
+    match last_resp {
+        .Some(resp) => {
+            let smoothed = resp.smoothed(SmoothingMode.Oct1_12)
+            let bass = rmse_band(freqs, smoothed.spl_db.view_of(), truth_db, 25.0, 200.0)
+            let full = rmse_band(freqs, smoothed.spl_db.view_of(), truth_db, 25.0, 16000.0)
+            (bass, full)
+        }
+        .None => {
+            assert false
+            (0.0, 0.0)
+        }
+    }
+}
+
+fn unwrap_measurement(res: Result<MeasurementResult, str>) -> MeasurementResult {
+    match res {
+        .Ok(r) => r.clone()
+        .Err(_) => {
+            assert false
+            MeasurementResult {
+                raw_response: FrequencyResponse { freqs: [], spl_db: [], label: "" },
+                sample_rate: 0u32,
+                latency_ms: 0.0,
+                peak_snr_db: 0.0,
+                calibration_used: .None,
+                is_simulated: false,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. perfect_loopback_sweep_deconvolves_flat
+// ---------------------------------------------------------------------------
+
+test "perfect_loopback_sweep_deconvolves_flat" {
+    let sr = 48000u32
+    let dur = 1.5
+    let sweep = generate_log_sweep(sr, dur, 20.0, 20000.0, -12.0)
+    // Add 2400 samples (~50ms) of silence before and 24000 samples after
+    let recorded: Vec<f32> = std.Vec.filled<f32>(2400, 0.0_f32)
+    for i in 0..sweep.len() {
+        recorded.push(sweep[i])
+    }
+    for i in 0..24000u64 {
+        recorded.push(0.0_f32)
+    }
+
+    let res = unwrap_measurement(
+        deconvolve_sweep(recorded.view_of(), sr, dur, 20.0, 20000.0, .None, "Loopback"),
+    )
+    let smoothed = res.raw_response.smoothed(SmoothingMode.Oct1_6)
+    // Between 80 Hz and 10 kHz, a perfect loopback should be within ±1.5 dB of 75 dB
+    for i in 0..smoothed.freqs.len() {
+        let f = smoothed.freqs[i]
+        let db = smoothed.spl_db[i]
+        if f >= 80.0 && f <= 10000.0 {
+            assert std.f64.abs(db - 75.0) < 1.5
+        }
+    }
+    assert res.peak_snr_db > 30.0
+}
+
+// ---------------------------------------------------------------------------
+// 2. trueplay_loopback_recovers_flat_response
+// ---------------------------------------------------------------------------
+
+test "trueplay_loopback_recovers_flat_response" {
+    let sr = 48000u32
+    let tp = generate_trueplay_loop(sr, 4.0, -12.0)
+    let loop_buf = tp.0
+    let ref_power = tp.1
+    let acc = TruePlayAccumulator.new(sr, ref_power)
+    let hop = TRUEPLAY_FFT_LEN / 4
+    let last: Option<FrequencyResponse> = .None
+    let pos = 0u64
+    let all: [f32] = loop_buf.view_of()
+    while pos + TRUEPLAY_FFT_LEN <= all.len() {
+        let frame = all[pos..pos + TRUEPLAY_FFT_LEN]
+        let pushed = acc.push_frame(frame, .None)
+        match pushed {
+            .Some(resp) => { last = .Some(resp) }
+            .None => {}
+        }
+        pos += hop
+    }
+
+    match last {
+        .Some(resp) => {
+            let smoothed = resp.smoothed(SmoothingMode.Oct1_6)
+            for i in 0..smoothed.freqs.len() {
+                let f = smoothed.freqs[i]
+                let db = smoothed.spl_db[i]
+                if f >= 60.0 && f <= 12000.0 {
+                    assert std.f64.abs(db - 75.0) < 1.5
+                }
+            }
+            assert acc.stability_pct > 80.0_f32
+        }
+        .None => { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. benchmark_trueplay_signals_and_optimizer
+// ---------------------------------------------------------------------------
+
+test "benchmark_trueplay_signals_and_optimizer" {
+    let sr = 48000u32
+    let peak_dbfs = -12.0
+    let freqs = FrequencyResponse.log_grid()
+    let truth_db = true_room_spatial_avg_db(sr.to_f64(), freqs.view_of())
+
+    // Normalize upgraded Schroeder signal to the exact same peak ceiling (-12 dBFS)
+    let sch_pair = generate_trueplay_loop(sr, 4.1, -12.0)
+    let schroeder_raw = sch_pair.0
+    let schroeder_f64: Vec<f64> = std.Vec.with_capacity<f64>(schroeder_raw.len())
+    for i in 0..schroeder_raw.len() {
+        schroeder_f64.push(schroeder_raw[i].to_f64())
+    }
+    let schroeder_eq_peak = normalize_to_peak_dbfs(schroeder_f64.view_of(), peak_dbfs)
+    let schroeder_ref = compute_ref_power(schroeder_eq_peak.view_of(), sr)
+
+    let white_pair = make_white_noise_signal(sr, 4.1, peak_dbfs)
+    let white_sig = white_pair.0
+    let white_ref = white_pair.1
+    let pink_pair = make_random_pink_signal(sr, 4.1, peak_dbfs)
+    let pink_sig = pink_pair.0
+    let pink_ref = pink_pair.1
+
+    let white_res = benchmark_signal(
+        white_sig.view_of(), white_ref, sr, truth_db.view_of(), freqs.view_of(),
+    )
+    let pink_res = benchmark_signal(
+        pink_sig.view_of(), pink_ref, sr, truth_db.view_of(), freqs.view_of(),
+    )
+    let sch_res = benchmark_signal(
+        schroeder_eq_peak.view_of(), schroeder_ref, sr, truth_db.view_of(), freqs.view_of(),
+    )
+
+    // Sanity check: upgraded Schroeder signal should beat plain White Noise in bass accuracy
+    assert sch_res.0 < white_res.0
+}
+
+// ---------------------------------------------------------------------------
+// 4. benchmark_measurement_settings_matrix
+// ---------------------------------------------------------------------------
+
+test "benchmark_measurement_settings_matrix" {
+    let sr = 48000u32
+    let freqs = FrequencyResponse.log_grid()
+    let truth_db = true_room_spatial_avg_db(sr.to_f64(), freqs.view_of())
+
+    // 5a. Sweep Duration (3s, 5s, 8s) at -12 dBFS
+    let durs: [f64; 3] = [3.0, 5.0, 8.0]
+    for dur in durs {
+        let sweep = generate_log_sweep(sr, dur, 20.0, 20000.0, -12.0)
+        let filtered = apply_room_mode_filter(sweep.view_of(), sr.to_f64(), 3u64)
+        let rec: Vec<f32> = std.Vec.filled<f32>(2400, 0.0_f32)
+        for i in 0..filtered.len() {
+            rec.push(filtered[i])
+        }
+        for i in 0..24000u64 {
+            rec.push(0.0_f32)
+        }
+        let seed = 0xBEEF_0001u64 + dur.to_u64() * 31u64
+        let rec2 = add_room_noise(rec.view_of(), -42.0, seed)
+        let res = unwrap_measurement(
+            deconvolve_sweep(rec2.view_of(), sr, dur, 20.0, 20000.0, .None, "Sweep"),
+        )
+        let sm = res.raw_response.smoothed(SmoothingMode.Oct1_12)
+        let bass_rmse = rmse_band(
+            freqs.view_of(), sm.spl_db.view_of(), truth_db.view_of(), 25.0, 200.0,
+        )
+    }
+
+    // 5b. Sweep Level (-18, -12, -6 dBFS) at 5s
+    let levels: [f64; 3] = [-18.0, -12.0, -6.0]
+    for lvl in levels {
+        let sweep = generate_log_sweep(sr, 5.0, 20.0, 20000.0, lvl)
+        let filtered = apply_room_mode_filter(sweep.view_of(), sr.to_f64(), 3u64)
+        let rec: Vec<f32> = std.Vec.filled<f32>(2400, 0.0_f32)
+        for i in 0..filtered.len() {
+            rec.push(filtered[i])
+        }
+        for i in 0..24000u64 {
+            rec.push(0.0_f32)
+        }
+        let seed = 0xCAFE_0002u64 + (-lvl).to_u64() * 17u64
+        let rec2 = add_room_noise(rec.view_of(), -42.0, seed)
+        let peak = 1e-6
+        for i in 0..rec2.len() {
+            let av = std.f64.abs(rec2[i].to_f64())
+            if av > peak {
+                peak = av
+            }
+        }
+        let headroom = -20.0 * std.f64.log10(peak)
+        let res = unwrap_measurement(
+            deconvolve_sweep(rec2.view_of(), sr, 5.0, 20.0, 20000.0, .None, "Sweep"),
+        )
+        let sm = res.raw_response.smoothed(SmoothingMode.Oct1_12)
+        let bass_rmse = rmse_band(
+            freqs.view_of(), sm.spl_db.view_of(), truth_db.view_of(), 25.0, 200.0,
+        )
+    }
+
+    // 5c. TruePlay Duration (10s, 15s, 20s, 30s) at -12 dBFS
+    let tp = generate_trueplay_loop(sr, 4.1, -12.0)
+    let loop_sig = tp.0
+    let ref_power = tp.1
+    let secs: [f64; 4] = [10.0, 15.0, 20.0, 30.0]
+    for sec in secs {
+        let total_frames = std.f64.round(sec / 0.18).to_u64()
+        let acc = TruePlayAccumulator.new(sr, ref_power)
+        let last_resp: Option<FrequencyResponse> = .None
+        let all: [f32] = loop_sig.view_of()
+        for frame_i in 0..total_frames {
+            let pos_idx = (frame_i * 8) / max_u64(total_frames, 1u64)
+            let offset = (frame_i * 8640) % (loop_sig.len() - TRUEPLAY_FFT_LEN)
+            let chunk = all[offset..offset + TRUEPLAY_FFT_LEN]
+            let filtered = apply_room_mode_filter(chunk, sr.to_f64(), pos_idx)
+            let seed = 0xD00D_0000u64 + frame_i * 997u64
+            let room_chunk = add_room_noise(filtered.view_of(), -42.0, seed)
+            let pushed = acc.push_frame(room_chunk.view_of(), .None)
+            match pushed {
+                .Some(resp) => { last_resp = .Some(resp) }
+                .None => {}
+            }
+        }
+        let sm = match last_resp {
+            .Some(resp) => resp.smoothed(SmoothingMode.Oct1_12)
+            .None => {
+                assert false
+                FrequencyResponse { freqs: [], spl_db: [], label: "" }
+            }
+        }
+        let bass_rmse = rmse_band(
+            freqs.view_of(), sm.spl_db.view_of(), truth_db.view_of(), 25.0, 200.0,
+        )
+        let full_rmse = rmse_band(
+            freqs.view_of(), sm.spl_db.view_of(), truth_db.view_of(), 25.0, 16000.0,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. blend_listening_and_room_weights_bass_and_treble_correctly
+// ---------------------------------------------------------------------------
+
+test "blend_listening_and_room_weights_bass_and_treble_correctly" {
+    let freqs = FrequencyResponse.log_grid()
+    let listening = FrequencyResponse {
+        freqs: freqs.clone(),
+        spl_db: std.Vec.filled<f64>(freqs.len(), 80.0),
+        label: "Listening",
+    }
+    let room = FrequencyResponse {
+        freqs: freqs.clone(),
+        spl_db: std.Vec.filled<f64>(freqs.len(), 70.0),
+        label: "Room",
+    }
+    let blended = blend_listening_and_room(listening, room)
+
+    let idx_80 = nearest_freq_index(freqs.view_of(), 80.0)
+    let idx_4k = nearest_freq_index(freqs.view_of(), 4000.0)
+
+    let expected_80 = 10.0 * std.f64.log10(
+        0.40 * std.f64.pow(10.0, 8.0) + 0.60 * std.f64.pow(10.0, 7.0),
+    )
+    let expected_4k = 10.0 * std.f64.log10(
+        0.80 * std.f64.pow(10.0, 8.0) + 0.20 * std.f64.pow(10.0, 7.0),
+    )
+
+    assert std.f64.abs(blended.spl_db[idx_80] - expected_80) < 0.05
+    assert std.f64.abs(blended.spl_db[idx_4k] - expected_4k) < 0.05
+}
+
+// ---------------------------------------------------------------------------
+// 6. iec_weightings_and_live_spl_1khz_calibration
+// ---------------------------------------------------------------------------
+
+test "iec_weightings_and_live_spl_1khz_calibration" {
+    assert std.f64.abs(iec_a_weighting_db(1000.0)) < 0.02
+    assert std.f64.abs(iec_b_weighting_db(1000.0)) < 0.02
+    assert std.f64.abs(iec_c_weighting_db(1000.0)) < 0.02
+
+    let a_100 = iec_a_weighting_db(100.0)
+    let b_100 = iec_b_weighting_db(100.0)
+    let c_100 = iec_c_weighting_db(100.0)
+    assert std.f64.abs(a_100 - (-19.1)) < 0.2
+    assert std.f64.abs(b_100 - (-5.6)) < 0.2
+    assert std.f64.abs(c_100 - (-0.3)) < 0.2
+
+    // -20 dBFS RMS 1 kHz sine -> peak amplitude = sqrt(2) * 10^(-20/20)
+    let sr = 48000u32
+    let amp = std.f64.sqrt(2.0) * std.f64.pow(10.0, -20.0 / 20.0)
+    let sine: Vec<f32> = std.Vec.with_capacity<f32>(4096)
+    for i in 0..4096u64 {
+        let phase = 2.0 * std.f64.PI * 1000.0 * i.to_f64() / sr.to_f64()
+        sine.push((amp * std.f64.sin(phase)).to_f32())
+    }
+    let spl = compute_live_spl(sine.view_of(), sr, .None)
+    assert std.f32.abs(spl.rms_dbfs - (-20.0_f32)) < 0.5_f32
+    assert std.f32.abs(spl.dba_fast - 100.0_f32) < 0.5_f32
+    assert std.f32.abs(spl.dbb_fast - 100.0_f32) < 0.5_f32
+    assert std.f32.abs(spl.dbc_fast - 100.0_f32) < 0.5_f32
+    assert std.f32.abs(spl.laeq_short - 100.0_f32) < 0.5_f32
+    assert std.f32.abs(spl.laeq_long - 100.0_f32) < 0.5_f32
+}
+
+// ---------------------------------------------------------------------------
+// 7. spl_integrator_fast_slow_and_din_leq_energy_averaging
+// ---------------------------------------------------------------------------
+
+test "spl_integrator_fast_slow_and_din_leq_energy_averaging" {
+    let integ = SplIntegrator.new(0.1)
+    let loud = RawSplFrame {
+        rms_dbfs: -30.0_f32,
+        peak_dbfs: -24.0_f32,
+        energy_a: std.f64.pow(10.0, 90.0 / 10.0),
+        energy_b: std.f64.pow(10.0, 92.0 / 10.0),
+        energy_c: std.f64.pow(10.0, 95.0 / 10.0),
+        lc_peak_inst: 102.0_f32,
+    }
+    let quiet = RawSplFrame {
+        rms_dbfs: -80.0_f32,
+        peak_dbfs: -75.0_f32,
+        energy_a: std.f64.pow(10.0, 30.0 / 10.0),
+        energy_b: std.f64.pow(10.0, 30.0 / 10.0),
+        energy_c: std.f64.pow(10.0, 30.0 / 10.0),
+        lc_peak_inst: 35.0_f32,
+    }
+
+    // 50 frames loud (5 s) + 50 frames quiet (5 s) -> true energy Leq must be 90 - 3.01 = 86.99 dB(A)
+    let last = LiveSplReading.default()
+    for k in 0..50u64 {
+        last = integ.push(loud)
+    }
+    for k in 0..50u64 {
+        last = integ.push(quiet)
+    }
+    assert std.f32.abs(last.laeq_short - 87.0_f32) < 0.15_f32
+    assert std.f32.abs(last.lceq_long - 92.0_f32) < 0.15_f32
+    // After 5 s of quiet, Fast (125 ms) must have decayed far below Slow (1 s)
+    assert last.dba_fast < last.dba_slow
+    assert std.f32.abs(last.lc_peak - 102.0_f32) < 0.1_f32
+}
+
+// ---------------------------------------------------------------------------
+// 8. pink_noise_loop_has_steady_rms_across_time
+// ---------------------------------------------------------------------------
+
+test "pink_noise_loop_has_steady_rms_across_time" {
+    let noise = generate_pink_noise_loop(48000, 4.0, -14.0)
+    assert noise.len() >= 131072
+    let chunk_rms: Vec<f64> = []
+    let pos = 0u64
+    while pos < noise.len() {
+        let end = min_u64(pos + 16384, noise.len())
+        let ms_sum = 0.0
+        for i in pos..end {
+            let v = noise[i].to_f64()
+            ms_sum += v * v
+        }
+        let ms = ms_sum / (end - pos).to_f64()
+        chunk_rms.push(10.0 * std.f64.log10(std.f64.max(ms, 1e-12)))
+        pos = end
+    }
+    let min_r = std.f64.INFINITY
+    let max_r = std.f64.NEG_INFINITY
+    for i in 0..chunk_rms.len() {
+        if chunk_rms[i] < min_r {
+            min_r = chunk_rms[i]
+        }
+        if chunk_rms[i] > max_r {
+            max_r = chunk_rms[i]
+        }
+    }
+    assert (max_r - min_r) < 1.5
+    assert std.f64.abs(min_r - (-14.0)) < 2.0
+}
+
+// ---------------------------------------------------------------------------
+// 9. smoothing_oct1_12_and_var_low_freq_actually_smooth
+// ---------------------------------------------------------------------------
+
+test "smoothing_oct1_12_and_var_low_freq_actually_smooth" {
+    let freqs = FrequencyResponse.log_grid()
+    let spl_db = std.Vec.filled<f64>(freqs.len(), 75.0)
+    // Inject a sharp single-bin +10 dB spike at ~60 Hz and ~1 kHz
+    let i_60 = first_freq_ge(freqs.view_of(), 60.0)
+    let i_1k = first_freq_ge(freqs.view_of(), 1000.0)
+    spl_db[i_60] = 85.0
+    spl_db[i_1k] = 85.0
+    let resp = FrequencyResponse { freqs: freqs, spl_db: spl_db, label: "spike" }
+
+    let s12 = resp.smoothed(SmoothingMode.Oct1_12)
+    let svar = resp.smoothed(SmoothingMode.Var)
+    assert s12.spl_db[i_60] < 84.0 && s12.spl_db[i_1k] < 84.0
+    assert svar.spl_db[i_60] < 84.8
+    assert s12.label == "spike (1/12 Oct)"
+    assert svar.label == "spike (VAR (REW))"
+    // Raw smoothing is a clone without relabeling
+    let sraw = resp.smoothed(SmoothingMode.None)
+    assert sraw.label == "spike"
+    assert sraw.spl_db[i_60] == 85.0
+}
+
+// ---------------------------------------------------------------------------
+// 10. trueplay_accumulator_resists_late_loud_frame_and_handling_thump
+// ---------------------------------------------------------------------------
+
+test "trueplay_accumulator_resists_late_loud_frame_and_handling_thump" {
+    let sr = 48000u32
+    let tp = generate_trueplay_loop(sr, 4.0, -14.0)
+    let loop_samples = tp.0
+    let ref_power = tp.1
+    let acc = TruePlayAccumulator.new(sr, ref_power)
+    let n = acc.fft_len
+
+    // Feed 30 normal frames (scaled by 0.25 -> ~-26 dBFS)
+    let normal: Vec<f32> = std.Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        normal.push(loop_samples[i] * 0.25_f32)
+    }
+    let baseline: Option<FrequencyResponse> = .None
+    for k in 0..30u64 {
+        baseline = acc.push_frame(normal.view_of(), .None)
+    }
+
+    match baseline {
+        .Some(base_resp) => {
+            // Inject 4 late frames at +8 dB louder (2.5x amplitude) AND a +20 dB 40 Hz handling thump
+            let thump_frame: Vec<f32> = std.Vec.with_capacity<f32>(n)
+            for i in 0..n {
+                thump_frame.push(loop_samples[i] * 0.62_f32)
+            }
+            for i in 0..n {
+                let t = i.to_f64() / sr.to_f64()
+                let osc = std.f64.sin(2.0 * std.f64.PI * 40.0 * t).to_f32()
+                let v = thump_frame[i] + 0.35_f32 * osc
+                thump_frame[i] = std.f32.clamp(v, -0.95_f32, 0.95_f32)
+            }
+            let after = base_resp.clone()
+            for k in 0..4u64 {
+                let pushed = acc.push_frame(thump_frame.view_of(), .None)
+                match pushed {
+                    .Some(r) => { after = r }
+                    .None => {}
+                }
+            }
+
+            // Sub-bass at 40 Hz must not be hijacked by > 4 dB
+            let i_40 = first_freq_ge(after.freqs.view_of(), 40.0)
+            let delta_40 = std.f64.abs(after.spl_db[i_40] - base_resp.spl_db[i_40])
+            assert delta_40 < 4.0
+        }
+        .None => { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extra FFT accuracy & round-trip tests
+// ---------------------------------------------------------------------------
+
+test "fft_matches_naive_dft_and_roundtrips" {
+    let n = 32u64
+    let plan = FftPlan.new(n)
+    let input = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    for i in 0..n {
+        let x = i.to_f64()
+        input[i] = (
+            std.f64.sin(x * 0.37) + 0.5 * std.f64.cos(x * 1.13),
+            0.25 * std.f64.sin(x * 0.71),
+        )
+    }
+    let buf = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    for i in 0..n {
+        buf[i] = input[i]
+    }
+    fft_in_place(plan, mut buf, false)
+
+    // Compare against naive DFT
+    for k in 0..n {
+        let re_sum = 0.0
+        let im_sum = 0.0
+        for t in 0..n {
+            let ang = -2.0 * std.f64.PI * (k.to_f64() * t.to_f64()) / n.to_f64()
+            let c = std.f64.cos(ang)
+            let s = std.f64.sin(ang)
+            let x = input[t]
+            re_sum += x.0 * c - x.1 * s
+            im_sum += x.0 * s + x.1 * c
+        }
+        assert std.f64.abs(buf[k].0 - re_sum) < 1e-9
+        assert std.f64.abs(buf[k].1 - im_sum) < 1e-9
+    }
+
+    // Unnormalized inverse: ifft(fft(x)) == n * x
+    fft_in_place(plan, mut buf, true)
+    for i in 0..n {
+        assert std.f64.abs(buf[i].0 / n.to_f64() - input[i].0) < 1e-9
+        assert std.f64.abs(buf[i].1 / n.to_f64() - input[i].1) < 1e-9
+    }
+}
+
+test "fft_large_power_of_two_roundtrip_and_tone_bin" {
+    let n = 16384u64
+    let plan = FftPlan.new(n)
+    let bin = 100u64
+    let buf = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    for i in 0..n {
+        let ang = 2.0 * std.f64.PI * bin.to_f64() * i.to_f64() / n.to_f64()
+        buf[i] = (std.f64.cos(ang), 0.0)
+    }
+    fft_in_place(plan, mut buf, false)
+
+    // Real cosine on bin 100: X[100] = N/2, X[N-100] = N/2
+    assert std.f64.abs(buf[bin].0 / n.to_f64() - 0.5) < 1e-9
+    assert std.f64.abs(buf[bin].1 / n.to_f64()) < 1e-9
+    assert std.f64.abs(buf[n - bin].0 / n.to_f64() - 0.5) < 1e-9
+    assert std.f64.abs(buf[n - bin].1 / n.to_f64()) < 1e-9
+
+    // Round trip on 16384 samples
+    fft_in_place(plan, mut buf, true)
+    for i in 0..n {
+        let ang = 2.0 * std.f64.PI * bin.to_f64() * i.to_f64() / n.to_f64()
+        let expected = std.f64.cos(ang)
+        assert std.f64.abs(buf[i].0 / n.to_f64() - expected) < 1e-8
+        assert std.f64.abs(buf[i].1 / n.to_f64()) < 1e-8
+    }
+
+    // next_power_of_two sanity
+    assert next_power_of_two(0) == 1
+    assert next_power_of_two(1) == 1
+    assert next_power_of_two(2) == 2
+    assert next_power_of_two(3) == 4
+    assert next_power_of_two(16384) == 16384
+    assert next_power_of_two(16385) == 32768
+}
+
+test "simulate_room_and_deconvolve_error_paths" {
+    let meas = simulate_room_measurement(.None)
+    assert meas.is_simulated
+    assert meas.sample_rate == 48000u32
+    assert meas.raw_response.freqs.len() == 240
+    assert meas.raw_response.spl_db.len() == 240
+    assert meas.raw_response.label == "Simulated Listening Position"
+    let mid = meas.raw_response.mean_db_in_range(300.0, 2000.0)
+    // simulated response is anchored around 75 dB but has modes; just sanity-check finite range
+    assert mid > 70.0 && mid < 80.0
+    assert std.f64.abs(meas.latency_ms - 14.2) < 1e-12
+    assert std.f64.abs(meas.peak_snr_db - 58.4) < 1e-12
+
+    // Too-short recording -> Err("Recording is too short for deconvolution")
+    let short: Vec<f32> = std.Vec.filled<f32>(16, 0.0_f32)
+    let r1 = deconvolve_sweep(short.view_of(), 48000, 1.0, 20.0, 20000.0, .None, "x")
+    assert r1.is_err()
+
+    // Silent full-length recording -> Err("No measurable acoustic signal detected ...")
+    let silent: Vec<f32> = std.Vec.filled<f32>(48000, 0.0_f32)
+    let r2 = deconvolve_sweep(silent.view_of(), 48000, 1.0, 20.0, 20000.0, .None, "x")
+    assert r2.is_err()
+
+    // Empty analyzer frame defaults
+    let frame = compute_raw_spl_frame([], 48000, .None)
+    assert frame.rms_dbfs == -90.0_f32
+    assert frame.peak_dbfs == -90.0_f32
+    assert frame.energy_a == 100.0
+    assert frame.lc_peak_inst == 20.0_f32
+
+    // Weighting aliases match the IEC-named functions
+    assert a_weighting_db(100.0) == iec_a_weighting_db(100.0)
+    assert b_weighting_db(100.0) == iec_b_weighting_db(100.0)
+    assert c_weighting_db(100.0) == iec_c_weighting_db(100.0)
+}
+
+test "log_grid_endpoints_and_ratio" {
+    let freqs = FrequencyResponse.log_grid()
+    assert freqs.len() == 240
+    assert std.f64.abs(freqs[0] - 20.0) < 1e-12
+    assert std.f64.abs(freqs[239] - 20000.0) < 1e-9
+    let ratio = freqs[1] / freqs[0]
+    let expected = std.f64.pow(1000.0, 1.0 / 239.0)
+    assert std.f64.abs(ratio - expected) < 1e-12
+    assert SmoothingMode.all().len() == 5
+    assert SmoothingMode.Var.label() == "VAR (REW)"
+    assert SmoothingMode.Oct1_12.label() == "1/12 Oct"
+    assert SmoothingMode.Oct1_6.label() == "1/6 Oct"
+    assert SmoothingMode.Oct1_3.label() == "1/3 Oct"
+    assert SmoothingMode.None.label() == "Raw"
+}

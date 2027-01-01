@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$BinSrc = Join-Path $RepoRoot "target\release\silent-room-eq-optimizer.exe"
+$BinSrc = Join-Path $RepoRoot "silent-room-eq-optimizer.exe"
 $IconSrc = Join-Path $RepoRoot "assets\icon.ico"
 $RecordingsSrc = Join-Path $RepoRoot "recordings"
 
@@ -14,8 +14,8 @@ if ($Rebuild -or -not (Test-Path $BinSrc)) {
     Write-Host "Building optimized release binary..."
     Push-Location $RepoRoot
     try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+        blood build --release --opt 3 -o silent-room-eq-optimizer.exe
+        if ($LASTEXITCODE -ne 0) { throw "blood build --release --opt 3 failed" }
     } finally {
         Pop-Location
     }

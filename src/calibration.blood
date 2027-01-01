@@ -1,0 +1,315 @@
+namespace sreq.calibration
+
+@derive(Copy)
+pub struct CalPoint {
+    pub freq_hz: f64
+    pub mic_response_db: f64
+}
+
+pub struct CalibrationFile {
+    pub path: str
+    pub display_name: str
+    pub serial_number: Option<str>
+    pub sens_factor_db: f64
+    pub is_90deg: bool
+    pub points: Vec<CalPoint>
+}
+
+/// Parses a miniDSP UMIK-1 calibration file.
+pub fn parse(content: str, path: str) -> Result<CalibrationFile, str> {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let file_name: str = try {
+        std.path.file_name_in(flavor, path)?
+    } catch {
+        std.NotFound { .. } => "calibration.txt"
+    }
+    let sens_factor_db: f64 = 0.0
+    let serial_number: Option<str> = .None
+    let is_90deg: bool = std.text.contains(std.text.ascii_lower_str(file_name), "90deg")
+    let points: Vec<CalPoint> = []
+
+    let lines: Vec<str> = content.lines()
+    for raw_line in lines {
+        let line: str = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let lower: str = std.text.ascii_lower_str(line)
+        if std.text.contains(lower, "90-degree") || std.text.contains(lower, "90 deg") || std.text.contains(lower, "90deg") {
+            is_90deg = true
+        }
+        if std.text.contains(lower, "sens factor") {
+            let eq_parts: Vec<str> = line.split("=")
+            if eq_parts.len() > 1u64 {
+                let after_eq: str = eq_parts[1].trim()
+                match parse_leading_f64(after_eq) {
+                    .Some(val) => sens_factor_db = val
+                    .None => {}
+                }
+            }
+            match parse_serial_after_serno(line) {
+                .Some(ser) => serial_number = .Some(ser)
+                .None => {}
+            }
+            continue
+        }
+        if line.starts_with("*") || line.starts_with("#") || line.starts_with("\"") {
+            continue
+        }
+        let cols: Vec<str> = std.text.split_whitespace(line)
+        if cols.len() >= 2u64 {
+            let freq_opt: Option<f64> = try { .Some(std.num.parse_f64(cols[0])?) } catch { std.Malformed { .. } => .None }
+            let db_opt: Option<f64> = try { .Some(std.num.parse_f64(cols[1])?) } catch { std.Malformed { .. } => .None }
+            match (freq_opt, db_opt) {
+                (.Some(freq), .Some(db)) => {
+                    if freq > 0.0 && std.f64.is_finite(freq) && std.f64.is_finite(db) {
+                        points.push(CalPoint { freq_hz: freq, mic_response_db: db })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let n_points: u64 = points.len()
+    if n_points < 5u64 {
+        return .Err("Calibration file $path has too few frequency points ($n_points)")
+    }
+    points.sort_by { a, b => a.freq_hz.cmp(b.freq_hz) }
+
+    let orientation: str = if is_90deg { "90° Room" } else { "0° On-Axis" }
+    let display_name: str = match serial_number {
+        .Some(sn) => "UMIK-1 #$sn ($orientation) — $file_name"
+        .None => "$file_name ($orientation)"
+    }
+    .Ok(CalibrationFile {
+        path: path.clone()
+        display_name: display_name
+        serial_number: serial_number
+        sens_factor_db: sens_factor_db
+        is_90deg: is_90deg
+        points: points
+    })
+}
+
+/// Reads and parses a calibration file from disk.
+pub fn load(path: str) -> Result<CalibrationFile, str> needs { std.sys.Fs } {
+    let read_res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("Failed to read calibration file $path: ${std.sys.IoKind.message(kind)}")
+        std.Malformed { .. } => .Err("Failed to read calibration file $path: stream did not contain valid UTF-8")
+    }
+    match read_res {
+        .Ok(content) => parse(content, path)
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Log-frequency linear interpolation of the microphone's own sensitivity deviation (dB).
+pub fn CalibrationFile.mic_response_db(cal: CalibrationFile, freq_hz: f64) -> f64 {
+    let n: u64 = cal.points.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let first_freq: f64 = cal.points[0u64].freq_hz
+    let first_db: f64 = cal.points[0u64].mic_response_db
+    if freq_hz <= first_freq {
+        return first_db
+    }
+    let last_freq: f64 = cal.points[n - 1u64].freq_hz
+    let last_db: f64 = cal.points[n - 1u64].mic_response_db
+    if freq_hz >= last_freq {
+        return last_db
+    }
+
+    // Lower bound: first index whose frequency is not less than freq_hz.
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let f_mid: f64 = cal.points[mid].freq_hz
+        if f_mid < freq_hz {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx: u64 = lo
+    if idx == 0u64 {
+        return first_db
+    }
+    let f0: f64 = cal.points[idx - 1u64].freq_hz
+    let db0: f64 = cal.points[idx - 1u64].mic_response_db
+    let f1: f64 = cal.points[idx].freq_hz
+    let db1: f64 = cal.points[idx].mic_response_db
+    let lf0: f64 = std.f64.ln(f0)
+    let lf1: f64 = std.f64.ln(f1)
+    let lf: f64 = std.f64.ln(freq_hz)
+    let span: f64 = lf1 - lf0
+    let t: f64 = if std.f64.abs(span) > 1e-12 {
+        (lf - lf0) / span
+    } else {
+        0.0
+    }
+    db0 + t * (db1 - db0)
+}
+
+/// Returns the correction to ADD to a raw measurement to obtain calibrated SPL.
+pub fn CalibrationFile.correction_db(cal: CalibrationFile, freq_hz: f64) -> f64 {
+    -CalibrationFile.mic_response_db(cal, freq_hz)
+}
+
+/// Auto-discover UMIK-1 calibration files in common user folders (Windows & macOS).
+pub fn discover_umik_files() -> Vec<CalibrationFile> needs { std.sys.Fs, std.sys.Env } {
+    let found: Vec<CalibrationFile> = []
+    let search_dirs: Vec<str> = []
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+
+    let env_vars: [str; 2] = ["USERPROFILE", "HOME"]
+    for var in env_vars {
+        let profile_opt: Option<str> = std.sys.Env.var(var)
+        match profile_opt {
+            .Some(profile) => {
+                search_dirs.push(std.path.join_in(flavor, profile, "Downloads"))
+                search_dirs.push(std.path.join_in(flavor, profile, "Documents"))
+                search_dirs.push(std.path.join_in(flavor, profile, "Desktop"))
+                search_dirs.push(std.path.join_in(flavor, profile, "REW"))
+                search_dirs.push(std.path.join_in(flavor, profile, "Library/Application Support/REW"))
+            }
+            .None => {}
+        }
+    }
+
+    for dir in search_dirs {
+        match list_dir_opt(dir) {
+            .Some(entries) => {
+                for entry in entries {
+                    let path: str = std.path.join_in(flavor, dir, entry.name)
+                    let st: std.sys.Stat = match lstat_opt(path) {
+                        .Some(s) => s
+                        .None => continue
+                    }
+                    if !(st.kind is std.sys.FileKind.File) {
+                        continue
+                    }
+                    let is_txt: bool = try {
+                        let ext: str = std.path.extension_in(flavor, path)?
+                        std.text.eq_ignore_ascii_case(ext, "txt")
+                    } catch {
+                        std.NotFound { .. } => false
+                    }
+                    if !is_txt {
+                        continue
+                    }
+                    if st.len > 512000u64 || st.len < 100u64 {
+                        continue
+                    }
+                    match read_text_opt(path) {
+                        .Some(content) => {
+                            let lines: Vec<str> = content.lines()
+                            let limit: u64 = if lines.len() < 5u64 { lines.len() } else { 5u64 }
+                            let head: str = ""
+                            for i in 0u64..limit {
+                                if i > 0u64 {
+                                    head.push("\n")
+                                }
+                                head.push(lines[i])
+                            }
+                            let lower: str = std.text.ascii_lower_str(head)
+                            if std.text.contains(lower, "sens factor") || std.text.contains(lower, "umik") || std.text.contains(lower, "90-degree calibration") {
+                                match parse(content, path) {
+                                    .Ok(cal) => found.push(move cal)
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Prefer 90-degree calibration file first (standard for room measurements at listening position).
+    found.sort_by { a, b =>
+        if a.is_90deg != b.is_90deg {
+            if a.is_90deg { .Less } else { .Greater }
+        } else {
+            std.text.cmp(a.path, b.path)
+        }
+    }
+    found
+}
+
+priv fn parse_leading_f64(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let end: u64 = 0u64
+    while end < b.len() {
+        let c: u8 = b[end]
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let num_part: str = s[0u64..end].clone()
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(num_part)?) } catch { std.Malformed { .. } => .None }
+    parsed
+}
+
+priv fn parse_serial_after_serno(s: str) -> Option<str> {
+    let upper: str = std.text.ascii_upper_str(s)
+    let idx_opt: Option<u64> = try { .Some(std.text.find(upper, "SERNO:")?) } catch { std.NotFound { .. } => .None }
+    let idx: u64 = match idx_opt {
+        .Some(i) => i
+        .None => return .None
+    }
+    let rest: str = s[idx + 6u64..s.len()].trim()
+    let rb: [u8] = rest
+    let end: u64 = 0u64
+    while end < rb.len() {
+        let c: u8 = rb[end]
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn list_dir_opt(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    let res: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    res
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let res: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    res
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    res
+}

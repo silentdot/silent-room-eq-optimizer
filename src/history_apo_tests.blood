@@ -1,0 +1,900 @@
+// Ported unit tests from src/history.rs (2) and src/apo.rs (3), plus extra parity tests.
+// All temp directories live under the system temp dir (never inside the repo) so the suite is hermetic.
+namespace sreq.history_apo_tests
+
+priv fn path_join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn test_dir(name: str) -> str needs { std.sys.Env } {
+    path_join(path_join(std.sys.temp_dir(), "silent_room_eq_history_apo_test"), name)
+}
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+}
+
+priv fn ok_or(r: Result<str, str>, fallback: str) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            let out = "ERR:"
+            out.push(e)
+            out
+        },
+    }
+}
+
+priv fn unit_ok(r: Result<(), str>) -> bool {
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn make_status_base() -> sreq.apo.ApoStatus {
+    sreq.apo.ApoStatus {
+        config_dir: "c".clone(),
+        installed: true,
+        writable: false,
+        mode: sreq.apo.ApoMode.Custom,
+        has_backup: false,
+        has_peace: false,
+        peace_filter_count: 0u64,
+        active_rune_eq: .None,
+        active_config_preview: "".clone(),
+        backend_name: "Equalizer APO".clone(),
+        short_name: "APO".clone(),
+        external_eq_name: .None,
+    }
+}
+
+// ===========================================================================
+// Ported from history.rs (2 tests)
+// ===========================================================================
+
+test "saves_loads_computes_all_three_eq_profiles_and_deletes_measurement" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("history_meas")
+        remove_tree_quiet(dir)
+
+        let store: sreq.history.MeasurementHistoryStore = sreq.history.MeasurementHistoryStore.new(dir)
+        let meas: sreq.dsp.MeasurementResult = sreq.dsp.simulate_room_measurement(.None)
+        let smoothed: sreq.dsp.FrequencyResponse = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile: sreq.eq.DeviceProfile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol: sreq.eq.EqSolution = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.HarmanRoom, profile, 48000.0)
+
+        let saved_opt: Option<sreq.history.MeasurementHistoryEntry> = match store.save_measurement(meas, "combined", smoothed, sol) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        let .Some(saved) = saved_opt else {
+            assert false
+            return
+        }
+        assert saved.name == "Kombi-Messung"
+
+        let loaded: Vec<sreq.history.MeasurementHistoryEntry> = store.load_all()
+        assert loaded.len() == 1u64
+        let entry = loaded[0]
+        assert entry.id == saved.id
+        assert entry.raw_response.freqs.len() == smoothed.freqs.len()
+
+        // Switching across all 3 EQ target curves from the same saved measurement works
+        let sol_harman = entry.compute_solution(sreq.eq.TargetCurve.HarmanRoom, sreq.dsp.SmoothingMode.Var, profile)
+        let sol_studio = entry.compute_solution(sreq.eq.TargetCurve.StudioHouse, sreq.dsp.SmoothingMode.Var, profile)
+        let sol_flat = entry.compute_solution(sreq.eq.TargetCurve.Flat, sreq.dsp.SmoothingMode.Var, profile)
+        assert sol_harman.filters.len() > 0u64
+        assert sol_studio.filters.len() > 0u64
+        assert sol_flat.filters.len() > 0u64
+        let pre_h = ""
+        pre_h.push_f64_ties_even(sol_harman.preamp_db, 2u8)
+        let pre_f = ""
+        pre_f.push_f64_ties_even(sol_flat.preamp_db, 2u8)
+        assert pre_h != pre_f
+
+        assert unit_ok(store.delete_entry(entry))
+        assert store.load_all().len() == 0u64
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "loads_legacy_recording_csv_without_metadata_headers" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("history_legacy")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let csv = "freq_hz,raw_db,measured_db,target_db,predicted_db,eq_db\n"
+        for i in 0u64..40u64 {
+            let f: f64 = 20.0 * std.f64.pow(1000.0, i.to_f64() / 39.0)
+            csv.push_f64_ties_even(f, 2u8)
+            csv.push(",75.000,75.000,75.000,75.000,0.000\n")
+        }
+        std.sys.write_text(path_join(dir, "measurement_1798585655_combined.csv"), csv)?
+        // Companion room file at exact same timestamp should be hidden when combined exists
+        std.sys.write_text(path_join(dir, "measurement_1798585655_room.csv"), csv)?
+
+        let store: sreq.history.MeasurementHistoryStore = sreq.history.MeasurementHistoryStore.new(dir)
+        let loaded = store.load_all()
+        assert loaded.len() == 1u64
+        assert loaded[0].id == "measurement_1798585655_combined"
+        assert loaded[0].name == "Kombi-Messung"
+        assert loaded[0].created_unix == 1798585655u64
+
+        remove_tree_quiet(dir)
+    }
+}
+
+// ===========================================================================
+// Ported from apo.rs (3 tests)
+// ===========================================================================
+
+test "formats_and_parses_equalizer_apo_roundtrip" {
+    let meas = sreq.dsp.simulate_room_measurement(.None)
+    let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+    let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+    let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.HarmanRoom, profile, 48000.0)
+
+    let text: str = sreq.apo.ApoManager.format_apo_config(sol, profile.name, "Harman Room")
+    assert text.contains("Preamp:")
+    assert text.contains("Filter 1: ON PK Fc")
+
+    let parsed = sreq.apo.parse_apo_filters(text)
+    assert parsed.len() == sol.filters.len()
+}
+
+test "loudness_matched_bypass_is_detected_as_bypass_with_preamp" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("apo_bypass")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path_join(dir, "config.txt"), "Include: peace.txt\n")?
+
+        let mgr = sreq.apo.ApoManager.new(dir)
+        let msg: str = ok_or(mgr.set_bypass(.Some(-4.8)), "")
+        assert msg.contains("-4.8 dB")
+
+        let cfg: str = std.sys.Fs.read_text(mgr.config_txt_path())?
+        assert cfg.contains("Preamp: -4.8 dB")
+
+        let status = mgr.status()
+        assert status.mode == sreq.apo.ApoMode.Bypass
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "status_detects_active_rune_eq_identity_after_restart" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("apo_active")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path_join(dir, "config.txt"), "Include: peace.txt\n")?
+
+        let meas = sreq.dsp.simulate_room_measurement(.None)
+        let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.StudioHouse, profile, 48000.0)
+
+        let mgr = sreq.apo.ApoManager.new(dir)
+        let msg: str = ok_or(mgr.apply_rune_eq_with_meta(
+            sol,
+            profile.name,
+            "Studio House",
+            .Some("room_eq_1234567890"),
+            .Some("Studio House · Kombiniert"),
+            .Some("Kombiniert"),
+        ), "")
+        assert msg.contains("Aktiviert:")
+
+        // Simulate app restart with a fresh ApoManager instance
+        let restarted = sreq.apo.ApoManager.new(dir)
+        let status = restarted.status()
+        assert status.mode == sreq.apo.ApoMode.RuneEq
+        match status.active_rune_eq {
+            .Some(active) => {
+                match active.history_id {
+                    .Some(v) => assert v == "room_eq_1234567890",
+                    .None => assert false,
+                }
+                assert active.name == "Studio House · Kombiniert"
+                assert active.filter_count == sol.filters.len()
+            },
+            .None => assert false,
+        }
+
+        remove_tree_quiet(dir)
+    }
+}
+
+// ===========================================================================
+// Extra parity tests (history)
+// ===========================================================================
+
+test "formats_unix_timestamp_de_utc_and_unknown" {
+    assert sreq.history.format_unix_timestamp_de(0u64) == "01.01.1970 · 00:00"
+    assert sreq.history.format_unix_timestamp_de(1798585655u64) == "29.12.2026 · 23:07"
+    assert sreq.history.format_unix_timestamp_de(1798634749u64) == "30.12.2026 · 12:45"
+    assert sreq.history.format_unix_timestamp_de(1700000000u64) == "14.11.2023 · 22:13"
+    assert sreq.history.format_unix_timestamp_de(946684800u64) == "01.01.2000 · 00:00"
+
+    let store = sreq.history.MeasurementHistoryStore.new("unused_dir")
+    let entry = sreq.history.MeasurementHistoryEntry {
+        id: "a".clone(),
+        name: "Messung".clone(),
+        mode_tag: "room".clone(),
+        created_unix: 0u64,
+        sample_rate: 48000u32,
+        calibration_used: .None,
+        raw_response: sreq.dsp.FrequencyResponse { freqs: [], spl_db: [], label: "Messung".clone() },
+        file_path: "x".clone(),
+    }
+    assert entry.formatted_timestamp() == "Unbekanntes Datum"
+    assert entry.eq_display_name(sreq.eq.TargetCurve.HarmanRoom) == "Messung · Harman Room"
+    assert store.dir == "unused_dir"
+}
+
+test "mode_tag_labels_and_target_curve_parsing" {
+    assert sreq.history.mode_tag_display_name("combined") == "Kombi-Messung"
+    assert sreq.history.mode_tag_display_name("listening") == "Hörposition"
+    assert sreq.history.mode_tag_display_name("room") == "Raum-EQ"
+    assert sreq.history.mode_tag_display_name("sweep") == "5s Sweep"
+    assert sreq.history.mode_tag_display_name("trueplay") == "Raum-Scan"
+    assert sreq.history.mode_tag_display_name(" Combined ") == "Kombi-Messung"
+    assert sreq.history.mode_tag_display_name("other") == "Messung"
+    assert sreq.history.mode_tag_display_name("") == "Messung"
+
+    match sreq.history.parse_target_curve_label("Harman Room") {
+        .Some(t) => assert t == sreq.eq.TargetCurve.HarmanRoom,
+        .None => assert false,
+    }
+    match sreq.history.parse_target_curve_label("  studio HOUSE ") {
+        .Some(t) => assert t == sreq.eq.TargetCurve.StudioHouse,
+        .None => assert false,
+    }
+    match sreq.history.parse_target_curve_label("Flat (0 dB)") {
+        .Some(t) => assert t == sreq.eq.TargetCurve.Flat,
+        .None => assert false,
+    }
+    let none_curve: Option<sreq.eq.TargetCurve> = sreq.history.parse_target_curve_label("V-Shaped")
+    assert none_curve is .None
+}
+
+test "parse_apo_metadata_fields_and_fingerprint" {
+    let text: str = "# Generated by Silent Room EQ Optimizer (Rune)\n# History ID:     room_eq_1234567890\n# Name:           Studio House · Kombiniert\n# Source Mode:    Kombiniert\n# Device Profile: Equalizer APO (Windows)\n# Target Curve:   Studio House\n# RMS Error:      3.20 dB -> 0.90 dB\nDevice: all\nChannel: all\nPreamp: -2.5 dB\nFilter 1: ON PK Fc 125.0 Hz Gain -2.5 dB Q 3.00\nFilter 2: ON LSC Fc 80.0 Hz Gain 1.5 dB Q 0.71\nFilter 3: OFF HSC Fc 8000.0 Hz Gain -2.0 dB Q 0.71\n"
+    let meta = sreq.history.parse_apo_metadata(text)
+    match meta.history_id { .Some(v) => assert v == "room_eq_1234567890", .None => assert false }
+    match meta.name { .Some(v) => assert v == "Studio House · Kombiniert", .None => assert false }
+    match meta.created_unix { .Some(_) => assert false, .None => {} }
+    match meta.source_label { .Some(v) => assert v == "Kombiniert", .None => assert false }
+    match meta.profile_name { .Some(v) => assert v == "Equalizer APO (Windows)", .None => assert false }
+    match meta.target_curve { .Some(v) => assert v == "Studio House", .None => assert false }
+    match meta.before_rms_db { .Some(v) => assert v == 3.2, .None => assert false }
+    match meta.after_rms_db { .Some(v) => assert v == 0.9, .None => assert false }
+    assert meta.preamp_db == -2.5
+    assert meta.filters.len() == 3u64
+    assert meta.filters[0].enabled
+    assert meta.filters[0].filter_type == sreq.eq.FilterType.Peaking
+    assert meta.filters[0].freq_hz == 125.0
+    assert meta.filters[0].gain_db == -2.5
+    assert meta.filters[0].q == 3.0
+    assert meta.filters[1].filter_type == sreq.eq.FilterType.LowShelf
+    assert !meta.filters[2].enabled
+    assert meta.filters[2].filter_type == sreq.eq.FilterType.HighShelf
+    assert meta.fingerprint == "studio house|-2.5|1:PK:125.0:-2.5:3.00|1:LSC:80.0:1.5:0.71|0:HSC:8000.0:-2.0:0.71"
+
+    // Empty / missing headers fall back to unknown target and 0.0 preamp.
+    let bare = sreq.history.parse_apo_metadata("Device: all\nFilter 1: ON PK Fc 100 Hz Gain -1.0 dB Q 1.00\n")
+    assert bare.preamp_db == 0.0
+    assert bare.history_id is .None
+    assert bare.target_curve is .None
+    assert bare.fingerprint == "unknown|0.0|1:PK:100.0:-1.0:1.00"
+
+    // Measurement ID is accepted as alias for History ID; Preamp tolerates trailing garbage.
+    let alias = sreq.history.parse_apo_metadata("# Measurement ID: abc\n# Created At: 12345\nPreamp: -6.0 dB extra\n")
+    match alias.history_id { .Some(v) => assert v == "abc", .None => assert false }
+    match alias.created_unix { .Some(v) => assert v == 12345u64, .None => assert false }
+    assert alias.preamp_db == -6.0
+}
+
+test "compute_eq_fingerprint_matches_rust_format" {
+    let filters: Vec<sreq.eq.BiquadFilter> = Vec.new()
+    filters.push(sreq.eq.BiquadFilter { enabled: true, filter_type: .LowShelf, freq_hz: 130.0, gain_db: -3.1, q: 1.01 })
+    filters.push(sreq.eq.BiquadFilter { enabled: false, filter_type: .HighShelf, freq_hz: 1200.0, gain_db: 1.3, q: 0.79 })
+    filters.push(sreq.eq.BiquadFilter { enabled: true, filter_type: .Peaking, freq_hz: 63.5, gain_db: -5.0, q: 4.5 })
+    let fp: str = sreq.history.compute_eq_fingerprint("  Harman Room ", -1.9, filters)
+    assert fp == "harman room|-1.9|1:LSC:130.0:-3.1:1.01|0:HSC:1200.0:1.3:0.79|1:PK:63.5:-5.0:4.50"
+}
+
+test "save_measurement_writes_exact_csv_headers_calibration_and_last_file" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("history_csv_exact")
+        remove_tree_quiet(dir)
+
+        let store = sreq.history.MeasurementHistoryStore.new(dir)
+        let meas = sreq.dsp.simulate_room_measurement(.None)
+        meas.calibration_used = .Some("UMIK-1 #7167223 (90° Room) — 7167223_90deg.txt".clone())
+        let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.Flat, profile, 48000.0)
+
+        let saved_opt: Option<sreq.history.MeasurementHistoryEntry> = match store.save_measurement(meas, "listening", smoothed, sol) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        let .Some(saved) = saved_opt else {
+            assert false
+            return
+        }
+        assert saved.name == "Hörposition"
+        assert saved.mode_tag == "listening"
+        assert saved.sample_rate == 48000u32
+        assert saved.created_unix > 0u64
+        match saved.calibration_used {
+            .Some(c) => assert c == "UMIK-1 #7167223 (90° Room) — 7167223_90deg.txt",
+            .None => assert false,
+        }
+        assert saved.id.starts_with("measurement_")
+        assert saved.id.ends_with("_listening")
+        assert saved.raw_response.label == "Hörposition"
+        assert saved.raw_response.freqs.len() == 240u64
+        assert saved.raw_response.spl_db.len() == 240u64
+
+        let csv_text: str = std.sys.Fs.read_text(saved.file_path)?
+        let expected_head = "# Measurement ID: ${saved.id}\n# Name: Hörposition\n# Created At: ${saved.created_unix}\n# Mode: listening\n# Sample Rate: 48000\n# Calibration: UMIK-1 #7167223 (90° Room) — 7167223_90deg.txt\nfreq_hz,raw_db,measured_db,target_db,predicted_db,eq_db\n"
+        assert csv_text.starts_with(expected_head)
+        assert csv_text.ends_with("\n")
+        assert csv_text.lines().len() == 247u64
+
+        let last: str = std.sys.Fs.read_text(path_join(dir, "last_measurement.csv"))?
+        assert last == csv_text
+
+        // A legacy CSV with too few points is skipped by load_all.
+        let short_csv = "freq_hz,raw_db\n20.00,75.0\n25.00,75.0\n31.50,75.0\n"
+        std.sys.write_text(path_join(dir, "measurement_1600000000_short.csv"), short_csv)?
+        let loaded = store.load_all()
+        assert loaded.len() == 1u64
+        assert loaded[0].id == saved.id
+
+        // Delete removes the file but leaves the store usable.
+        assert unit_ok(store.delete_entry(loaded[0]))
+        let exists_after: bool = try { std.sys.Fs.exists(saved.file_path)? } catch { _ => false }
+        assert !exists_after
+        assert store.load_all().len() == 0u64
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "parse_measurement_csv_defaults_and_row_filtering" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("history_parse_edges")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        // 20 valid rows plus invalid rows (nan, below 10 Hz, malformed) -> still parses.
+        let csv = "freq_hz,raw_db,measured_db,target_db,predicted_db,eq_db\n"
+        csv.push("5.00,75.0\n")         // < 10 Hz: filtered out
+        csv.push("20.00,NaN\n")         // non-finite: filtered out
+        csv.push("20.00\n")             // missing column: skipped
+        csv.push("notanumber,75.0\n")   // malformed: skipped
+        csv.push("freq_hz,raw_db\n")    // header-like (not at start of line check) -> non-numeric skipped
+        for i in 0u64..20u64 {
+            let f: f64 = 20.0 + i.to_f64() * 10.0
+            csv.push_f64_ties_even(f, 2u8)
+            csv.push(",75.0\n")
+        }
+        std.sys.write_text(path_join(dir, "measurement_1650000000_custom.csv"), csv)?
+
+        // File with explicit headers overrides filename inference.
+        let with_headers = "# Measurement ID: custom_id\n# Name: Meine Messung\n# Created At: 1750000000\n# Mode: sweep\n# Sample Rate: 44100\n# Calibration: Cal X\nfreq_hz,raw_db\n"
+        let with_rows = with_headers.clone()
+        for i in 0u64..16u64 {
+            with_rows.push("20.00,75.0\n")
+        }
+        std.sys.write_text(path_join(dir, "measurement_1750000001_room.csv"), with_rows)?
+
+        let store = sreq.history.MeasurementHistoryStore.new(dir)
+        let loaded = store.load_all()
+        assert loaded.len() == 2u64
+        // Sorted descending by created_unix: 1750000000 first, 1650000000 second.
+        assert loaded[0].id == "custom_id"
+        assert loaded[0].name == "Meine Messung"
+        assert loaded[0].mode_tag == "sweep"
+        assert loaded[0].created_unix == 1750000000u64
+        assert loaded[0].sample_rate == 44100u32
+        match loaded[0].calibration_used { .Some(c) => assert c == "Cal X", .None => assert false }
+        assert loaded[0].raw_response.freqs.len() == 16u64
+        assert loaded[0].file_path == path_join(dir, "measurement_1750000001_room.csv")
+
+        assert loaded[1].id == "measurement_1650000000_custom"
+        assert loaded[1].name == "Messung"
+        assert loaded[1].mode_tag == "custom"
+        assert loaded[1].created_unix == 1650000000u64
+        assert loaded[1].sample_rate == 48000u32
+        assert loaded[1].calibration_used is .None
+        assert loaded[1].raw_response.freqs.len() == 20u64
+        assert loaded[1].raw_response.spl_db[0] == 75.0
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "combined_and_room_companion_sorting_and_hiding" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("history_hiding")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let csv = "freq_hz,raw_db\n"
+        for _i in 0u64..20u64 { csv.push("20.00,75.0\n") }
+        // combined wins over room at same second (timestamps need >= 9 digits to be inferred from filename)
+        std.sys.write_text(path_join(dir, "measurement_2000000000_combined.csv"), csv)?
+        std.sys.write_text(path_join(dir, "measurement_2000000000_room.csv"), csv)?
+        // room without combined companion stays visible
+        std.sys.write_text(path_join(dir, "measurement_1000000000_room.csv"), csv)?
+        // unrelated file ignored
+        std.sys.write_text(path_join(dir, "other.csv"), csv)?
+
+        let store = sreq.history.MeasurementHistoryStore.new(dir)
+        let loaded = store.load_all()
+        assert loaded.len() == 2u64
+        assert loaded[0].id == "measurement_2000000000_combined"
+        assert loaded[0].created_unix == 2000000000u64
+        assert loaded[1].id == "measurement_1000000000_room"
+        assert loaded[1].name == "Raum-EQ"
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "default_recordings_dir_prefers_existing_recordings_candidate" {
+    provide { std.sys.Host } {
+        let had_recordings: bool = try { std.sys.Fs.exists("recordings")? } catch { _ => false }
+        if had_recordings {
+            // Never touch a pre-existing recordings directory.
+            return
+        }
+        std.sys.Fs.make_dir_all("recordings")?
+        // With no measurement CSV in ./recordings, a later candidate that already holds
+        // measurements (e.g. %LOCALAPPDATA%\SilentRoomEQ\recordings) may win step 1.
+        let empty_choice: str = sreq.history.default_recordings_dir()
+        std.sys.write_text("recordings/measurement_123_combined.csv", "freq_hz,raw_db\n")?
+        // Once ./recordings contains a measurement CSV it is the first candidate, so step 1
+        // must select it over every exe-relative and app-data candidate.
+        let populated_choice: str = sreq.history.default_recordings_dir()
+        let store_default: str = sreq.history.MeasurementHistoryStore.default().dir
+        remove_tree_quiet("recordings")
+        assert !empty_choice.is_empty()
+        assert populated_choice == "recordings"
+        assert store_default == "recordings"
+    }
+}
+
+// ===========================================================================
+// Extra parity tests (apo)
+// ===========================================================================
+
+test "format_apo_config_with_meta_matches_expected_text" {
+    // Deterministic 3-band solution fixture so the exact formatting is tested independently
+    // of the live optimizer's band selection.
+    let filters: Vec<sreq.eq.BiquadFilter> = [
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .Peaking, freq_hz: 125.0, gain_db: -2.5, q: 3.0 },
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .LowShelf, freq_hz: 80.0, gain_db: 1.5, q: 0.71 },
+        sreq.eq.BiquadFilter { enabled: true, filter_type: .HighShelf, freq_hz: 8000.0, gain_db: -2.0, q: 0.71 },
+    ]
+    let sol_studio = sreq.eq.EqSolution {
+        filters,
+        preamp_db: -5.5,
+        auto_gain: sreq.eq.AutoGainMatch {
+            eq_loudness_delta_db: 0.0,
+            matched_bypass_preamp_db: 0.0,
+            eq_preamp_db: -5.5,
+        },
+        target_curve_db: [],
+        eq_curve_db: [],
+        predicted_db: [],
+        before_rms_db: 3.2,
+        after_rms_db: 0.9,
+        effective_min_freq_hz: 24.0,
+        target_level_db: 75.0,
+    }
+    let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+
+    let text: str = sreq.apo.ApoManager.format_apo_config_with_meta(
+        sol_studio,
+        profile.name,
+        "Studio House",
+        .Some("room_eq_1234567890"),
+        .Some("Studio House · Kombiniert"),
+        .Some("Kombiniert"),
+    )
+    let expected = "# Generated by Silent Room EQ Optimizer (Rune)\n# History ID:     room_eq_1234567890\n# Name:           Studio House · Kombiniert\n# Source Mode:    Kombiniert\n# Device Profile: Equalizer APO (Windows)\n# Target Curve:   Studio House\n# RMS Error:      3.20 dB -> 0.90 dB\nDevice: all\nChannel: all\nPreamp: -5.5 dB\nFilter 1: ON PK Fc 125.0 Hz Gain -2.5 dB Q 3.00\nFilter 2: ON LSC Fc 80.0 Hz Gain 1.5 dB Q 0.71\nFilter 3: ON HSC Fc 8000.0 Hz Gain -2.0 dB Q 0.71\n"
+    assert text == expected
+
+    let sol_harman = sreq.eq.EqSolution {
+        filters: sol_studio.filters.clone(),
+        preamp_db: -6.5,
+        auto_gain: sreq.eq.AutoGainMatch {
+            eq_loudness_delta_db: 0.0,
+            matched_bypass_preamp_db: 0.0,
+            eq_preamp_db: -6.5,
+        },
+        target_curve_db: [],
+        eq_curve_db: [],
+        predicted_db: [],
+        before_rms_db: 3.2,
+        after_rms_db: 0.9,
+        effective_min_freq_hz: 24.0,
+        target_level_db: 75.0,
+    }
+    let plain: str = sreq.apo.ApoManager.format_apo_config(sol_harman, profile.name, "Harman Room")
+    let expected_plain = "# Generated by Silent Room EQ Optimizer (Rune)\n# Device Profile: Equalizer APO (Windows)\n# Target Curve:   Harman Room\n# RMS Error:      3.20 dB -> 0.90 dB\nDevice: all\nChannel: all\nPreamp: -6.5 dB\nFilter 1: ON PK Fc 125.0 Hz Gain -2.5 dB Q 3.00\nFilter 2: ON LSC Fc 80.0 Hz Gain 1.5 dB Q 0.71\nFilter 3: ON HSC Fc 8000.0 Hz Gain -2.0 dB Q 0.71\n"
+    assert plain == expected_plain
+}
+
+test "parse_apo_filters_handles_case_types_off_and_incomplete_lines" {
+    let text: str = "Device: all\nFilter 1: ON PK Fc 125.0 Hz Gain -2.5 dB Q 3.00\nfilter 2: off lsc FC 80 Hz gain 1.5 dB q 0.71\nFilter 3: HSC Fc 8000 Hz Gain -2.0 dB Q 0.71\nFilter 4: ON PK Fc 100 Hz Gain -1.0 dB\nFilter 5: not a filter line\n  Filter 6: ON HSC Fc 12000 Hz Gain 1.0 dB Q 0.5\n"
+    let parsed = sreq.apo.parse_apo_filters(text)
+    assert parsed.len() == 4u64
+
+    assert parsed[0].enabled
+    assert parsed[0].filter_type == sreq.eq.FilterType.Peaking
+    assert parsed[0].freq_hz == 125.0
+    assert parsed[0].gain_db == -2.5
+    assert parsed[0].q == 3.0
+
+    assert !parsed[1].enabled
+    assert parsed[1].filter_type == sreq.eq.FilterType.LowShelf
+    assert parsed[1].freq_hz == 80.0
+    assert parsed[1].gain_db == 1.5
+    assert parsed[1].q == 0.71
+
+    assert !parsed[2].enabled
+    assert parsed[2].filter_type == sreq.eq.FilterType.HighShelf
+    assert parsed[2].freq_hz == 8000.0
+    assert parsed[2].gain_db == -2.0
+    assert parsed[2].q == 0.71
+
+    assert parsed[3].enabled
+    assert parsed[3].filter_type == sreq.eq.FilterType.HighShelf
+    assert parsed[3].freq_hz == 12000.0
+    assert parsed[3].gain_db == 1.0
+    assert parsed[3].q == 0.5
+}
+
+test "apo_flat_bypass_reactivate_and_restore_cycle" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("apo_cycle")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path_join(dir, "config.txt"), "Include: peace.txt\n")?
+        std.sys.write_text(path_join(dir, "peace.txt"), "Filter 1: ON LSC Fc 100.0 Hz Gain 1.5 dB Q 0.71\nFilter 2: ON PK Fc 63.0 Hz Gain -5.0 dB Q 4.50\n")?
+
+        let mgr = sreq.apo.ApoManager.new(dir)
+        assert mgr.config_txt_path() == path_join(dir, "config.txt")
+        assert mgr.rune_eq_path() == path_join(dir, "rune_room_eq.txt")
+        assert mgr.backup_path() == path_join(dir, "config.backup.before_rune.txt")
+        assert mgr.peace_path() == path_join(dir, "peace.txt")
+
+        let st0 = mgr.status()
+        assert st0.installed
+        assert st0.writable
+        assert st0.mode == sreq.apo.ApoMode.PeaceEq
+        assert st0.mode_label() == "Peace EQ Active"
+        assert st0.has_backup == false
+        assert st0.has_peace
+        assert st0.peace_filter_count == 2u64
+        match st0.external_eq_name { .Some(v) => assert v == "Peace EQ", .None => assert false }
+        assert st0.backend_name == "Equalizer APO"
+        assert st0.short_name == "APO"
+        assert st0.active_rune_eq is .None
+        let probe_exists: bool = try { std.sys.Fs.exists(path_join(dir, ".rune_write_probe.tmp"))? } catch { _ => false }
+        assert !probe_exists
+
+        let meas = sreq.dsp.simulate_room_measurement(.None)
+        let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.StudioHouse, profile, 48000.0)
+
+        let msg: str = ok_or(mgr.apply_rune_eq_with_meta(
+            sol, profile.name, "Studio House", .Some("room_eq_mid"), .Some("Studio House · Kombiniert"), .Some("Kombiniert"),
+        ), "")
+        let expected_msg = "Aktiviert: Studio House · Kombiniert ("
+        expected_msg.push_u64(sol.filters.len())
+        expected_msg.push(" Filter in Equalizer APO)")
+        assert msg == expected_msg
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "Include: rune_room_eq.txt\n"
+        let backup_text: str = std.sys.Fs.read_text(mgr.backup_path())?
+        assert backup_text == "Include: peace.txt\n"
+        let rune_text: str = std.sys.Fs.read_text(mgr.rune_eq_path())?
+        assert rune_text.contains("# Name:           Studio House · Kombiniert")
+
+        let st1 = mgr.status()
+        assert st1.mode == sreq.apo.ApoMode.RuneEq
+        assert st1.mode_label() == "Rune Room EQ Active"
+        assert st1.has_backup
+        assert st1.active_config_preview == "Include: rune_room_eq.txt"
+        match st1.active_rune_eq {
+            .Some(active) => {
+                assert active.history_id is .Some
+                match active.history_id { .Some(v) => assert v == "room_eq_mid", .None => assert false }
+                assert active.name == "Studio House · Kombiniert"
+                match active.target_curve {
+                    .Some(t) => assert t == sreq.eq.TargetCurve.StudioHouse,
+                    .None => assert false,
+                }
+                assert active.preamp_db == sol.preamp_db
+                assert active.filter_count == sol.filters.len()
+                assert active.fingerprint == sreq.history.compute_eq_fingerprint("Studio House", sol.preamp_db, sol.filters)
+            },
+            .None => assert false,
+        }
+
+        // Temporary flat for clean measurement keeps backup intact.
+        let flat_msg: str = ok_or(mgr.set_measurement_flat(), "")
+        assert flat_msg == "Equalizer APO temporär auf Flat (0 dB) gesetzt für saubere Rohmessung…"
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "# Bypassed (Temporary Flat 0 dB EQ for clean measurement) by Silent Room EQ Optimizer\nDevice: all\nChannel: all\nPreamp: 0.0 dB\n"
+        assert std.sys.Fs.read_text(mgr.backup_path())? == "Include: peace.txt\n"
+        let st_flat = mgr.status()
+        assert st_flat.mode == sreq.apo.ApoMode.Bypass
+        assert st_flat.active_rune_eq is .None
+
+        // Reactivate the existing rune_room_eq.txt.
+        assert unit_ok(mgr.reactivate_rune_eq())
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "Include: rune_room_eq.txt\n"
+        assert mgr.status().mode == sreq.apo.ApoMode.RuneEq
+
+        // Plain bypass (no auto-gain preamp).
+        let bypass_plain: str = ok_or(mgr.set_bypass(.None), "")
+        assert bypass_plain == "Equalizer APO bypassed (all filters off, 0.0 dB)"
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "# Bypassed by Silent Room EQ Optimizer (for A/B test or raw measurement)\n"
+        assert mgr.status().mode == sreq.apo.ApoMode.Bypass
+        // A preamp above the -0.05 threshold also takes the plain-bypass path.
+        let bypass_small: str = ok_or(mgr.set_bypass(.Some(-0.01)), "")
+        assert bypass_small == "Equalizer APO bypassed (all filters off, 0.0 dB)"
+
+        // Auto-Gain matched bypass.
+        let bypass_msg: str = ok_or(mgr.set_bypass(.Some(-4.8)), "")
+        assert bypass_msg == "Bypassed (Auto-Gain matched at -4.8 dB)"
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "# Bypassed (Auto-Gain Loudness Matched) by Silent Room EQ Optimizer\nDevice: all\nChannel: all\nPreamp: -4.8 dB\n"
+        assert mgr.status().mode == sreq.apo.ApoMode.Bypass
+
+        // Restore from backup restores the original peace.txt include.
+        let restore_msg: str = ok_or(mgr.restore_previous(), "")
+        assert restore_msg == "Restored original config.txt (Peace EQ)"
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "Include: peace.txt\n"
+        let st_restored = mgr.status()
+        assert st_restored.mode == sreq.apo.ApoMode.PeaceEq
+        assert st_restored.peace_filter_count == 2u64
+
+        // Without a backup, restore falls back to writing Include: peace.txt.
+        std.sys.Fs.remove(mgr.backup_path())?
+        let restore2: str = ok_or(mgr.restore_previous(), "")
+        assert restore2 == "Restored Include: peace.txt"
+        assert std.sys.Fs.read_text(mgr.config_txt_path())? == "Include: peace.txt\n"
+
+        // Without backup or peace.txt it errors.
+        std.sys.Fs.remove(mgr.peace_path())?
+        match mgr.restore_previous() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "No backup or peace.txt found to restore",
+        }
+
+        // load_filters_from parses peace-like files and errors cleanly on missing files.
+        let peace_like: str = path_join(dir, "other_eq.txt")
+        std.sys.write_text(peace_like, "Filter 1: ON PK Fc 200 Hz Gain -3.0 dB Q 2.00\n")?
+        let filters = match mgr.load_filters_from(peace_like) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new(),
+        }
+        assert filters.len() == 1u64
+        assert filters[0].freq_hz == 200.0
+        match mgr.load_filters_from(path_join(dir, "missing.txt")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.starts_with("Failed to read "),
+        }
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "apo_not_installed_and_error_messages" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("apo_missing_dir")
+        remove_tree_quiet(dir)
+        let mgr = sreq.apo.ApoManager.new(dir)
+        let st = mgr.status()
+        assert !st.installed
+        assert !st.writable
+        assert st.mode == sreq.apo.ApoMode.NotInstalled
+        assert st.mode_label() == "Equalizer APO Not Found"
+        assert !st.has_backup
+        assert !st.has_peace
+        assert st.peace_filter_count == 0u64
+        assert st.active_rune_eq is .None
+        assert st.active_config_preview == ""
+        assert st.backend_name == "Equalizer APO"
+        assert st.short_name == "APO"
+        assert st.external_eq_name is .None
+
+        let meas = sreq.dsp.simulate_room_measurement(.None)
+        let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.HarmanRoom, profile, 48000.0)
+
+        match mgr.apply_rune_eq(sol, profile.name, "Harman Room") {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let expected_err = "Equalizer APO config folder not found: "
+                expected_err.push(dir)
+                assert e == expected_err
+            },
+        }
+        match mgr.set_measurement_flat() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "Equalizer APO config folder not found",
+        }
+        match mgr.set_bypass(.None) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "Equalizer APO config folder not found",
+        }
+        match mgr.restore_previous() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "Equalizer APO config folder not found",
+        }
+        assert unit_ok(mgr.reactivate_rune_eq())
+
+        // Empty existing config directory counts as Bypass and is writable.
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path_join(dir, "config.txt"), "")?
+        let empty_status = mgr.status()
+        assert empty_status.installed
+        assert empty_status.writable
+        assert empty_status.mode == sreq.apo.ApoMode.Bypass
+
+        // A custom config is detected as Custom; comments-only as Bypass; rune include as RuneEq.
+        std.sys.write_text(path_join(dir, "config.txt"), "Device: all\nPreamp: -1.0 dB\n")?
+        assert mgr.status().mode == sreq.apo.ApoMode.Custom
+        std.sys.write_text(path_join(dir, "config.txt"), "# just a comment\n\n# another\n")?
+        assert mgr.status().mode == sreq.apo.ApoMode.Bypass
+        std.sys.write_text(path_join(dir, "config.txt"), "Include: rune_room_eq.txt\n")?
+        assert mgr.status().mode == sreq.apo.ApoMode.RuneEq
+        // RuneEq without rune_room_eq.txt yields no active info (read fails -> None).
+        assert mgr.status().active_rune_eq is .None
+
+        remove_tree_quiet(dir)
+    }
+}
+
+test "apo_mode_labels_and_status_mode_label_variants" {
+    assert sreq.apo.ApoMode.RuneEq.label() == "Rune Room EQ Active"
+    assert sreq.apo.ApoMode.PeaceEq.label() == "Peace EQ Active"
+    assert sreq.apo.ApoMode.Bypass.label() == "Bypassed (EQ Off)"
+    assert sreq.apo.ApoMode.Custom.label() == "Custom config.txt"
+    assert sreq.apo.ApoMode.NotInstalled.label() == "Equalizer APO Not Found"
+
+    let st = make_status_base()
+    assert st.mode_label() == "Custom APO Config"
+    st.short_name = "SoundSource".clone()
+    st.backend_name = "SoundSource".clone()
+    assert st.mode_label() == "Custom SoundSource Config"
+    st.mode = .NotInstalled
+    assert st.mode_label() == "SoundSource Not Found"
+    st.mode = .PeaceEq
+    st.external_eq_name = .None
+    assert st.mode_label() == "Peace EQ Active"
+    st.external_eq_name = .Some("room correct".clone())
+    assert st.mode_label() == "room correct Active"
+    st.mode = .RuneEq
+    assert st.mode_label() == "Rune Room EQ Active"
+    st.mode = .Bypass
+    assert st.mode_label() == "Bypassed (EQ Off)"
+}
+
+test "eq_manager_facade_dispatches_to_apo_and_soundsource" {
+    provide { std.sys.Host } {
+        let auto = sreq.apo.EqManager.default()
+        if std.os.target() is .MacOs {
+            assert auto.backend_name() == "SoundSource"
+            assert auto.short_name() == "SoundSource"
+            assert auto.restore_label() == "Vorheriges SoundSource-EQ wiederherstellen"
+        } else {
+            assert auto.backend_name() == "Equalizer APO"
+            assert auto.short_name() == "APO"
+            assert auto.restore_label() == "Peace-EQ wiederherstellen"
+        }
+
+        let dir: str = test_dir("apo_facade")
+        remove_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path_join(dir, "config.txt"), "Include: peace.txt\n")?
+        let apo_mgr = sreq.apo.ApoManager.new(dir)
+        let em: sreq.apo.EqManager = .EqualizerApo(apo_mgr)
+        assert em.backend_name() == "Equalizer APO"
+        assert em.short_name() == "APO"
+        assert em.restore_label() == "Peace-EQ wiederherstellen"
+
+        let st0 = em.status()
+        assert st0.mode == sreq.apo.ApoMode.PeaceEq
+
+        let meas = sreq.dsp.simulate_room_measurement(.None)
+        let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+        let profile = sreq.eq.DeviceProfile.equalizer_apo_default()
+        let sol = sreq.eq.optimize_eq(smoothed, sreq.eq.TargetCurve.HarmanRoom, profile, 48000.0)
+        let msg: str = ok_or(em.apply_rune_eq_with_meta(sol, profile.name, "Harman Room", .Some("h1"), .None, .None), "")
+        let expected_msg = "Aktiviert: Harman Room ("
+        expected_msg.push_u64(sol.filters.len())
+        expected_msg.push(" Filter in Equalizer APO)")
+        assert msg == expected_msg
+        assert em.status().mode == sreq.apo.ApoMode.RuneEq
+        let flat_msg: str = ok_or(em.set_measurement_flat(), "")
+        assert flat_msg.starts_with("Equalizer APO temporär auf Flat")
+        assert em.status().mode == sreq.apo.ApoMode.Bypass
+        assert unit_ok(em.reactivate_rune_eq())
+        assert em.status().mode == sreq.apo.ApoMode.RuneEq
+        let bypass_msg: str = ok_or(em.set_bypass(.Some(-3.0)), "")
+        assert bypass_msg == "Bypassed (Auto-Gain matched at -3.0 dB)"
+        let restore_msg: str = ok_or(em.restore_previous(), "")
+        assert restore_msg == "Restored original config.txt (Peace EQ)"
+        remove_tree_quiet(dir)
+
+        let ss: sreq.apo.EqManager = .SoundSource(sreq.soundsource.SoundSourceManager.new(test_dir("ss_data")))
+        assert ss.backend_name() == "SoundSource"
+        assert ss.short_name() == "SoundSource"
+        assert ss.restore_label() == "Vorheriges SoundSource-EQ wiederherstellen"
+        let ss_status = ss.status()
+        assert ss_status.mode == sreq.apo.ApoMode.NotInstalled
+        assert ss_status.backend_name == "SoundSource"
+        assert ss_status.short_name == "SoundSource"
+        assert ss_status.mode_label() == "SoundSource Not Found"
+        match ss.apply_rune_eq_with_meta(sol, profile.name, "Harman Room", .None, .None, .None) {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        match ss.set_measurement_flat() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        match ss.set_bypass(.None) {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        match ss.restore_previous() {
+            .Ok(_) => assert false,
+            .Err(_) => {}
+        }
+        assert unit_ok(ss.reactivate_rune_eq())
+    }
+}
+
+test "export_file_saving_writes_into_exports" {
+    provide { std.sys.Host } {
+        let dir: str = test_dir("exports_test")
+        remove_tree_quiet(dir)
+        let content = "# Exported config\nPreamp: -1.0 dB\n"
+
+        let path1: str = ok_or(sreq.apo.write_export_file(dir, "profile.txt", content), "")
+        assert path1 == path_join(dir, "profile.txt")
+        assert std.sys.Fs.read_text(path1)? == content
+
+        let a: str = ok_or(sreq.apo.save_export_config_in(dir, content), "")
+        let b: str = ok_or(sreq.apo.save_export_config_in(dir, content), "")
+        assert a != b
+        assert a.starts_with(path_join(dir, "room_eq_"))
+        assert a.ends_with(".txt")
+        assert std.sys.Fs.read_text(a)? == content
+        assert std.sys.Fs.read_text(b)? == content
+
+        // Default exports/ directory (writes inside work-history-apo/exports; remove only our file).
+        let default_path: str = ok_or(sreq.apo.save_export_config(content), "")
+        assert default_path.starts_with(path_join("exports", "room_eq_"))
+        assert default_path.ends_with(".txt")
+        assert std.sys.Fs.read_text(default_path)? == content
+        std.sys.Fs.remove(default_path)?
+
+        remove_tree_quiet(dir)
+    }
+}

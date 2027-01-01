@@ -1,0 +1,910 @@
+// Port of src/history.rs to Blood (namespace sreq.history).
+namespace sreq.history
+
+pub const DEFAULT_RECORDINGS_DIR: str = "recordings"
+
+// ---------------------------------------------------------------------------
+// Small private helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(text)
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    s.len >= prefix.len && std.text.eq_ignore_ascii_case(s[0..prefix.len], prefix)
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: u64 = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let v: u64 = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    if v > 4294967295u64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, needle: u64) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn file_stem_of(path: str) -> str {
+    let name: str = try { std.path.file_name_in(std.path.host_flavor(), path)? } catch { _ => return "measurement".clone() }
+    let dot: u64 = 0u64
+    for i in 0u64..name.len {
+        let b: u8 = name.byte(name.len - 1u64 - i)
+        if b == 46u8 {
+            dot = name.len - 1u64 - i
+            break
+        }
+    }
+    if dot > 0u64 {
+        name[0..dot].clone()
+    } else {
+        name
+    }
+}
+
+priv fn csv_name(id: str) -> str {
+    let s = ""
+    s.push(id)
+    s.push(".csv")
+    s
+}
+
+priv fn modified_unix_secs(path: str) -> u64 needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { _ => return 0u64 }
+    let ns: i64 = st.modified.ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1000000000i64).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory resolution
+// ---------------------------------------------------------------------------
+
+priv fn has_measurement_csv(dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => return false }
+    for e in entries {
+        let name: str = e.name
+        if name.starts_with("measurement_") && name.ends_with(".csv") {
+            let p: str = path_join(dir, name)
+            if path_is_file(p) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn default_recordings_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    let local: str = DEFAULT_RECORDINGS_DIR.clone()
+    candidates.push(local.clone())
+
+    let exe_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }
+    match exe_opt {
+        .Some(exe) => {
+            let dir: Option<str> = try { .Some(std.path.parent_in(std.path.host_flavor(), exe)?) } catch { _ => .None }
+            for _ in 0u64..4u64 {
+                let .Some(parent) = dir.clone() else { break }
+                let candidate: str = path_join(parent, DEFAULT_RECORDINGS_DIR)
+                if !vec_contains_str(candidates, candidate) {
+                    candidates.push(candidate.clone())
+                }
+                dir = try { .Some(std.path.parent_in(std.path.host_flavor(), parent)?) } catch { _ => .None }
+            }
+        },
+        .None => {}
+    }
+
+    let app_data: Option<str> = match std.os.target() {
+        .Windows => match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d) => .Some(path_join(path_join(d, "SilentRoomEQ"), DEFAULT_RECORDINGS_DIR)),
+            .None => .None,
+        },
+        .MacOs => match std.sys.Env.var("HOME") {
+            .Some(h) => .Some(path_join(h, "Library/Application Support/SilentRoomEQ/recordings")),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    match app_data.clone() {
+        .Some(d) => {
+            if !vec_contains_str(candidates, d) {
+                candidates.push(d.clone())
+            }
+        },
+        .None => {}
+    }
+
+    // 1. Prefer a candidate directory that already contains saved measurements.
+    for i in 0u64..candidates.len() {
+        let d: str = candidates[i]
+        if path_is_dir(d) && has_measurement_csv(d) {
+            return d.clone()
+        }
+    }
+    // 2. Otherwise prefer an existing recordings directory (e.g. repo root or install dir).
+    for i in 0u64..candidates.len() {
+        let d: str = candidates[i]
+        if path_is_dir(d) {
+            return d.clone()
+        }
+    }
+    // 3. Fall back to the persistent per-user app data directory (created on first save).
+    match app_data {
+        .Some(d) => d,
+        .None => local,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata types & APO/plist metadata parser
+// ---------------------------------------------------------------------------
+
+pub struct ParsedApoMetadata {
+    pub history_id: Option<str>,
+    pub name: Option<str>,
+    pub created_unix: Option<u64>,
+    pub source_label: Option<str>,
+    pub profile_name: Option<str>,
+    pub target_curve: Option<str>,
+    pub before_rms_db: Option<f64>,
+    pub after_rms_db: Option<f64>,
+    pub preamp_db: f64,
+    pub filters: Vec<sreq.eq.BiquadFilter>,
+    pub fingerprint: str,
+}
+
+pub struct MeasurementHistoryEntry {
+    pub id: str,
+    pub name: str,
+    pub mode_tag: str,
+    pub created_unix: u64,
+    pub sample_rate: u32,
+    pub calibration_used: Option<str>,
+    pub raw_response: sreq.dsp.FrequencyResponse,
+    pub file_path: str,
+}
+
+pub struct MeasurementHistoryStore {
+    pub dir: str,
+}
+
+pub fn parse_target_curve_label(label: str) -> Option<sreq.eq.TargetCurve> {
+    let lower: str = std.text.ascii_lower_str(label.trim())
+    if lower.contains("harman") {
+        .Some(sreq.eq.TargetCurve.HarmanRoom)
+    } else if lower.contains("studio") {
+        .Some(sreq.eq.TargetCurve.StudioHouse)
+    } else if lower.contains("flat") {
+        .Some(sreq.eq.TargetCurve.Flat)
+    } else {
+        .None
+    }
+}
+
+pub fn mode_tag_display_name(mode_tag: str) -> str {
+    let lower: str = std.text.ascii_lower_str(mode_tag.trim())
+    if lower == "combined" {
+        "Kombi-Messung"
+    } else if lower == "listening" {
+        "Hörposition"
+    } else if lower == "room" {
+        "Raum-EQ"
+    } else if lower == "sweep" {
+        "5s Sweep"
+    } else if lower == "trueplay" {
+        "Raum-Scan"
+    } else {
+        "Messung"
+    }
+}
+
+pub fn compute_eq_fingerprint(target_curve: str, preamp_db: f64, filters: Vec<sreq.eq.BiquadFilter>) -> str {
+    let out: str = ""
+    out.push(std.text.ascii_lower_str(target_curve.trim()))
+    out.push("|")
+    out.push_f64_ties_even(preamp_db, 1u8)
+    for f in filters {
+        out.push("|")
+        if f.enabled {
+            out.push("1")
+        } else {
+            out.push("0")
+        }
+        out.push(":")
+        out.push(f.filter_type.apo_code())
+        out.push(":")
+        out.push_f64_ties_even(f.freq_hz, 1u8)
+        out.push(":")
+        out.push_f64_ties_even(f.gain_db, 1u8)
+        out.push(":")
+        out.push_f64_ties_even(f.q, 2u8)
+    }
+    out
+}
+
+priv fn parse_rms_arrow(val: str) -> Option<(f64, f64)> {
+    let parts: Vec<str> = std.text.split(val, "->")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let left: str = parts[0].trim()
+    let right: str = parts[1].trim()
+    let lt: Vec<str> = std.text.split_whitespace(left)
+    let rt: Vec<str> = std.text.split_whitespace(right)
+    if lt.len() == 0u64 || rt.len() == 0u64 {
+        return .None
+    }
+    let b: f64 = try { std.num.parse_f64(lt[0])? } catch { _ => return .None }
+    let a: f64 = try { std.num.parse_f64(rt[0])? } catch { _ => return .None }
+    .Some((b, a))
+}
+
+pub fn parse_apo_metadata(text: str) -> ParsedApoMetadata {
+    let history_id: Option<str> = .None
+    let name: Option<str> = .None
+    let created_unix: Option<u64> = .None
+    let source_label: Option<str> = .None
+    let profile_name: Option<str> = .None
+    let target_curve: Option<str> = .None
+    let before_rms_db: Option<f64> = .None
+    let after_rms_db: Option<f64> = .None
+    let preamp_db: f64 = 0.0
+
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("#") {
+            let rest: str = trimmed[1u64..].trim()
+            if starts_with_ci(rest, "History ID:") {
+                let v: str = rest[11u64..].trim()
+                if !v.is_empty() {
+                    history_id = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Measurement ID:") {
+                let v: str = rest[15u64..].trim()
+                if !v.is_empty() {
+                    history_id = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Name:") {
+                let v: str = rest[5u64..].trim()
+                if !v.is_empty() {
+                    name = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Created At:") {
+                let v: str = rest[11u64..].trim()
+                created_unix = parse_u64_opt(v)
+            } else if starts_with_ci(rest, "Source Mode:") {
+                let v: str = rest[12u64..].trim()
+                if !v.is_empty() {
+                    source_label = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Device Profile:") {
+                let v: str = rest[15u64..].trim()
+                if !v.is_empty() {
+                    profile_name = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Target Curve:") {
+                let v: str = rest[13u64..].trim()
+                if !v.is_empty() {
+                    target_curve = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "RMS Error:") {
+                let v: str = rest[10u64..].trim()
+                match parse_rms_arrow(v) {
+                    .Some(ba) => {
+                        before_rms_db = .Some(ba.0)
+                        after_rms_db = .Some(ba.1)
+                    },
+                    .None => {}
+                }
+            }
+        } else if starts_with_ci(trimmed, "Preamp:") {
+            let val: str = trimmed[7u64..]
+            let tokens: Vec<str> = std.text.split_whitespace(val)
+            if tokens.len() > 0u64 {
+                match parse_f64_opt(tokens[0]) {
+                    .Some(db) => { preamp_db = db },
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    let filters: Vec<sreq.eq.BiquadFilter> = sreq.apo.parse_apo_filters(text)
+    let target_for_fp: str = match target_curve {
+        .Some(t) => t.clone(),
+        .None => "unknown".clone(),
+    }
+    let fingerprint: str = compute_eq_fingerprint(target_for_fp, preamp_db, filters)
+    ParsedApoMetadata {
+        history_id,
+        name,
+        created_unix,
+        source_label,
+        profile_name,
+        target_curve,
+        before_rms_db,
+        after_rms_db,
+        preamp_db,
+        filters,
+        fingerprint,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MeasurementHistoryEntry methods
+// ---------------------------------------------------------------------------
+
+pub fn MeasurementHistoryEntry.formatted_timestamp(e: MeasurementHistoryEntry) -> str {
+    if e.created_unix == 0u64 {
+        "Unbekanntes Datum"
+    } else {
+        format_unix_timestamp_de(e.created_unix)
+    }
+}
+
+pub fn MeasurementHistoryEntry.smoothed(e: MeasurementHistoryEntry, smoothing: sreq.dsp.SmoothingMode) -> sreq.dsp.FrequencyResponse {
+    e.raw_response.smoothed(smoothing)
+}
+
+pub fn MeasurementHistoryEntry.compute_solution(e: MeasurementHistoryEntry, target: sreq.eq.TargetCurve, smoothing: sreq.dsp.SmoothingMode, profile: sreq.eq.DeviceProfile) -> sreq.eq.EqSolution {
+    let smoothed: sreq.dsp.FrequencyResponse = e.smoothed(smoothing)
+    sreq.eq.optimize_eq(smoothed, target, profile, e.sample_rate.to_f64())
+}
+
+pub fn MeasurementHistoryEntry.eq_display_name(e: MeasurementHistoryEntry, target: sreq.eq.TargetCurve) -> str {
+    let out = ""
+    out.push(e.name)
+    out.push(" · ")
+    out.push(target.label())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MeasurementHistoryStore
+// ---------------------------------------------------------------------------
+
+pub fn MeasurementHistoryStore.new(dir: str) -> MeasurementHistoryStore {
+    MeasurementHistoryStore { dir: dir.clone() }
+}
+
+pub fn MeasurementHistoryStore.default() -> MeasurementHistoryStore needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    MeasurementHistoryStore { dir: default_recordings_dir() }
+}
+
+pub fn MeasurementHistoryStore.load_all(store: MeasurementHistoryStore) -> Vec<MeasurementHistoryEntry> needs { std.sys.Fs } {
+    let entries_raw: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(store.dir)? } catch { _ => return Vec.new() }
+
+    let raw_entries: Vec<MeasurementHistoryEntry> = Vec.new()
+    let combined_timestamps: Vec<u64> = Vec.new()
+
+    for entry in entries_raw {
+        let path: str = path_join(store.dir, entry.name)
+        if !path_is_file(path) {
+            continue
+        }
+        let fname: str = entry.name
+        if !fname.starts_with("measurement_") || !fname.ends_with(".csv") {
+            continue
+        }
+        match read_text_opt(path) {
+            .Some(text) => {
+                match parse_measurement_csv(path, text) {
+                    .Some(parsed) => {
+                        if parsed.mode_tag == "combined" {
+                            combined_timestamps.push(parsed.created_unix)
+                        }
+                        raw_entries.push(parsed)
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+
+    // Hide redundant companion `*_room.csv` files written in the same second as a `*_combined.csv`
+    let entries: Vec<MeasurementHistoryEntry> = Vec.new()
+    for e in move raw_entries {
+        if e.mode_tag == "room" && vec_contains_u64(combined_timestamps, e.created_unix) {
+            continue
+        }
+        entries.push(e)
+    }
+
+    entries.sort_by { a, b =>
+        let c: Ordering = std.Ord.cmp(b.created_unix, a.created_unix)
+        if c != .Equal {
+            c
+        } else {
+            std.Ord.cmp(b.id, a.id)
+        }
+    }
+    entries
+}
+
+priv fn parse_measurement_csv(path: str, text: str) -> Option<MeasurementHistoryEntry> needs { std.sys.Fs } {
+    let stem: str = file_stem_of(path)
+    let (inferred_ts, inferred_mode): (u64, str) = infer_from_filename(path)
+
+    let id_hdr: Option<str> = .None
+    let name_hdr: Option<str> = .None
+    let created_hdr: Option<u64> = .None
+    let mode_hdr: Option<str> = .None
+    let sample_rate: u32 = 48000u32
+    let calibration_used: Option<str> = .None
+
+    let freqs: Vec<f64> = Vec.new()
+    let spl_db: Vec<f64> = Vec.new()
+
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("#") {
+            let rest: str = trimmed[1u64..].trim()
+            if starts_with_ci(rest, "Measurement ID:") {
+                let v: str = rest[15u64..].trim()
+                if !v.is_empty() {
+                    id_hdr = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Name:") {
+                let v: str = rest[5u64..].trim()
+                if !v.is_empty() {
+                    name_hdr = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Created At:") {
+                let v: str = rest[11u64..].trim()
+                created_hdr = parse_u64_opt(v)
+            } else if starts_with_ci(rest, "Mode:") {
+                let v: str = rest[5u64..].trim()
+                if !v.is_empty() {
+                    mode_hdr = .Some(v.clone())
+                }
+            } else if starts_with_ci(rest, "Sample Rate:") {
+                let v: str = rest[12u64..].trim()
+                match parse_u32_opt(v) {
+                    .Some(sr) => { sample_rate = sr },
+                    .None => {}
+                }
+            } else if starts_with_ci(rest, "Calibration:") {
+                let v: str = rest[12u64..].trim()
+                if !v.is_empty() {
+                    calibration_used = .Some(v.clone())
+                }
+            }
+            continue
+        }
+        if trimmed.starts_with("freq_hz") {
+            continue
+        }
+        let cols: Vec<str> = std.text.split(trimmed, ",")
+        if cols.len() < 2u64 {
+            continue
+        }
+        let f_opt: Option<f64> = parse_f64_opt(cols[0].trim())
+        let db_opt: Option<f64> = parse_f64_opt(cols[1].trim())
+        let (f, db): (f64, f64) = match (f_opt, db_opt) {
+            (.Some(a), .Some(b)) => (a, b),
+            _ => continue,
+        }
+        if std.f64.is_finite(f) && std.f64.is_finite(db) && f >= 10.0 {
+            freqs.push(f)
+            spl_db.push(db)
+        }
+    }
+
+    if freqs.len() < 16u64 {
+        return .None
+    }
+
+    let mode_tag_val: str = match mode_hdr {
+        .Some(m) => m.clone(),
+        .None => inferred_mode.clone(),
+    }
+    let name_val: str = match name_hdr {
+        .Some(n) => n.clone(),
+        .None => mode_tag_display_name(mode_tag_val),
+    }
+    let created_val: u64 = match created_hdr {
+        .Some(c) => c,
+        .None => inferred_ts,
+    }
+    let id_val: str = match id_hdr {
+        .Some(i) => i.clone(),
+        .None => stem.clone(),
+    }
+    let raw_label: str = name_val.clone()
+    .Some(MeasurementHistoryEntry {
+        id: id_val,
+        name: name_val,
+        mode_tag: mode_tag_val,
+        created_unix: created_val,
+        sample_rate,
+        calibration_used,
+        raw_response: sreq.dsp.FrequencyResponse { freqs, spl_db, label: raw_label },
+        file_path: path.clone(),
+    })
+}
+
+priv fn infer_from_filename(path: str) -> (u64, str) needs { std.sys.Fs } {
+    let stem: str = file_stem_of(path)
+    let parts: Vec<str> = std.text.split(stem, "_")
+    let ts: u64 = 0u64
+    let mode: str = "measurement".clone()
+    let found: bool = false
+    let count: u64 = parts.len()
+    for i in 0u64..count {
+        if found {
+            break
+        }
+        let part: str = parts[i]
+        if part.len >= 9u64 {
+            let all_digits: bool = true
+            for j in 0u64..part.len {
+                let b: u8 = part.byte(j)
+                if b < 48u8 || b > 57u8 {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch { _ => .None }
+                match parsed_opt {
+                    .Some(parsed) => {
+                        ts = parsed
+                        if i + 1u64 < count {
+                            mode = parts[i + 1u64].clone()
+                        }
+                        found = true
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    if ts == 0u64 {
+        ts = modified_unix_secs(path)
+    }
+    (ts, mode)
+}
+
+pub fn MeasurementHistoryStore.save_measurement(store: MeasurementHistoryStore, meas: sreq.dsp.MeasurementResult, mode_tag: str, smoothed: sreq.dsp.FrequencyResponse, sol: sreq.eq.EqSolution) -> Result<MeasurementHistoryEntry, str> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(store.dir)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Ordner ${store.dir} konnte nicht erstellt werden: ${e}"),
+    }
+
+    let ns: i64 = std.time.wall_ns()
+    let ts: u64 = if ns <= 0i64 { 0u64 } else { (ns / 1000000000i64).to_u64() }
+    let (id, path): (str, str) = store.allocate_unique_id_and_path(ts, mode_tag)
+    let name: str = mode_tag_display_name(mode_tag)
+
+    let out: str = ""
+    out.push("# Measurement ID: ${id}\n")
+    out.push("# Name: ${name}\n")
+    out.push("# Created At: ${ts}\n")
+    out.push("# Mode: ${mode_tag}\n")
+    out.push("# Sample Rate: ${meas.sample_rate}\n")
+    match meas.calibration_used {
+        .Some(cal) => {
+            out.push("# Calibration: ${cal}\n")
+        },
+        .None => {}
+    }
+    out.push("freq_hz,raw_db,measured_db,target_db,predicted_db,eq_db\n")
+    for i in 0u64..smoothed.freqs.len() {
+        let f: f64 = smoothed.freqs[i]
+        let m: f64 = smoothed.spl_db[i]
+        let raw: f64 = meas.raw_response.spl_db.get_cloned(i) ?? m
+        let t: f64 = sol.target_curve_db.get_cloned(i) ?? 0.0
+        let p: f64 = sol.predicted_db.get_cloned(i) ?? 0.0
+        let e: f64 = sol.eq_curve_db.get_cloned(i) ?? 0.0
+        out.push_f64_ties_even(f, 2u8)
+        out.push(",")
+        out.push_f64_ties_even(raw, 3u8)
+        out.push(",")
+        out.push_f64_ties_even(m, 3u8)
+        out.push(",")
+        out.push_f64_ties_even(t, 3u8)
+        out.push(",")
+        out.push_f64_ties_even(p, 3u8)
+        out.push(",")
+        out.push_f64_ties_even(e, 3u8)
+        out.push("\n")
+    }
+
+    let res_write: Result<(), std.sys.IoError> = try std.sys.write_text(path, out)
+    match res_write {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Messung konnte nicht gespeichert werden: ${e}"),
+    }
+    let last_path: str = path_join(store.dir, "last_measurement.csv")
+    match try std.sys.write_text(last_path, out) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+
+    let raw_label: str = name.clone()
+    .Ok(MeasurementHistoryEntry {
+        id,
+        name: name.clone(),
+        mode_tag: mode_tag.clone(),
+        created_unix: ts,
+        sample_rate: meas.sample_rate,
+        calibration_used: meas.calibration_used.clone(),
+        raw_response: sreq.dsp.FrequencyResponse {
+            freqs: smoothed.freqs.clone(),
+            spl_db: meas.raw_response.spl_db.clone(),
+            label: raw_label,
+        },
+        file_path: path,
+    })
+}
+
+pub fn MeasurementHistoryStore.delete_entry(store: MeasurementHistoryStore, entry: MeasurementHistoryEntry) -> Result<(), str> needs { std.sys.Fs } {
+    if path_is_file(entry.file_path) {
+        let res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(entry.file_path)
+        match res {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Löschen fehlgeschlagen: ${e}"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn serialize_raw_measurement_csv(
+    id: str,
+    name: str,
+    mode_tag: str,
+    created_unix: u64,
+    sample_rate: u32,
+    calibration_used: Option<str>,
+    raw_response: sreq.dsp.FrequencyResponse,
+) -> str {
+    let out: str = ""
+    out.push("# Measurement ID: ${id}\n")
+    out.push("# Name: ${name}\n")
+    out.push("# Created At: ${created_unix}\n")
+    out.push("# Mode: ${mode_tag}\n")
+    out.push("# Sample Rate: ${sample_rate}\n")
+    match calibration_used {
+        .Some(cal) => {
+            out.push("# Calibration: ${cal}\n")
+        },
+        .None => {}
+    }
+    out.push("freq_hz,raw_db\n")
+    let n: u64 = raw_response.freqs.len()
+    for i in 0u64..n {
+        let f: f64 = raw_response.freqs[i]
+        let db: f64 = raw_response.spl_db.get_cloned(i) ?? 0.0
+        out.push_f64_ties_even(f, 2u8)
+        out.push(",")
+        out.push_f64_ties_even(db, 3u8)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn export_measurement_raw(
+    dest_path: str,
+    id: str,
+    name: str,
+    mode_tag: str,
+    created_unix: u64,
+    sample_rate: u32,
+    calibration_used: Option<str>,
+    raw_response: sreq.dsp.FrequencyResponse,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let out: str = serialize_raw_measurement_csv(
+        id,
+        name,
+        mode_tag,
+        created_unix,
+        sample_rate,
+        calibration_used,
+        raw_response,
+    )
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(dest_path, out)
+    match res {
+        .Ok(_) => .Ok(dest_path.clone()),
+        .Err(e) => .Err("Messung konnte nicht exportiert werden: ${e}"),
+    }
+}
+
+pub fn MeasurementHistoryStore.export_entry(
+    entry: MeasurementHistoryEntry,
+    dest_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !entry.file_path.is_empty() && path_is_file(entry.file_path) {
+        match read_text_opt(entry.file_path) {
+            .Some(text) => {
+                let res: Result<(), std.sys.IoError> = try std.sys.write_text(dest_path, text)
+                return match res {
+                    .Ok(_) => .Ok(dest_path.clone()),
+                    .Err(e) => .Err("Messung konnte nicht exportiert werden: ${e}"),
+                }
+            }
+            .None => {}
+        }
+    }
+    export_measurement_raw(
+        dest_path,
+        entry.id,
+        entry.name,
+        entry.mode_tag,
+        entry.created_unix,
+        entry.sample_rate,
+        entry.calibration_used,
+        entry.raw_response,
+    )
+}
+
+pub fn MeasurementHistoryStore.import_measurement_file(
+    store: MeasurementHistoryStore,
+    src_path: str,
+) -> Result<MeasurementHistoryEntry, str> needs { std.sys.Fs, std.sys.Clock } {
+    let text: str = match read_text_opt(src_path) {
+        .Some(t) => t,
+        .None => return .Err("Messdatei konnte nicht gelesen werden: ${src_path}"),
+    }
+    let parsed: MeasurementHistoryEntry = match parse_measurement_csv(src_path, text) {
+        .Some(e) => e,
+        .None => return .Err("Ungültige Messdatei (mindestens 16 gültige Frequenzpunkte benötigt)."),
+    }
+
+    let res_dir: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(store.dir)
+    match res_dir {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Ordner ${store.dir} konnte nicht erstellt werden: ${e}"),
+    }
+
+    let ts: u64 = if parsed.created_unix > 0u64 {
+        parsed.created_unix
+    } else {
+        let ns: i64 = std.time.wall_ns()
+        if ns <= 0i64 { 0u64 } else { (ns / 1000000000i64).to_u64() }
+    }
+    let mode_tag: str = if parsed.mode_tag.is_empty() { "measurement".clone() } else { parsed.mode_tag.clone() }
+    let (id, dest_path): (str, str) = store.allocate_unique_id_and_path(ts, mode_tag)
+
+    let out: str = serialize_raw_measurement_csv(
+        id.clone(),
+        parsed.name.clone(),
+        mode_tag.clone(),
+        ts,
+        parsed.sample_rate,
+        parsed.calibration_used.clone(),
+        parsed.raw_response.clone(),
+    )
+    let res_write: Result<(), std.sys.IoError> = try std.sys.write_text(dest_path, out)
+    match res_write {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Importierte Messung konnte nicht gespeichert werden: ${e}"),
+    }
+
+    .Ok(MeasurementHistoryEntry {
+        id: id,
+        name: parsed.name,
+        mode_tag: mode_tag,
+        created_unix: ts,
+        sample_rate: parsed.sample_rate,
+        calibration_used: parsed.calibration_used,
+        raw_response: parsed.raw_response,
+        file_path: dest_path,
+    })
+}
+
+priv fn MeasurementHistoryStore.allocate_unique_id_and_path(store: MeasurementHistoryStore, ts: u64, mode_tag: str) -> (str, str) needs { std.sys.Fs } {
+    let base_id: str = ""
+    base_id.push("measurement_")
+    base_id.push_u64(ts)
+    base_id.push("_")
+    base_id.push(mode_tag)
+    let base_path: str = path_join(store.dir, csv_name(base_id))
+    if !path_exists(base_path) {
+        return (base_id, base_path)
+    }
+    for suffix in 2u64..1000u64 {
+        let id: str = ""
+        id.push("measurement_")
+        id.push_u64(ts)
+        id.push("_")
+        id.push(mode_tag)
+        id.push("_")
+        id.push_u64(suffix)
+        let path: str = path_join(store.dir, csv_name(id))
+        if !path_exists(path) {
+            return (id, path)
+        }
+    }
+    (base_id, base_path)
+}
+
+/// Pure civil date/time formatter (Howard Hinnant algorithm) returning `DD.MM.YYYY · HH:MM` (UTC).
+pub fn format_unix_timestamp_de(unix_secs: u64) -> str {
+    let days: i64 = (unix_secs / 86400u64).to_i64()
+    let secs_of_day: u64 = unix_secs % 86400u64
+    let hour: u64 = secs_of_day / 3600u64
+    let minute: u64 = (secs_of_day % 3600u64) / 60u64
+
+    let z: i64 = days + 719468i64
+    let shifted: i64 = if z >= 0i64 { z } else { z - 146096i64 }
+    let era: i64 = shifted / 146097i64
+    let doe: u64 = (z - era * 146097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let d: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: i64 = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+
+    let out: str = ""
+    out.push_u64_pad_start(d, 2u64, std.text.Char(48))
+    out.push(".")
+    out.push_u64_pad_start(m, 2u64, std.text.Char(48))
+    out.push(".")
+    if year >= 0i64 {
+        out.push_u64_pad_start(year.to_u64(), 4u64, std.text.Char(48))
+    } else {
+        out.push("-")
+        out.push_u64_pad_start((0i64 - year).to_u64(), 4u64, std.text.Char(48))
+    }
+    out.push(" · ")
+    out.push_u64_pad_start(hour, 2u64, std.text.Char(48))
+    out.push(":")
+    out.push_u64_pad_start(minute, 2u64, std.text.Char(48))
+    out
+}

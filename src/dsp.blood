@@ -1,0 +1,1559 @@
+namespace sreq.dsp
+
+// Port of `C:\Dev\silent-room-eq-optimizer\src\dsp.rs` to pure Blood v0.0.30.
+// All DSP, FFT, SPL, sweep deconvolution, room simulation and TruePlay logic
+// keep exact algorithmic and numerical parity with the Rust implementation.
+
+pub const GRID_MIN_HZ: f64 = 20.0
+pub const GRID_MAX_HZ: f64 = 20000.0
+pub const GRID_POINTS: u64 = 240
+pub const TRUEPLAY_FFT_LEN: u64 = 16384
+
+// ---------------------------------------------------------------------------
+// Small private numeric helpers
+// ---------------------------------------------------------------------------
+
+fn next_power_of_two(n: u64) -> u64 {
+    if n <= 1 {
+        return 1
+    }
+    let p = 1u64
+    while p < n {
+        p = p * 2
+    }
+    p
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn xorshift64star_next(seed: u64) -> (u64, u64) {
+    let s = seed
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    let out = std.u64.wrapping_mul(s, 0x2545_F491_4F6C_DD1D)
+    (s, out)
+}
+
+// ---------------------------------------------------------------------------
+// Exact radix-2 iterative Cooley-Tukey FFT (all FFT sizes in dsp.rs are
+// powers of two: 4096, 16384, and next_power_of_two(...) for sweeps/pink).
+// Both forward and inverse transforms are unnormalized, matching rustfft.
+// ---------------------------------------------------------------------------
+
+struct FftPlan {
+    n: u64
+    cos_tab: Vec<f64>
+    sin_tab: Vec<f64>
+}
+
+fn FftPlan.new(n: u64) -> FftPlan {
+    let half = n / 2
+    let cos_tab: Vec<f64> = std.Vec.with_capacity<f64>(half)
+    let sin_tab: Vec<f64> = std.Vec.with_capacity<f64>(half)
+    let factor = 2.0 * std.f64.PI / n.to_f64()
+    for k in 0..half {
+        let ang = factor * k.to_f64()
+        cos_tab.push(std.f64.cos(ang))
+        sin_tab.push(std.f64.sin(ang))
+    }
+    FftPlan { n: n, cos_tab: cos_tab, sin_tab: sin_tab }
+}
+
+fn fft_in_place(plan: FftPlan, mut buf: Vec<(f64, f64)>, inverse: bool) {
+    let n = plan.n
+    if n <= 1 || buf.len() < n {
+        return
+    }
+    // Bit-reversal permutation
+    let j = 0u64
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            buf.swap(i, j)
+        }
+    }
+    // Butterfly stages
+    let len = 2u64
+    while len <= n {
+        let half = len >> 1
+        let step = n / len
+        let jj = 0u64
+        while jj < half {
+            let tw_idx = jj * step
+            let wr = plan.cos_tab[tw_idx]
+            let wi_base = plan.sin_tab[tw_idx]
+            let wi = if inverse { wi_base } else { -wi_base }
+            let i = jj
+            while i < n {
+                let a = buf[i]
+                let b = buf[i + half]
+                let v_re = b.0 * wr - b.1 * wi
+                let v_im = b.0 * wi + b.1 * wr
+                buf[i] = (a.0 + v_re, a.1 + v_im)
+                buf[i + half] = (a.0 - v_re, a.1 - v_im)
+                i += len
+            }
+            jj += 1
+        }
+        len = len * 2
+    }
+}
+
+fn complex_norm_sqr(z: (f64, f64)) -> f64 {
+    z.0 * z.0 + z.1 * z.1
+}
+
+fn complex_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn complex_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let denom = b.0 * b.0 + b.1 * b.1
+    ((a.0 * b.0 + a.1 * b.1) / denom, (a.1 * b.0 - a.0 * b.1) / denom)
+}
+
+// ---------------------------------------------------------------------------
+// SmoothingMode
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum SmoothingMode {
+    Var
+    Oct1_12
+    Oct1_6
+    Oct1_3
+    None
+}
+
+pub fn SmoothingMode.label(m: SmoothingMode) -> str {
+    match m {
+        .Var => "VAR (REW)"
+        .Oct1_12 => "1/12 Oct"
+        .Oct1_6 => "1/6 Oct"
+        .Oct1_3 => "1/3 Oct"
+        .None => "Raw"
+    }
+}
+
+pub fn SmoothingMode.all() -> [SmoothingMode; 5] {
+    [
+        SmoothingMode.Var,
+        SmoothingMode.Oct1_12,
+        SmoothingMode.Oct1_6,
+        SmoothingMode.Oct1_3,
+        SmoothingMode.None,
+    ]
+}
+
+pub const SmoothingMode.ALL: [SmoothingMode; 5] = [
+    SmoothingMode.Var,
+    SmoothingMode.Oct1_12,
+    SmoothingMode.Oct1_6,
+    SmoothingMode.Oct1_3,
+    SmoothingMode.None,
+]
+
+// ---------------------------------------------------------------------------
+// FrequencyResponse
+// ---------------------------------------------------------------------------
+
+pub struct FrequencyResponse {
+    pub freqs: Vec<f64>
+    pub spl_db: Vec<f64>
+    pub label: str
+}
+
+fn mean_db_in_range_slices(freqs: [f64], spl: [f64], f_lo: f64, f_hi: f64) -> f64 {
+    let n = if freqs.len() < spl.len() { freqs.len() } else { spl.len() }
+    let sum = 0.0
+    let count = 0u64
+    for i in 0..n {
+        let f = freqs[i]
+        let db = spl[i]
+        if f >= f_lo && f <= f_hi && std.f64.is_finite(db) {
+            sum += db
+            count += 1
+        }
+    }
+    if count > 0 {
+        sum / count.to_f64()
+    } else {
+        0.0
+    }
+}
+
+fn sample_power(log_f: [f64], power: [f64], lf: f64) -> f64 {
+    let n = log_f.len()
+    if lf <= log_f[0] {
+        return power[0]
+    }
+    if lf >= log_f[n - 1] {
+        return power[n - 1]
+    }
+    // partition_point(|&x| x < lf): first index with log_f[idx] >= lf
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if log_f[mid] < lf {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let idx = lo
+    let i0 = if idx > 0 { idx - 1 } else { 0 }
+    let i1 = if idx < n - 1 { idx } else { n - 1 }
+    if i0 == i1 {
+        return power[i0]
+    }
+    let span = std.f64.max(log_f[i1] - log_f[i0], 1e-12)
+    let t = std.f64.clamp((lf - log_f[i0]) / span, 0.0, 1.0)
+    power[i0] * (1.0 - t) + power[i1] * t
+}
+
+pub fn FrequencyResponse.log_grid() -> Vec<f64> {
+    let log_min = std.f64.ln(GRID_MIN_HZ)
+    let log_max = std.f64.ln(GRID_MAX_HZ)
+    let out: Vec<f64> = std.Vec.with_capacity<f64>(GRID_POINTS)
+    for i in 0..GRID_POINTS {
+        let t = i.to_f64() / (GRID_POINTS - 1).to_f64()
+        out.push(std.f64.exp(log_min + t * (log_max - log_min)))
+    }
+    out
+}
+
+pub fn FrequencyResponse.mean_db_in_range(r: FrequencyResponse, f_lo: f64, f_hi: f64) -> f64 {
+    mean_db_in_range_slices(r.freqs.view_of(), r.spl_db.view_of(), f_lo, f_hi)
+}
+
+pub fn FrequencyResponse.smoothed(r: FrequencyResponse, mode: SmoothingMode) -> FrequencyResponse {
+    if mode == SmoothingMode.None || r.freqs.len() < 2 {
+        return r.clone()
+    }
+    let n = r.freqs.len()
+    let log_f: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    let power: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        log_f.push(std.f64.ln(std.f64.max(r.freqs[i], 1.0)))
+        power.push(std.f64.pow(10.0, r.spl_db[i] / 10.0))
+    }
+
+    let out: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    let grid_step = (log_f[n - 1] - log_f[0]) / (n - 1).to_f64()
+    let log_f_slice: [f64] = log_f.view_of()
+    let power_slice: [f64] = power.view_of()
+
+    for i in 0..n {
+        let fc = r.freqs[i]
+        let frac_oct = match mode {
+            .Var => {
+                if fc <= 100.0 {
+                    1.0 / 48.0
+                } else if fc >= 1000.0 {
+                    1.0 / 6.0
+                } else {
+                    let t = (std.f64.ln(fc) - std.f64.ln(100.0))
+                        / (std.f64.ln(1000.0) - std.f64.ln(100.0))
+                    (1.0 / 48.0) + t * ((1.0 / 6.0) - (1.0 / 48.0))
+                }
+            }
+            .Oct1_12 => 1.0 / 12.0
+            .Oct1_6 => 1.0 / 6.0
+            .Oct1_3 => 1.0 / 3.0
+            .None => 0.0
+        }
+
+        let half_span = std.f64.max(
+            std.f64.ln(std.f64.pow(2.0, frac_oct * 0.5)),
+            1e-6,
+        )
+        let approx_bins = std.f64.ceil((2.0 * half_span) / std.f64.max(grid_step, 1e-6)).to_u64()
+        let steps = approx_bins * 2 + 1
+        if steps < 11 {
+            steps = 11
+        }
+        if steps > 65 {
+            steps = 65
+        }
+        let center_lf = log_f[i]
+
+        let w_sum = 0.0
+        let p_sum = 0.0
+        for s in 0..steps {
+            let u = -1.0 + 2.0 * (s.to_f64() + 0.5) / steps.to_f64()
+            let w = 0.5 * (1.0 + std.f64.cos(std.f64.PI * u))
+            let lf = center_lf + u * half_span
+            p_sum += w * sample_power(log_f_slice, power_slice, lf)
+            w_sum += w
+        }
+        let val = if w_sum > 0.0 && p_sum > 0.0 {
+            10.0 * std.f64.log10(p_sum / w_sum)
+        } else {
+            r.spl_db[i]
+        }
+        out.push(val)
+    }
+
+    let new_label = "${r.label} (${mode.label()})"
+    FrequencyResponse { freqs: r.freqs.clone(), spl_db: out, label: new_label }
+}
+
+// ---------------------------------------------------------------------------
+// MeasurementResult
+// ---------------------------------------------------------------------------
+
+pub struct MeasurementResult {
+    pub raw_response: FrequencyResponse
+    pub sample_rate: u32
+    pub latency_ms: f64
+    pub peak_snr_db: f64
+    pub calibration_used: Option<str>
+    pub is_simulated: bool
+}
+
+// ---------------------------------------------------------------------------
+// IEC 61672-1 / ANSI weightings
+// ---------------------------------------------------------------------------
+
+fn iec_ra(freq: f64) -> f64 {
+    let f2 = freq * freq
+    let c = 12194.0 * 12194.0
+    let num = c * f2 * f2
+    let den = (f2 + (20.6 * 20.6))
+        * std.f64.sqrt((f2 + (107.7 * 107.7)) * (f2 + (737.9 * 737.9)))
+        * (f2 + c)
+    num / std.f64.max(den, 1e-30)
+}
+
+fn iec_rb(freq: f64) -> f64 {
+    let f2 = freq * freq
+    let c = 12194.0 * 12194.0
+    let num = c * f2 * freq
+    let den = (f2 + (20.6 * 20.6))
+        * std.f64.sqrt(f2 + (158.5 * 158.5))
+        * (f2 + c)
+    num / std.f64.max(den, 1e-30)
+}
+
+fn iec_rc(freq: f64) -> f64 {
+    let f2 = freq * freq
+    let c = 12194.0 * 12194.0
+    let num = c * f2
+    let den = (f2 + (20.6 * 20.6)) * (f2 + c)
+    num / std.f64.max(den, 1e-30)
+}
+
+/// Exact IEC 61672-1 A-weighting filter response in dB (normalized so `1000 Hz == 0.0 dB`).
+pub fn iec_a_weighting_db(f: f64) -> f64 {
+    let ff = std.f64.max(f, 1.0)
+    20.0 * std.f64.log10(std.f64.max(iec_ra(ff) / iec_ra(1000.0), 1e-18))
+}
+
+/// Exact ANSI/IEC B-weighting filter response in dB (normalized so `1000 Hz == 0.0 dB`).
+pub fn iec_b_weighting_db(f: f64) -> f64 {
+    let ff = std.f64.max(f, 1.0)
+    20.0 * std.f64.log10(std.f64.max(iec_rb(ff) / iec_rb(1000.0), 1e-18))
+}
+
+/// Exact IEC 61672-1 C-weighting filter response in dB (normalized so `1000 Hz == 0.0 dB`).
+pub fn iec_c_weighting_db(f: f64) -> f64 {
+    let ff = std.f64.max(f, 1.0)
+    20.0 * std.f64.log10(std.f64.max(iec_rc(ff) / iec_rc(1000.0), 1e-18))
+}
+
+/// Short aliases for the IEC weighting responses.
+pub fn a_weighting_db(f: f64) -> f64 {
+    iec_a_weighting_db(f)
+}
+
+pub fn b_weighting_db(f: f64) -> f64 {
+    iec_b_weighting_db(f)
+}
+
+pub fn c_weighting_db(f: f64) -> f64 {
+    iec_c_weighting_db(f)
+}
+
+// ---------------------------------------------------------------------------
+// Live SPL subsystem
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+pub struct LiveSplReading {
+    pub rms_dbfs: f32
+    pub peak_dbfs: f32
+    /// IEC 61672-1 Fast (125 ms — "Kurz")
+    pub dba_fast: f32
+    pub dbb_fast: f32
+    pub dbc_fast: f32
+    /// IEC 61672-1 Slow (1000 ms — "Lang")
+    pub dba_slow: f32
+    pub dbb_slow: f32
+    pub dbc_slow: f32
+    /// ISO 1996 / DIN 15905-5 Short-term Leq (15 s energy average)
+    pub laeq_short: f32
+    pub lbeq_short: f32
+    pub lceq_short: f32
+    /// ISO 1996 / DIN 15905-5 Long-term Leq (up to 30 min club norm energy average)
+    pub laeq_long: f32
+    pub lbeq_long: f32
+    pub lceq_long: f32
+    /// Calibrated C-weighted / wideband peak hold (DIN 15905-5 LCpeak)
+    pub lc_peak: f32
+    /// Elapsed integration duration in seconds
+    pub elapsed_sec: u32
+}
+
+@derive(Copy)
+pub struct RawSplFrame {
+    pub rms_dbfs: f32
+    pub peak_dbfs: f32
+    /// Linear calibrated SPL energy `10^(L_spl / 10)` for A, B, C weightings
+    pub energy_a: f64
+    pub energy_b: f64
+    pub energy_c: f64
+    pub lc_peak_inst: f32
+}
+
+fn spl_energy_to_db(e: f64) -> f32 {
+    std.f64.max(10.0 * std.f64.log10(std.f64.max(e, 100.0)), 20.0).to_f32()
+}
+
+/// IEC 61672-1 Fast (125 ms) / Slow (1000 ms) + ISO 1996 / DIN 15905-5 Leq (Short 15 s & Long 30 min)
+/// sound level integrator operating strictly in the linear sound-energy domain.
+pub struct SplIntegrator {
+    dt_sec: f64
+    alpha_fast: f64
+    alpha_slow: f64
+    fast_a: f64
+    fast_b: f64
+    fast_c: f64
+    slow_a: f64
+    slow_b: f64
+    slow_c: f64
+    rms_dbfs: f32
+    peak_dbfs: f32
+    lc_peak: f32
+    short_cap: u64
+    long_cap: u64
+    short_buf: std.VecDeque<(f64, f64, f64)>
+    long_buf: std.VecDeque<(f64, f64, f64)>
+    short_a: f64
+    short_b: f64
+    short_c: f64
+    long_a: f64
+    long_b: f64
+    long_c: f64
+    initialized: bool
+    frames: u64
+}
+
+pub fn SplIntegrator.new(dt_sec: f64) -> SplIntegrator {
+    let dt = std.f64.max(dt_sec, 0.01)
+    let alpha_fast = 1.0 - std.f64.exp(-dt / 0.125)
+    let alpha_slow = 1.0 - std.f64.exp(-dt / 1.000)
+    let short_cap = std.f64.max(std.f64.round(15.0 / dt), 1.0).to_u64()
+    let long_cap = std.f64.max(std.f64.round(1800.0 / dt), 1.0).to_u64()
+    SplIntegrator {
+        dt_sec: dt,
+        alpha_fast: alpha_fast,
+        alpha_slow: alpha_slow,
+        fast_a: 0.0,
+        fast_b: 0.0,
+        fast_c: 0.0,
+        slow_a: 0.0,
+        slow_b: 0.0,
+        slow_c: 0.0,
+        rms_dbfs: -90.0_f32,
+        peak_dbfs: -90.0_f32,
+        lc_peak: 20.0_f32,
+        short_cap: short_cap,
+        long_cap: long_cap,
+        short_buf: std.VecDeque.with_capacity<(f64, f64, f64)>(short_cap + 1),
+        long_buf: std.VecDeque.with_capacity<(f64, f64, f64)>(min_u64(long_cap, 2048)),
+        short_a: 0.0,
+        short_b: 0.0,
+        short_c: 0.0,
+        long_a: 0.0,
+        long_b: 0.0,
+        long_c: 0.0,
+        initialized: false,
+        frames: 0,
+    }
+}
+
+pub fn SplIntegrator.reset(mut s: SplIntegrator) {
+    s.short_buf.clear()
+    s.long_buf.clear()
+    s.short_a = 0.0
+    s.short_b = 0.0
+    s.short_c = 0.0
+    s.long_a = 0.0
+    s.long_b = 0.0
+    s.long_c = 0.0
+    s.lc_peak = 20.0_f32
+    s.frames = 0
+    s.initialized = false
+}
+
+pub fn SplIntegrator.push(mut s: SplIntegrator, frame: RawSplFrame) -> LiveSplReading {
+    if !s.initialized {
+        s.fast_a = frame.energy_a
+        s.fast_b = frame.energy_b
+        s.fast_c = frame.energy_c
+        s.slow_a = frame.energy_a
+        s.slow_b = frame.energy_b
+        s.slow_c = frame.energy_c
+        s.rms_dbfs = frame.rms_dbfs
+        s.peak_dbfs = frame.peak_dbfs
+        s.lc_peak = frame.lc_peak_inst
+        s.initialized = true
+    } else {
+        s.fast_a = s.fast_a + s.alpha_fast * (frame.energy_a - s.fast_a)
+        s.fast_b = s.fast_b + s.alpha_fast * (frame.energy_b - s.fast_b)
+        s.fast_c = s.fast_c + s.alpha_fast * (frame.energy_c - s.fast_c)
+
+        s.slow_a = s.slow_a + s.alpha_slow * (frame.energy_a - s.slow_a)
+        s.slow_b = s.slow_b + s.alpha_slow * (frame.energy_b - s.slow_b)
+        s.slow_c = s.slow_c + s.alpha_slow * (frame.energy_c - s.slow_c)
+
+        s.rms_dbfs = s.rms_dbfs + s.alpha_fast.to_f32() * (frame.rms_dbfs - s.rms_dbfs)
+        s.peak_dbfs = std.f32.max(frame.peak_dbfs, s.peak_dbfs - 1.2_f32)
+        s.lc_peak = std.f32.max(s.lc_peak, frame.lc_peak_inst)
+    }
+
+    let tuple = (frame.energy_a, frame.energy_b, frame.energy_c)
+    s.short_buf.push_back(tuple)
+    s.short_a = s.short_a + tuple.0
+    s.short_b = s.short_b + tuple.1
+    s.short_c = s.short_c + tuple.2
+    if s.short_buf.len() > s.short_cap {
+        let popped_short = s.short_buf.pop_front()
+        match popped_short {
+            .Some(old) => {
+                s.short_a = std.f64.max(s.short_a - old.0, 0.0)
+                s.short_b = std.f64.max(s.short_b - old.1, 0.0)
+                s.short_c = std.f64.max(s.short_c - old.2, 0.0)
+            }
+            .None => {}
+        }
+    }
+
+    s.long_buf.push_back(tuple)
+    s.long_a = s.long_a + tuple.0
+    s.long_b = s.long_b + tuple.1
+    s.long_c = s.long_c + tuple.2
+    if s.long_buf.len() > s.long_cap {
+        let popped_long = s.long_buf.pop_front()
+        match popped_long {
+            .Some(old) => {
+                s.long_a = std.f64.max(s.long_a - old.0, 0.0)
+                s.long_b = std.f64.max(s.long_b - old.1, 0.0)
+                s.long_c = std.f64.max(s.long_c - old.2, 0.0)
+            }
+            .None => {}
+        }
+    }
+
+    s.frames += 1
+    let sn_cnt = if s.short_buf.len() > 0 { s.short_buf.len() } else { 1u64 }
+    let ln_cnt = if s.long_buf.len() > 0 { s.long_buf.len() } else { 1u64 }
+    let sn = sn_cnt.to_f64()
+    let ln = ln_cnt.to_f64()
+
+    LiveSplReading {
+        rms_dbfs: s.rms_dbfs,
+        peak_dbfs: s.peak_dbfs,
+        dba_fast: spl_energy_to_db(s.fast_a),
+        dbb_fast: spl_energy_to_db(s.fast_b),
+        dbc_fast: spl_energy_to_db(s.fast_c),
+        dba_slow: spl_energy_to_db(s.slow_a),
+        dbb_slow: spl_energy_to_db(s.slow_b),
+        dbc_slow: spl_energy_to_db(s.slow_c),
+        laeq_short: spl_energy_to_db(s.short_a / sn),
+        lbeq_short: spl_energy_to_db(s.short_b / sn),
+        lceq_short: spl_energy_to_db(s.short_c / sn),
+        laeq_long: spl_energy_to_db(s.long_a / ln),
+        lbeq_long: spl_energy_to_db(s.long_b / ln),
+        lceq_long: spl_energy_to_db(s.long_c / ln),
+        lc_peak: s.lc_peak,
+        elapsed_sec: std.f64.floor(s.frames.to_f64() * s.dt_sec).to_u32(),
+    }
+}
+
+fn cal_correction_db(calibration: Option<sreq.calibration.CalibrationFile>, f: f64) -> f64 {
+    match calibration {
+        .Some(c) => c.correction_db(f)
+        .None => 0.0
+    }
+}
+
+fn cal_sens_factor_db(calibration: Option<sreq.calibration.CalibrationFile>) -> f64 {
+    match calibration {
+        .Some(c) => c.sens_factor_db
+        .None => 0.0
+    }
+}
+
+fn cal_display_name(calibration: Option<sreq.calibration.CalibrationFile>) -> Option<str> {
+    match calibration {
+        .Some(c) => .Some(c.display_name.clone())
+        .None => .None
+    }
+}
+
+fn raw_spl_to_energy(p: f64, spl_offset: f64) -> f64 {
+    let spl_db = std.f64.max(10.0 * std.f64.log10(std.f64.max(p, 1e-12)) + spl_offset, 20.0)
+    std.f64.pow(10.0, spl_db / 10.0)
+}
+
+/// Precomputed zero-allocation FFT analyzer for live IEC 61672-1 A/B/C-weighted SPL frames.
+pub struct LiveSplAnalyzer {
+    n: u64
+    plan: FftPlan
+    window: Vec<f64>
+    norm_factor: f64
+    buf: Vec<(f64, f64)>
+    bin_w_a: Vec<f64>
+    bin_w_b: Vec<f64>
+    bin_w_c: Vec<f64>
+    spl_offset: f64
+}
+
+pub fn LiveSplAnalyzer.new(sample_rate: u32, calibration: Option<sreq.calibration.CalibrationFile>) -> LiveSplAnalyzer {
+    let n = 4096u64
+    let plan = FftPlan.new(n)
+
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    let window: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    let win_sq_sum = 0.0
+    for i in 0..n {
+        let w = 0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * i.to_f64() / denom))
+        window.push(w)
+        win_sq_sum += w * w
+    }
+    let norm_factor = std.f64.max(n.to_f64() * win_sq_sum, 1e-18)
+
+    let bin_hz = sample_rate.to_f64() / n.to_f64()
+    let nyquist_bins = n / 2
+    let bin_w_a = std.Vec.filled<f64>(nyquist_bins, 0.0)
+    let bin_w_b = std.Vec.filled<f64>(nyquist_bins, 0.0)
+    let bin_w_c = std.Vec.filled<f64>(nyquist_bins, 0.0)
+
+    for k in 1..nyquist_bins {
+        let f = k.to_f64() * bin_hz
+        if f >= 20.0 && f <= 20000.0 {
+            let cal_db = cal_correction_db(calibration, f)
+            let cal_pow = std.f64.pow(10.0, cal_db / 10.0)
+            let base = (2.0 / norm_factor) * cal_pow
+            bin_w_a[k] = base * std.f64.pow(10.0, iec_a_weighting_db(f) / 10.0)
+            bin_w_b[k] = base * std.f64.pow(10.0, iec_b_weighting_db(f) / 10.0)
+            bin_w_c[k] = base * std.f64.pow(10.0, iec_c_weighting_db(f) / 10.0)
+        }
+    }
+
+    // miniDSP UMIK-1 reference: 0 dBFS ≈ 120 dB SPL + sens_factor_db
+    let spl_offset = 120.0 + cal_sens_factor_db(calibration)
+
+    LiveSplAnalyzer {
+        n: n,
+        plan: plan,
+        window: window,
+        norm_factor: norm_factor,
+        buf: std.Vec.filled<(f64, f64)>(n, (0.0, 0.0)),
+        bin_w_a: bin_w_a,
+        bin_w_b: bin_w_b,
+        bin_w_c: bin_w_c,
+        spl_offset: spl_offset,
+    }
+}
+
+pub fn LiveSplAnalyzer.analyze(mut a: LiveSplAnalyzer, samples: [f32]) -> RawSplFrame {
+    if samples.len() == 0 {
+        return RawSplFrame {
+            rms_dbfs: -90.0_f32,
+            peak_dbfs: -90.0_f32,
+            energy_a: 100.0,
+            energy_b: 100.0,
+            energy_c: 100.0,
+            lc_peak_inst: 20.0_f32,
+        }
+    }
+
+    let n = a.n
+    let total_len = samples.len()
+    let copy_len = if total_len > n { n } else { total_len }
+    let start = total_len - copy_len
+
+    let sum_sq = 0.0
+    let peak = 1e-6
+    for j in 0..copy_len {
+        let v = samples[start + j].to_f64()
+        sum_sq += v * v
+        let av = std.f64.abs(v)
+        if av > peak {
+            peak = av
+        }
+    }
+    let rms = std.f64.max(std.f64.sqrt(sum_sq / copy_len.to_f64()), 1e-6)
+    let rms_dbfs = (20.0 * std.f64.log10(rms)).to_f32()
+    let peak_dbfs = (20.0 * std.f64.log10(peak)).to_f32()
+
+    for i in 0..n {
+        if i < copy_len {
+            a.buf[i] = (samples[start + i].to_f64() * a.window[i], 0.0)
+        } else {
+            a.buf[i] = (0.0, 0.0)
+        }
+    }
+
+    fft_in_place(a.plan, mut a.buf, false)
+
+    let p_a = 0.0
+    let p_b = 0.0
+    let p_c = 0.0
+    let nyquist_bins = n / 2
+    for k in 1..nyquist_bins {
+        let wa = a.bin_w_a[k]
+        if wa != 0.0 {
+            let power = complex_norm_sqr(a.buf[k])
+            p_a += power * wa
+            p_b += power * a.bin_w_b[k]
+            p_c += power * a.bin_w_c[k]
+        }
+    }
+
+    let partial_scale = if copy_len == n {
+        1.0
+    } else {
+        let partial_win_sq = 0.0
+        for j in 0..copy_len {
+            let w = a.window[j]
+            partial_win_sq += w * w
+        }
+        let partial_norm = std.f64.max(n.to_f64() * partial_win_sq, 1e-18)
+        a.norm_factor / partial_norm
+    }
+
+    let spl_offset = a.spl_offset
+    let lc_peak_inst = std.f64.max(peak_dbfs.to_f64() + spl_offset, 20.0).to_f32()
+
+    RawSplFrame {
+        rms_dbfs: rms_dbfs,
+        peak_dbfs: peak_dbfs,
+        energy_a: raw_spl_to_energy(p_a * partial_scale, spl_offset),
+        energy_b: raw_spl_to_energy(p_b * partial_scale, spl_offset),
+        energy_c: raw_spl_to_energy(p_c * partial_scale, spl_offset),
+        lc_peak_inst: lc_peak_inst,
+    }
+}
+
+/// Compute instantaneous Parseval-normalized IEC 61672-1 A/B/C-weighted linear SPL energies
+/// from a sample buffer for feeding into [`SplIntegrator`].
+pub fn compute_raw_spl_frame(
+    samples: [f32],
+    sample_rate: u32,
+    calibration: Option<sreq.calibration.CalibrationFile>,
+) -> RawSplFrame {
+    let analyzer = LiveSplAnalyzer.new(sample_rate, calibration)
+    analyzer.analyze(samples)
+}
+
+/// Compute a single-frame calibrated SPL reading (convenience wrapper over [`compute_raw_spl_frame`]).
+pub fn compute_live_spl(
+    samples: [f32],
+    sample_rate: u32,
+    calibration: Option<sreq.calibration.CalibrationFile>,
+) -> LiveSplReading {
+    let integ = SplIntegrator.new(0.1)
+    integ.push(compute_raw_spl_frame(samples, sample_rate, calibration))
+}
+
+// ---------------------------------------------------------------------------
+// Test signal generators
+// ---------------------------------------------------------------------------
+
+/// Generate a steady, seamlessly loopable, band-limited (20 Hz – 20 kHz) Pink Noise signal
+/// with uniform random phase and constant RMS energy for accurate acoustic level calibration.
+pub fn generate_pink_noise_loop(sample_rate: u32, loop_sec: f64, level_dbfs: f64) -> Vec<f32> {
+    let target_len = std.f64.round(sample_rate.to_f64() * std.f64.max(loop_sec, 2.0)).to_u64()
+    let n = clamp_u64(next_power_of_two(target_len), 32768, 262144)
+    let bin_hz = sample_rate.to_f64() / n.to_f64()
+    let k_min = std.f64.max(std.f64.ceil(20.0 / bin_hz), 1.0).to_u64()
+    let k_max = std.f64.min(
+        std.f64.floor(20000.0 / bin_hz),
+        (n / 2 - 1).to_f64(),
+    ).to_u64()
+
+    let spec = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    // Deterministic xorshift64* PRNG for smooth, stationary random-phase pink noise
+    let seed = 0x9E37_79B9_7F4A_7C15u64
+    let two_pow_53 = 9007199254740992.0
+
+    for k in k_min..=k_max {
+        let f = k.to_f64() * bin_hz
+        let amp = 1.0 / std.f64.sqrt(f)
+        let nxt = xorshift64star_next(seed)
+        seed = nxt.0
+        let u = (nxt.1 >> 11).to_f64() / two_pow_53
+        let phase = 2.0 * std.f64.PI * u
+        let c = (amp * std.f64.cos(phase), amp * std.f64.sin(phase))
+        spec[k] = c
+        spec[n - k] = (c.0, -c.1)
+    }
+
+    let plan = FftPlan.new(n)
+    fft_in_place(plan, mut spec, true)
+
+    let sum_sq = 0.0
+    let peak = 1e-12
+    let raw: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let v = spec[i].0 / n.to_f64()
+        sum_sq += v * v
+        let av = std.f64.abs(v)
+        if av > peak {
+            peak = av
+        }
+        raw.push(v)
+    }
+
+    let cur_rms = std.f64.max(std.f64.sqrt(sum_sq / n.to_f64()), 1e-12)
+    let target_rms = std.f64.pow(10.0, level_dbfs / 20.0)
+    // Scale to exact target RMS while keeping peaks safely below 0.95 full-scale
+    let scale = std.f64.min(target_rms / cur_rms, 0.95 / peak)
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        out.push((raw[i] * scale).to_f32())
+    }
+    out
+}
+
+/// Generate a Farina logarithmic sine sweep with smooth cosine fade-in/out.
+pub fn generate_log_sweep(
+    sample_rate: u32,
+    duration_sec: f64,
+    f_start: f64,
+    f_end: f64,
+    level_dbfs: f64,
+) -> Vec<f32> {
+    let n = std.f64.round(sample_rate.to_f64() * duration_sec).to_u64()
+    let amp = std.f64.min(std.f64.pow(10.0, level_dbfs / 20.0), 0.95)
+    let ln_ratio = std.f64.ln(f_end / f_start)
+    let k = duration_sec / ln_ratio
+
+    let fade_in = (sample_rate.to_f64() * 0.04).to_u64()
+    let fade_out = (sample_rate.to_f64() * 0.04).to_u64()
+
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / sample_rate.to_f64()
+        let phase = 2.0 * std.f64.PI * f_start * k * (std.f64.exp(t / k) - 1.0)
+        let s = std.f64.sin(phase) * amp
+
+        let env = if i < fade_in {
+            let u = i.to_f64() / fade_in.to_f64()
+            0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+        } else if i + fade_out >= n {
+            let rem = n - 1 - i
+            let u = rem.to_f64() / fade_out.to_f64()
+            0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+        } else {
+            1.0
+        }
+        out.push((s * env).to_f32())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sweep deconvolution
+// ---------------------------------------------------------------------------
+
+/// Deconvolve a recorded logarithmic sine sweep into a calibrated frequency response.
+pub fn deconvolve_sweep(
+    recorded: [f32],
+    sample_rate: u32,
+    duration_sec: f64,
+    f_start: f64,
+    f_end: f64,
+    calibration: Option<sreq.calibration.CalibrationFile>,
+    label: str,
+) -> Result<MeasurementResult, str> {
+    let sweep_len = std.f64.round(sample_rate.to_f64() * duration_sec).to_u64()
+    if recorded.len() < sweep_len / 2 {
+        return Result.Err("Recording is too short for deconvolution")
+    }
+
+    // Build Farina inverse filter: time-reversed sweep with -6 dB/octave decay envelope
+    let sweep = generate_log_sweep(sample_rate, duration_sec, f_start, f_end, 0.0)
+    let ln_ratio = std.f64.ln(f_end / f_start)
+    let inverse = std.Vec.filled<f64>(sweep_len, 0.0)
+    for i in 0..sweep_len {
+        let t = i.to_f64() / sample_rate.to_f64()
+        let decay = std.f64.exp(-t * ln_ratio / duration_sec)
+        inverse[i] = sweep[sweep_len - 1 - i].to_f64() * decay
+    }
+
+    let fft_len = next_power_of_two(recorded.len() + sweep_len)
+    let plan = FftPlan.new(fft_len)
+
+    let rec_buf = std.Vec.filled<(f64, f64)>(fft_len, (0.0, 0.0))
+    for i in 0..recorded.len() {
+        rec_buf[i] = (recorded[i].to_f64(), 0.0)
+    }
+    let inv_buf = std.Vec.filled<(f64, f64)>(fft_len, (0.0, 0.0))
+    for i in 0..inverse.len() {
+        inv_buf[i] = (inverse[i], 0.0)
+    }
+
+    fft_in_place(plan, mut rec_buf, false)
+    fft_in_place(plan, mut inv_buf, false)
+
+    for i in 0..fft_len {
+        rec_buf[i] = complex_mul(rec_buf[i], inv_buf[i])
+    }
+    fft_in_place(plan, mut rec_buf, true)
+
+    let norm = 1.0 / fft_len.to_f64()
+    let ir = std.Vec.filled<f64>(fft_len, 0.0)
+    for i in 0..fft_len {
+        ir[i] = rec_buf[i].0 * norm
+    }
+
+    // Locate main impulse peak (direct arrival)
+    let peak_idx = 0u64
+    let peak_val = 0.0
+    for i in 0..ir.len() {
+        let av = std.f64.abs(ir[i])
+        if av > peak_val {
+            peak_val = av
+            peak_idx = i
+        }
+    }
+
+    if peak_val < 1e-9 {
+        return Result.Err("No measurable acoustic signal detected (check mic/output routing)")
+    }
+
+    // Estimate noise floor from quiet region far from peak
+    let ir_len = ir.len()
+    let half_sr = sample_rate.to_u64() / 2
+    let noise_floor_idx = if ir_len > 2048 { ir_len - 2048 } else { 0 }
+    let noise_start = min_u64(peak_idx + half_sr, noise_floor_idx)
+    let noise_end = min_u64(noise_start + 2048, ir_len)
+    let noise_rms = if noise_end > noise_start {
+        let sum_sq = 0.0
+        for i in noise_start..noise_end {
+            sum_sq += ir[i] * ir[i]
+        }
+        std.f64.max(std.f64.sqrt(sum_sq / (noise_end - noise_start).to_f64()), 1e-12)
+    } else {
+        1e-9
+    }
+    let peak_snr_db = 20.0 * std.f64.log10(peak_val / noise_rms)
+
+    // Window the impulse response: 15 ms before peak, 350 ms after peak (captures room modes down to 20 Hz)
+    let pre_samples = (sample_rate.to_f64() * 0.015).to_u64()
+    let post_samples = (sample_rate.to_f64() * 0.350).to_u64()
+    let win_len = max_u64(next_power_of_two(pre_samples + post_samples), 32768)
+    let ir_win = std.Vec.filled<(f64, f64)>(win_len, (0.0, 0.0))
+
+    let start = if peak_idx > pre_samples { peak_idx - pre_samples } else { 0 }
+    let end = min_u64(peak_idx + post_samples, ir.len())
+
+    let pre_taper = (sample_rate.to_f64() * 0.005).to_u64()
+    let post_taper = (sample_rate.to_f64() * 0.050).to_u64()
+
+    for idx in start..end {
+        let rel = idx - start
+        if rel < win_len {
+            let w = 1.0
+            if rel < pre_taper && pre_taper > 0 {
+                let u = rel.to_f64() / pre_taper.to_f64()
+                w = 0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+            } else if end - idx < post_taper && post_taper > 0 {
+                let u = (end - idx).to_f64() / post_taper.to_f64()
+                w = 0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+            }
+            ir_win[rel] = (ir[idx] * w, 0.0)
+        }
+    }
+
+    let win_plan = FftPlan.new(win_len)
+    fft_in_place(win_plan, mut ir_win, false)
+
+    // Compute magnitude spectrum on log grid
+    let freqs = FrequencyResponse.log_grid()
+    let bin_hz = sample_rate.to_f64() / win_len.to_f64()
+    let nyquist_bins = win_len / 2
+
+    let spl_db: Vec<f64> = std.Vec.with_capacity<f64>(freqs.len())
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        let bin_f = f / bin_hz
+        let b0_raw = std.f64.floor(bin_f).to_u64()
+        let b0 = clamp_u64(b0_raw, 1, nyquist_bins - 2)
+        let b1 = b0 + 1
+        let frac = std.f64.clamp(bin_f - b0.to_f64(), 0.0, 1.0)
+        let z0 = ir_win[b0]
+        let z1 = ir_win[b1]
+        let m0 = std.f64.hypot(z0.0, z0.1)
+        let m1 = std.f64.hypot(z1.0, z1.1)
+        let mag = std.f64.max(m0 * (1.0 - frac) + m1 * frac, 1e-12)
+        let db = 20.0 * std.f64.log10(mag)
+
+        let db_final = match calibration {
+            .Some(c) => db + (c.correction_db(f) + c.sens_factor_db)
+            .None => db
+        }
+        spl_db.push(db_final)
+    }
+
+    // Normalize display level around ~75 dB SPL in the midrange (300 Hz - 2 kHz) for readable charting
+    let mid_mean = mean_db_in_range_slices(freqs.view_of(), spl_db.view_of(), 300.0, 2000.0)
+    let offset = 75.0 - mid_mean
+    for i in 0..spl_db.len() {
+        spl_db[i] = spl_db[i] + offset
+    }
+    let normalized = FrequencyResponse {
+        freqs: freqs,
+        spl_db: spl_db,
+        label: label.clone(),
+    }
+
+    // Peak index relative to expected sweep_len offset gives round-trip latency
+    let expected_zero = if sweep_len > 0 { sweep_len - 1 } else { 0 }
+    let latency_samples = if peak_idx > expected_zero { peak_idx - expected_zero } else { 0 }
+    let latency_ms = (latency_samples.to_f64() / sample_rate.to_f64()) * 1000.0
+
+    Result.Ok(MeasurementResult {
+        raw_response: normalized,
+        sample_rate: sample_rate,
+        latency_ms: latency_ms,
+        peak_snr_db: peak_snr_db,
+        calibration_used: cal_display_name(calibration),
+        is_simulated: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Blending & demo room simulator
+// ---------------------------------------------------------------------------
+
+/// Acoustically optimal frequency-dependent power-domain blend between a head-zone
+/// (`listening`, ±25 cm) measurement and a wider spatial (`room`) measurement:
+/// - Below 350 Hz (modal bass): `0.40 * listening + 0.60 * room`
+/// - 350..600 Hz: smooth log-linear crossfade
+/// - Above 600 Hz (direct sound & tonal balance): `0.80 * listening + 0.20 * room`
+pub fn blend_listening_and_room(
+    listening: FrequencyResponse,
+    room: FrequencyResponse,
+) -> FrequencyResponse {
+    let n = min_u64(listening.freqs.len(), room.freqs.len())
+    let freqs: Vec<f64> = std.Vec.with_capacity<f64>(n)
+    let spl_db: Vec<f64> = std.Vec.with_capacity<f64>(n)
+
+    for i in 0..n {
+        let f = listening.freqs[i]
+        let w_listen = if f <= 350.0 {
+            0.40
+        } else if f >= 600.0 {
+            0.80
+        } else {
+            let t = (std.f64.ln(f) - std.f64.ln(350.0))
+                / (std.f64.ln(600.0) - std.f64.ln(350.0))
+            0.40 + t * (0.80 - 0.40)
+        }
+        let w_room = 1.0 - w_listen
+        let p_listen = std.f64.pow(10.0, listening.spl_db[i] / 10.0)
+        let p_room = std.f64.pow(10.0, room.spl_db[i] / 10.0)
+        let p_blend = std.f64.max(w_listen * p_listen + w_room * p_room, 1e-18)
+        freqs.push(f)
+        spl_db.push(10.0 * std.f64.log10(p_blend))
+    }
+
+    FrequencyResponse {
+        freqs: freqs,
+        spl_db: spl_db,
+        label: "Kombiniert (Hörposition + Raum-EQ)",
+    }
+}
+
+/// Generate a realistic simulated room measurement from the listening position
+/// (modeled after typical untreated desk/nearfield + room modes) for instant testing.
+pub fn simulate_room_measurement(calibration: Option<sreq.calibration.CalibrationFile>) -> MeasurementResult {
+    let freqs = FrequencyResponse.log_grid()
+    let spl_db: Vec<f64> = std.Vec.with_capacity<f64>(freqs.len())
+
+    // Typical room modes + SBIR + natural downward in-room tilt
+    let modes: [(f64, f64, f64); 10] = [
+        (33.5, 9.2, 7.5),
+        (43.0, 7.8, 9.0),
+        (68.0, 5.4, 8.5),
+        (81.5, 11.5, 4.2),
+        (112.0, -5.8, 6.0),
+        (144.0, 6.6, 8.0),
+        (215.0, 4.2, 5.5),
+        (330.0, -3.2, 4.0),
+        (760.0, 2.6, 4.5),
+        (2250.0, 3.8, 3.2),
+    ]
+
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        // Base speaker response: sub-bass rolloff below 30 Hz + slight natural room tilt
+        let sub_rolloff = if f < 30.0 {
+            let l = std.f64.log2(30.0 / f)
+            -18.0 * (l * l)
+        } else {
+            0.0
+        }
+        let tilt = -0.8 * std.f64.max(std.f64.log10(f / 1000.0), -1.5)
+        let hf_rolloff = if f > 14000.0 {
+            -4.0 * std.f64.log2(f / 14000.0)
+        } else {
+            0.0
+        }
+
+        let db0 = 75.0 + sub_rolloff + tilt + hf_rolloff
+        let db = db0
+        for m in modes {
+            let fc = m.0
+            let gain = m.1
+            let q = m.2
+            let ratio = f / fc
+            let bw = ratio - 1.0 / ratio
+            let qb = q * bw
+            let response = gain / (1.0 + qb * qb)
+            db += response
+        }
+        // Subtle deterministic room comb-filtering ripple
+        let ripple = 0.7
+            * std.f64.sin(std.f64.ln(f) * 23.0)
+            * (1.0 - std.f64.min(f / 20000.0, 0.6))
+        let db_final = db + ripple
+        spl_db.push(db_final)
+    }
+
+    MeasurementResult {
+        raw_response: FrequencyResponse {
+            freqs: freqs,
+            spl_db: spl_db,
+            label: "Simulated Listening Position",
+        },
+        sample_rate: 48000u32,
+        latency_ms: 14.2,
+        peak_snr_db: 58.4,
+        calibration_used: cal_display_name(calibration),
+        is_simulated: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TruePlay subsystem
+// ---------------------------------------------------------------------------
+
+/// Compute Hann-windowed power spectrum mapped onto the 240-point log grid.
+/// Averages all FFT bins falling inside each log-frequency cell so high-frequency
+/// comb-filter jitter is integrated instead of point-sampled at 2 bins.
+fn hann_power_on_grid_from(
+    samples: [f32],
+    start: u64,
+    sample_rate: u32,
+    freqs: [f64],
+    plan: FftPlan,
+) -> Vec<f64> {
+    let n = TRUEPLAY_FFT_LEN
+    let buf = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    let available = if samples.len() > start { samples.len() - start } else { 0 }
+    let copy_len = min_u64(available, n)
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    for i in 0..copy_len {
+        let w = 0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * i.to_f64() / denom))
+        buf[i] = (samples[start + i].to_f64() * w, 0.0)
+    }
+    fft_in_place(plan, mut buf, false)
+
+    let bin_hz = sample_rate.to_f64() / n.to_f64()
+    let nyquist_bins = n / 2
+    let m = freqs.len()
+    let out: Vec<f64> = std.Vec.with_capacity<f64>(m)
+    for i in 0..m {
+        let f = freqs[i]
+        let f_lo = if i > 0 {
+            std.f64.sqrt(freqs[i - 1] * f)
+        } else {
+            f / std.f64.sqrt(freqs[1] / f)
+        }
+        let f_hi = if i + 1 < m {
+            std.f64.sqrt(f * freqs[i + 1])
+        } else {
+            f * std.f64.sqrt(f / freqs[m - 2])
+        }
+
+        let k_lo = std.f64.max(std.f64.ceil(f_lo / bin_hz), 1.0).to_u64()
+        let k_hi = std.f64.min(
+            std.f64.floor(f_hi / bin_hz),
+            (nyquist_bins - 1).to_f64(),
+        ).to_u64()
+
+        if k_hi >= k_lo && k_lo < nyquist_bins {
+            let sum = 0.0
+            let k = k_lo
+            while k <= k_hi {
+                sum += complex_norm_sqr(buf[k])
+                k += 1
+            }
+            out.push(std.f64.max(sum / (k_hi - k_lo + 1).to_f64(), 1e-18))
+        } else {
+            let bin_f = f / bin_hz
+            let b0_raw = std.f64.floor(bin_f).to_u64()
+            let b0 = clamp_u64(b0_raw, 1, nyquist_bins - 2)
+            let b1 = b0 + 1
+            let frac = std.f64.clamp(bin_f - b0.to_f64(), 0.0, 1.0)
+            let p0 = complex_norm_sqr(buf[b0])
+            let p1 = complex_norm_sqr(buf[b1])
+            out.push(std.f64.max(p0 * (1.0 - frac) + p1 * frac, 1e-18))
+        }
+    }
+    out
+}
+
+fn hann_power_on_grid(
+    samples: [f32],
+    sample_rate: u32,
+    freqs: [f64],
+    plan: FftPlan,
+) -> Vec<f64> {
+    hann_power_on_grid_from(samples, 0u64, sample_rate, freqs, plan)
+}
+
+/// Synthesize a pleasant Sonos TruePlay-style FFT-synchronized periodic Schroeder-phase
+/// bass-weighted pink-noise loop and compute its exact reference power spectrum on
+/// `FrequencyResponse::log_grid()`.
+pub fn generate_trueplay_loop(
+    sample_rate: u32,
+    loop_sec: f64,
+    level_dbfs: f64,
+) -> (Vec<f32>, Vec<f64>) {
+    let n = TRUEPLAY_FFT_LEN
+    let bin_hz = sample_rate.to_f64() / n.to_f64()
+    let k_min = std.f64.max(std.f64.ceil(20.0 / bin_hz), 1.0).to_u64()
+    let k_max = std.f64.min(
+        std.f64.floor(20000.0 / bin_hz),
+        (n / 2 - 1).to_f64(),
+    ).to_u64()
+
+    let amps: Vec<f64> = std.Vec.with_capacity<f64>(if k_max >= k_min { k_max - k_min + 1 } else { 0 })
+    let total_power = 0.0
+    for k in k_min..=k_max {
+        let f = k.to_f64() * bin_hz
+        // Pink power envelope (amplitude ~ 1/sqrt(f))
+        let amp0 = 1.0 / std.f64.sqrt(f)
+        let amp = if f < 120.0 {
+            let t = std.f64.clamp(
+                (std.f64.ln(120.0) - std.f64.ln(f))
+                    / (std.f64.ln(120.0) - std.f64.ln(40.0)),
+                0.0,
+                1.0,
+            )
+            let boost_db = 4.0 * 0.5 * (1.0 - std.f64.cos(std.f64.PI * t))
+            amp0 * std.f64.pow(10.0, boost_db / 20.0)
+        } else {
+            amp0
+        }
+        amps.push(amp)
+        total_power += amp * amp
+    }
+
+    // True power-weighted Schroeder (1970) phase for non-uniform spectra:
+    //   phi_k = -2*pi * sum_{l=0}^{k-1} (k - l) * p_l
+    // where p_l = amp_l^2 / sum(amp^2).
+    // Incrementally: cum_p += p_prev; phase -= 2*pi * cum_p.
+    let spec = std.Vec.filled<(f64, f64)>(n, (0.0, 0.0))
+    let cum_power = 0.0
+    let phase = 0.0
+    for idx in 0..amps.len() {
+        let k = k_min + idx
+        let amp = amps[idx]
+        let c = (amp * std.f64.cos(phase), amp * std.f64.sin(phase))
+        spec[k] = c
+        spec[n - k] = (c.0, -c.1)
+        cum_power += (amp * amp) / std.f64.max(total_power, 1e-18)
+        phase -= 2.0 * std.f64.PI * cum_power
+    }
+
+    let plan = FftPlan.new(n)
+    fft_in_place(plan, mut spec, true)
+
+    let period = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        period[i] = spec[i].0 / n.to_f64()
+    }
+    let np_f = std.f64.max(
+        std.f64.round((sample_rate.to_f64() * loop_sec) / n.to_f64()),
+        2.0,
+    )
+    let num_periods = np_f.to_u64()
+    let total_len = num_periods * n
+
+    let raw = std.Vec.filled<f64>(total_len, 0.0)
+    for i in 0..total_len {
+        let t = i.to_f64() / sample_rate.to_f64()
+        // Gentle TruePlay breathing modulation (0.78 ..= 1.0) preserves low crest factor
+        let mod_env = 0.89 + 0.11 * std.f64.sin(2.0 * std.f64.PI * 0.75 * t)
+        raw[i] = period[i % n] * mod_env
+    }
+
+    // Peak-safe RMS normalization to level_dbfs (capped at 0.95 peak)
+    let sum_sq = 0.0
+    for i in 0..raw.len() {
+        sum_sq += raw[i] * raw[i]
+    }
+    let raw_len = if raw.len() > 0 { raw.len() } else { 1u64 }
+    let rms = std.f64.max(std.f64.sqrt(sum_sq / raw_len.to_f64()), 1e-12)
+    let target_rms = std.f64.pow(10.0, level_dbfs / 20.0)
+    let gain0 = target_rms / rms
+    let peak = 0.0
+    for i in 0..raw.len() {
+        let av = std.f64.abs(raw[i])
+        if av > peak {
+            peak = av
+        }
+    }
+    let gain = if peak * gain0 > 0.95 { 0.95 / peak } else { gain0 }
+
+    let loop_samples: Vec<f32> = std.Vec.with_capacity<f32>(total_len)
+    for i in 0..total_len {
+        loop_samples.push((raw[i] * gain).to_f32())
+    }
+
+    // Exact reference power spectrum via Welch-averaged 16384-sample Hann FFT frames
+    let freqs = FrequencyResponse.log_grid()
+    let hop = TRUEPLAY_FFT_LEN / 4
+    let ref_power = std.Vec.filled<f64>(freqs.len(), 0.0)
+    let frames = 0u64
+    let pos = 0u64
+    while pos + TRUEPLAY_FFT_LEN <= loop_samples.len() {
+        let p = hann_power_on_grid_from(
+            loop_samples.view_of(),
+            pos,
+            sample_rate,
+            freqs.view_of(),
+            plan,
+        )
+        for i in 0..ref_power.len() {
+            ref_power[i] = ref_power[i] + p[i]
+        }
+        frames += 1
+        pos += hop
+    }
+    if frames > 0 {
+        for i in 0..ref_power.len() {
+            ref_power[i] = std.f64.max(ref_power[i] / frames.to_f64(), 1e-18)
+        }
+    } else {
+        for i in 0..ref_power.len() {
+            ref_power[i] = 1.0
+        }
+    }
+
+    (loop_samples, ref_power)
+}
+
+/// Accumulates continuous spatial power averages during a TruePlay scan with
+/// per-frame level normalization and handling-noise outlier protection so late
+/// closer/louder frames can never hijack the spatial average.
+pub struct TruePlayAccumulator {
+    pub sample_rate: u32
+    pub fft_len: u64
+    ref_power_grid: Vec<f64>
+    accum_power_grid: Vec<f64>
+    pub frames_captured: u64
+    ema_rms_dbfs: Option<f64>
+    prev_response_db: Option<Vec<f64>>
+    pub stability_pct: f32
+    freqs: Vec<f64>
+    plan: FftPlan
+}
+
+pub fn TruePlayAccumulator.new(sample_rate: u32, ref_power_grid: Vec<f64>) -> TruePlayAccumulator {
+    let freqs = FrequencyResponse.log_grid()
+    let n = freqs.len()
+    TruePlayAccumulator {
+        sample_rate: sample_rate,
+        fft_len: TRUEPLAY_FFT_LEN,
+        ref_power_grid: ref_power_grid.clone(),
+        accum_power_grid: std.Vec.filled<f64>(n, 0.0),
+        frames_captured: 0,
+        ema_rms_dbfs: .None,
+        prev_response_db: .None,
+        stability_pct: 0.0_f32,
+        freqs: freqs,
+        plan: FftPlan.new(TRUEPLAY_FFT_LEN),
+    }
+}
+
+/// Analyze a new frame of length >= `fft_len`. Rejects silent, clipped, or sudden
+/// handling-noise outlier frames and normalizes each frame's midrange power before
+/// accumulation so every spatial position receives equal `1/N` weight.
+pub fn TruePlayAccumulator.push_frame(
+    mut a: TruePlayAccumulator,
+    samples: [f32],
+    calibration: Option<sreq.calibration.CalibrationFile>,
+) -> Option<FrequencyResponse> {
+    if samples.len() < a.fft_len {
+        return .None
+    }
+    let start = samples.len() - a.fft_len
+
+    // Reject silent (< -65 dBFS) or clipped (> 0.98) frames
+    let sum_sq = 0.0
+    let peak = 0.0_f32
+    for j in 0..a.fft_len {
+        let s = samples[start + j]
+        let v = s.to_f64()
+        sum_sq += v * v
+        let av = std.f32.abs(s)
+        if av > peak {
+            peak = av
+        }
+    }
+    let rms = std.f64.max(std.f64.sqrt(sum_sq / a.fft_len.to_f64()), 1e-12)
+    let rms_dbfs = 20.0 * std.f64.log10(rms)
+    if rms_dbfs < -65.0 || peak > 0.98_f32 {
+        return .None
+    }
+
+    // Reject sudden loud transient / drop-out frames once warmup has settled
+    let ema_now = a.ema_rms_dbfs
+    match ema_now {
+        .Some(ema_rms) => {
+            if a.frames_captured >= 4 && (rms_dbfs > ema_rms + 10.0 || rms_dbfs < ema_rms - 14.0) {
+                return .None
+            }
+            a.ema_rms_dbfs = .Some(ema_rms * 0.85 + rms_dbfs * 0.15)
+        }
+        .None => {
+            a.ema_rms_dbfs = .Some(rms_dbfs)
+        }
+    }
+
+    let frame_power = hann_power_on_grid_from(
+        samples,
+        start,
+        a.sample_rate,
+        a.freqs.view_of(),
+        a.plan,
+    )
+
+    // Normalize each frame by its own broadband power (rms^2) BEFORE summing so every
+    // spatial position gets equal 1/N weight regardless of mic distance or breathing envelope,
+    // WITHOUT distorting Schroeder-phase bass-vs-mid timing across Hann window offsets!
+    let frame_energy = std.f64.max(rms * rms, 1e-18)
+    let prev_n = a.frames_captured.to_f64()
+    for i in 0..frame_power.len() {
+        let ref_p = if i < a.ref_power_grid.len() {
+            std.f64.max(a.ref_power_grid[i], 1e-18)
+        } else {
+            1.0
+        }
+        let fp = frame_power[i]
+        let norm_r = std.f64.max((fp / ref_p) / frame_energy, 1e-12)
+        if a.frames_captured >= 8 {
+            let running_avg = std.f64.max(a.accum_power_grid[i] / prev_n, 1e-12)
+            // Guard against extreme non-clipping sub-bass handling thumps (> +16 dB above avg)
+            norm_r = std.f64.clamp(norm_r, running_avg * 0.025, running_avg * 40.0)
+        }
+        a.accum_power_grid[i] = a.accum_power_grid[i] + norm_r
+    }
+    a.frames_captured += 1
+
+    let denom = a.frames_captured.to_f64()
+    let spl_db: Vec<f64> = std.Vec.with_capacity<f64>(a.freqs.len())
+    for i in 0..a.freqs.len() {
+        let f = a.freqs[i]
+        let avg_ratio = std.f64.max(a.accum_power_grid[i] / denom, 1e-18)
+        let db0 = 10.0 * std.f64.log10(avg_ratio)
+        let db = match calibration {
+            .Some(c) => db0 + (c.correction_db(f) + c.sens_factor_db)
+            .None => db0
+        }
+        spl_db.push(db)
+    }
+
+    let mid_mean = mean_db_in_range_slices(a.freqs.view_of(), spl_db.view_of(), 300.0, 2000.0)
+    let offset = 75.0 - mid_mean
+    let norm_db: Vec<f64> = std.Vec.with_capacity<f64>(spl_db.len())
+    for i in 0..spl_db.len() {
+        norm_db.push(spl_db[i] + offset)
+    }
+
+    // Update stability % from RMS delta between consecutive averaged responses
+    let prev_now = a.prev_response_db.clone()
+    match prev_now {
+        .Some(prev) => {
+            let sq = 0.0
+            let cnt = 0u64
+            for i in 0..a.freqs.len() {
+                if i < norm_db.len() && i < prev.len() {
+                    let f = a.freqs[i]
+                    if f >= 60.0 && f <= 12000.0 {
+                        let d = norm_db[i] - prev[i]
+                        sq += d * d
+                        cnt += 1
+                    }
+                }
+            }
+            let rms_delta = if cnt > 0 {
+                std.f64.sqrt(sq / cnt.to_f64())
+            } else {
+                0.0
+            }
+            let instant_stability = std.f64.clamp(
+                (1.0 - rms_delta / 1.5) * 100.0,
+                0.0,
+                100.0,
+            ).to_f32()
+            if a.frames_captured <= 2 {
+                a.stability_pct = instant_stability * 0.6_f32
+            } else {
+                a.stability_pct = a.stability_pct * 0.55_f32 + instant_stability * 0.45_f32
+            }
+        }
+        .None => {
+            a.stability_pct = 10.0_f32
+        }
+    }
+    a.prev_response_db = .Some(norm_db.clone())
+
+    .Some(FrequencyResponse {
+        freqs: a.freqs.clone(),
+        spl_db: norm_db,
+        label: "TruePlay Spatial Average",
+    })
+}

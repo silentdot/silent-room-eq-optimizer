@@ -1,0 +1,360 @@
+namespace sreq.ui_theme
+
+// Dark slate surfaces. Amber marks actions and the measured trace.
+pub fn bg_canvas() -> ui.Color { ui.Color.from_rgb(0x101419u32, 1.0_f32) }
+pub fn bg_sidebar() -> ui.Color { ui.Color.from_rgb(0x161C23u32, 1.0_f32) }
+pub fn bg_titlebar() -> ui.Color { ui.Color.from_rgb(0x161C23u32, 1.0_f32) }
+pub fn bg_card() -> ui.Color { ui.Color.from_rgb(0x1B222Bu32, 1.0_f32) }
+pub fn bg_card_top() -> ui.Color { ui.Color.from_rgb(0x1D252Fu32, 1.0_f32) }
+pub fn bg_card_bot() -> ui.Color { ui.Color.from_rgb(0x192029u32, 1.0_f32) }
+pub fn bg_elevated() -> ui.Color { ui.Color.from_rgb(0x26313Du32, 1.0_f32) }
+pub fn bg_elevated_top() -> ui.Color { ui.Color.from_rgb(0x344250u32, 1.0_f32) }
+pub fn bg_tile() -> ui.Color { ui.Color.from_rgb(0x10161Cu32, 1.0_f32) }
+
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.08_f32) }
+pub fn border_medium() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.15_f32) }
+pub fn border_highlight() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.24_f32) }
+
+pub fn ink_primary() -> ui.Color { ui.Color.from_rgb(0xEFF4F9u32, 1.0_f32) }
+pub fn ink_body() -> ui.Color { ui.Color.from_rgb(0xC6D1DDu32, 1.0_f32) }
+pub fn ink_muted() -> ui.Color { ui.Color.from_rgb(0x98AABCu32, 1.0_f32) }
+pub fn ink_on_accent() -> ui.Color { ui.Color.from_rgb(0x120D06u32, 1.0_f32) }
+
+pub fn accent_tungsten() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 1.0_f32) }
+pub fn accent_tungsten_bright() -> ui.Color { ui.Color.from_rgb(0xFFC583u32, 1.0_f32) }
+pub fn accent_tungsten_deep() -> ui.Color { ui.Color.from_rgb(0xEFA34Au32, 1.0_f32) }
+pub fn accent_tungsten_bg() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 0.11_f32) }
+pub fn accent_tungsten_border() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 0.38_f32) }
+
+// Acoustic Signal Accents (reserved strictly for curves & live LEDs)
+pub fn accent_mint() -> ui.Color { ui.Color.from_rgb(0x4BDAB8u32, 1.0_f32) }
+pub fn accent_mint_bright() -> ui.Color { ui.Color.from_rgb(0x4ED8ADu32, 1.0_f32) }
+pub fn accent_mint_deep() -> ui.Color { ui.Color.from_rgb(0x2AA880u32, 1.0_f32) }
+pub fn accent_mint_bg() -> ui.Color { ui.Color.from_rgb(0x4BDAB8u32, 0.11_f32) }
+pub fn accent_mint_border() -> ui.Color { ui.Color.from_rgb(0x4BDAB8u32, 0.36_f32) }
+
+pub fn accent_sky() -> ui.Color { ui.Color.from_rgb(0x71BCFCu32, 1.0_f32) }
+pub fn accent_sky_bg() -> ui.Color { ui.Color.from_rgb(0x71BCFCu32, 0.11_f32) }
+pub fn accent_sky_border() -> ui.Color { ui.Color.from_rgb(0x71BCFCu32, 0.34_f32) }
+
+pub fn accent_amber() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 1.0_f32) }
+pub fn accent_amber_bg() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 0.11_f32) }
+pub fn accent_amber_border() -> ui.Color { ui.Color.from_rgb(0xFFB96Bu32, 0.38_f32) }
+
+pub fn accent_violet() -> ui.Color { ui.Color.from_rgb(0xB099FAu32, 1.0_f32) }
+pub fn accent_violet_bg() -> ui.Color { ui.Color.from_rgb(0xB099FAu32, 0.11_f32) }
+pub fn accent_violet_border() -> ui.Color { ui.Color.from_rgb(0xB099FAu32, 0.34_f32) }
+
+pub fn accent_coral() -> ui.Color { ui.Color.from_rgb(0xFF7880u32, 1.0_f32) }
+pub fn accent_coral_bg() -> ui.Color { ui.Color.from_rgb(0xFF7880u32, 0.12_f32) }
+pub fn accent_coral_border() -> ui.Color { ui.Color.from_rgb(0xFF7880u32, 0.38_f32) }
+
+// Minimal tactile gradients (used ONLY on physical primary button, never as card decoration)
+pub fn grad_primary_btn() -> ui.Gradient {
+    ui.Gradient {
+        from: accent_tungsten_bright()
+        to: accent_tungsten_deep()
+        vertical: true
+        rim_alpha: 0.22_f32
+    }
+}
+
+pub fn grad_card() -> ui.Gradient {
+    ui.Gradient { from: bg_card(), to: bg_card(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn grad_elevated() -> ui.Gradient {
+    ui.Gradient { from: bg_elevated(), to: bg_elevated(), vertical: true, rim_alpha: 0.04_f32 }
+}
+
+pub fn grad_secondary_btn() -> ui.Gradient {
+    ui.Gradient {
+        from: ui.Color.from_rgb(0x273240u32, 1.0_f32)
+        to: ui.Color.from_rgb(0x222C36u32, 1.0_f32)
+        vertical: true
+        rim_alpha: 0.06_f32
+    }
+}
+
+pub fn grad_hero_mint() -> ui.Gradient {
+    ui.Gradient { from: bg_card(), to: bg_card(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn grad_hero_amber() -> ui.Gradient {
+    ui.Gradient { from: bg_card(), to: bg_card(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn grad_hero_sky() -> ui.Gradient {
+    ui.Gradient { from: bg_card(), to: bg_card(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn grad_titlebar() -> ui.Gradient {
+    ui.Gradient { from: bg_titlebar(), to: bg_titlebar(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn grad_dock() -> ui.Gradient {
+    ui.Gradient { from: bg_titlebar(), to: bg_titlebar(), vertical: true, rim_alpha: 0.0_f32 }
+}
+
+pub fn hover_tint() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.055_f32) }
+pub fn hover_tint_strong() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.09_f32) }
+pub fn selected_tint() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.12_f32) }
+pub fn grey_dot() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.22_f32) }
+pub fn grey_dot_strong() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.28_f32) }
+pub fn disabled_text() -> ui.Color { ui.Color.from_rgb(0x98AABCu32, 0.44_f32) }
+pub fn track_color() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.14_f32) }
+pub fn switch_off() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.16_f32) }
+pub fn unlit_tick() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.07_f32) }
+pub fn chart_plot_bg() -> ui.Color { ui.Color.from_rgb(0x10161Du32, 1.0_f32) }
+
+// Room visualizer colours
+pub fn room_grid_line() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.055_f32) }
+pub fn room_outline_idle() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.14_f32) }
+pub fn listen_outline_idle() -> ui.Color { ui.Color.from_rgb(0xA1B6CCu32, 0.16_f32) }
+pub fn speaker_fill() -> ui.Color { ui.Color.from_rgb(0x696760u32, 1.0_f32) }
+pub fn dispersion_inner() -> ui.Color { ui.Color.from_rgb(0xEFF4F9u32, 0.22_f32) }
+pub fn dispersion_outer() -> ui.Color { ui.Color.from_rgb(0xEFF4F9u32, 0.10_f32) }
+pub fn shoulder_ink() -> ui.Color { ui.Color.from_rgb(0xEFF4F9u32, 0.48_f32) }
+
+// ── Series colours ──────────────────────────────────────────────────────────
+pub fn series_raw() -> ui.Color { accent_amber() }
+pub fn series_measured() -> ui.Color { accent_amber() }
+pub fn series_target() -> ui.Color { accent_sky() }
+pub fn series_predicted() -> ui.Color { accent_mint() }
+pub fn series_eq() -> ui.Color { accent_violet() }
+pub fn series_listening() -> ui.Color { accent_mint() }
+pub fn series_room() -> ui.Color { accent_sky() }
+pub fn series_trueplay() -> ui.Color { accent_mint() }
+
+// ── Design-system aliases ───────────────────────────────────────────────────
+pub fn bg_app() -> ui.Color { bg_canvas() }
+pub fn bg_surface() -> ui.Color { bg_titlebar() }
+pub fn bg_input() -> ui.Color { bg_tile() }
+pub fn border_strong() -> ui.Color { border_medium() }
+pub fn text_primary() -> ui.Color { ink_primary() }
+pub fn text_secondary() -> ui.Color { ink_body() }
+pub fn text_muted() -> ui.Color { ink_muted() }
+pub fn accent_primary() -> ui.Color { accent_mint() }
+pub fn accent_cyan() -> ui.Color { accent_sky() }
+pub fn accent_emerald() -> ui.Color { accent_mint() }
+pub fn accent_rose() -> ui.Color { accent_coral() }
+
+// ── PoraUI Native Theme Bridge (Minimal Flat Technical) ─────────────────────
+pub fn pora_color(c: ui.Color) -> poraui.core.RgbaColor {
+    poraui.core.RgbaColor { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+pub fn pora_theme() -> poraui.theme.Theme {
+    let b = poraui.theme.ThemeBuilder.new(.Dark, .Amber)
+    b.radius(5.0_f32)
+    b.accent(pora_color(accent_tungsten()))
+    b.document.background = .Some(pora_color(bg_canvas()))
+    b.document.surface = .Some(pora_color(bg_sidebar()))
+    b.document.overlay = .Some(pora_color(bg_elevated()))
+    b.document.default = .Some(pora_color(ui.Color.from_rgb(0x25303Bu32, 1.0_f32)))
+    b.document.default_foreground = .Some(pora_color(ink_primary()))
+    b.document.foreground = .Some(pora_color(ink_primary()))
+    b.document.muted = .Some(pora_color(ink_muted()))
+    b.document.segment = .Some(pora_color(ui.Color.from_rgb(0x344250u32, 1.0_f32)))
+    b.document.segment_foreground = .Some(pora_color(ink_primary()))
+    b.document.fill = .Some(pora_color(bg_tile()))
+    b.document.success = .Some(pora_color(accent_mint()))
+    b.document.warning = .Some(pora_color(accent_amber()))
+    b.document.danger = .Some(pora_color(accent_coral()))
+    b.document.border = .Some(pora_color(border_subtle()))
+    b.document.font_xs = .Some(12.0_f32)
+    b.document.font_sm = .Some(13.0_f32)
+    b.document.font_md = .Some(14.0_f32)
+    b.build()
+}
+
+pub const TITLEBAR_H: f32 = 38.0_f32
+pub const TITLEBAR_BORDER_H: f32 = 1.0_f32
+pub const SIDEBAR_W: f32 = 216.0_f32
+pub const INSPECTOR_W: f32 = 280.0_f32
+pub const SPL_DOCK_H: f32 = 244.0_f32
+pub const DRAWER_W: f32 = 340.0_f32
+pub const DRAWER_PAD: f32 = 20.0_f32
+pub const DRAWER_GAP: f32 = 14.0_f32
+
+pub const CARD_PAD: f32 = 16.0_f32
+pub const CARD_GAP: f32 = 12.0_f32
+pub const CARD_RADIUS: f32 = 8.0_f32
+
+pub const RADIUS_SM: f32 = 4.0_f32
+pub const RADIUS_MD: f32 = 6.0_f32
+pub const RADIUS_LG: f32 = 8.0_f32
+pub const RADIUS_PILL: f32 = 6.0_f32
+pub const RADIUS_CHIP: f32 = 4.0_f32
+
+pub const BTN_H_MINI: f32 = 24.0_f32
+pub const BTN_H_SM: f32 = 28.0_f32
+pub const BTN_H_MD: f32 = 32.0_f32
+pub const BTN_H_LG: f32 = 38.0_f32
+pub const NAV_TAB_H: f32 = 30.0_f32
+pub const NAV_RAIL_RADIUS: f32 = 6.0_f32
+pub const SEGMENT_H: f32 = 28.0_f32
+pub const SEGMENT_H_COMPACT: f32 = 25.0_f32
+pub const SWITCH_W: f32 = 36.0_f32
+pub const SWITCH_H: f32 = 20.0_f32
+pub const SWITCH_ROW_H: f32 = 22.0_f32
+pub const SELECT_H: f32 = 32.0_f32
+pub const SLIDER_H: f32 = 22.0_f32
+pub const SLIDER_TRACK_H: f32 = 3.5_f32
+pub const SLIDER_THUMB: f32 = 14.0_f32
+pub const PROGRESS_H: f32 = 4.5_f32
+
+pub const TITLE_PT: f32 = 23.0_f32
+pub const LABEL_PT: f32 = 15.0_f32
+pub const BODY_PT: f32 = 13.5_f32
+pub const SMALL_PT: f32 = 12.5_f32
+pub const BADGE_PT: f32 = 10.5_f32
+pub const AXIS_PT: f32 = 11.0_f32
+
+pub const CHART_ML: f32 = 34.0_f32
+pub const CHART_MR: f32 = 10.0_f32
+pub const CHART_MT: f32 = 8.0_f32
+pub const CHART_MB: f32 = 22.0_f32
+pub const CHART_FR_H: f32 = 432.0_f32
+pub const CHART_FR_HISTORY_H: f32 = 316.0_f32
+pub const CHART_LIVE_H: f32 = 356.0_f32
+pub const CHART_EQ_H: f32 = 146.0_f32
+pub const CHART_EQ_HISTORY_H: f32 = 136.0_f32
+
+// Visualizer constants
+pub const ROOM_W: f32 = 204.0_f32
+pub const ROOM_H: f32 = 122.0_f32
+pub const ROOM_PULSE_PERIOD_NS: u64 = 1_100_000_000u64
+pub const VU_COLS: u64 = 9u64
+pub const VU_ROWS: u64 = 8u64
+pub const VU_COL_W: f32 = 7.0_f32
+pub const VU_TICK_H: f32 = 5.0_f32
+
+// ── Fonts ───────────────────────────────────────────────────────────────────
+pub fn font_title() -> ui.Font { ui.Font.sized(TITLE_PT, ui.FACE_SEMIBOLD) }
+pub fn font_label() -> ui.Font { ui.Font.sized(LABEL_PT, ui.FACE_SEMIBOLD) }
+pub fn font_body() -> ui.Font { ui.Font.sized(BODY_PT, ui.FACE_REGULAR) }
+pub fn font_small() -> ui.Font { ui.Font.sized(SMALL_PT, ui.FACE_REGULAR) }
+pub fn font_small_medium() -> ui.Font { ui.Font.sized(SMALL_PT, ui.FACE_MEDIUM) }
+pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+pub fn font_tabular(pt: f32, face: u8) -> ui.Font {
+    ui.Font { tabular_digits: true, ..ui.Font.sized(pt, face) }
+}
+
+// ── Number / string formatting (round-half-to-even) ─────────────────────────
+
+priv fn pow10_u64(digits: u64) -> u64 {
+    match digits {
+        0u64 => 1u64
+        1u64 => 10u64
+        2u64 => 100u64
+        _ => 1000u64
+    }
+}
+
+priv fn fmt_fixed(v: f32, digits: u64) -> str {
+    let bits = std.f32.to_bits(v)
+    let neg = (bits & 0x8000_0000u32) != 0u32
+    if !std.f32.is_finite(v) {
+        if v != v { return "NaN" }
+        return if neg { "-inf" } else { "inf" }
+    }
+    let absv: f32 = if neg { -v } else { v }
+    let scale_u = pow10_u64(digits)
+    let scaled = absv.to_f64() * scale_u.to_f64()
+    let fl = std.f64.floor(scaled)
+    let frac = scaled - fl
+    let fl_u = fl.to_u64()
+    let round_up = if frac > 0.5_f64 {
+        true
+    } else if frac < 0.5_f64 {
+        false
+    } else {
+        (fl_u % 2u64) == 1u64
+    }
+    let t = if round_up { fl_u + 1u64 } else { fl_u }
+    let body = if digits == 0u64 {
+        "${t}"
+    } else {
+        let whole = t / scale_u
+        let fr = t % scale_u
+        let fr_raw = "${fr}"
+        let pad = digits - fr_raw.len()
+        let fr_s = if pad == 0u64 {
+            fr_raw
+        } else if pad == 1u64 {
+            "0${fr_raw}"
+        } else if pad == 2u64 {
+            "00${fr_raw}"
+        } else {
+            "000${fr_raw}"
+        }
+        "${whole}.${fr_s}"
+    }
+    if neg { "-${body}" } else { body }
+}
+
+pub fn fmt_u(v: u64) -> str { "${v}" }
+pub fn fmt_f0(v: f32) -> str { fmt_fixed(v, 0u64) }
+pub fn fmt_f1(v: f32) -> str { fmt_fixed(v, 1u64) }
+pub fn fmt_f2(v: f32) -> str { fmt_fixed(v, 2u64) }
+
+pub fn fmt_signed_f0(v: f32) -> str {
+    let neg = (std.f32.to_bits(v) & 0x8000_0000u32) != 0u32
+    let s = fmt_fixed(v, 0u64)
+    if neg || !std.f32.is_finite(v) { s } else { "+${s}" }
+}
+
+pub fn fmt_signed_f1(v: f32) -> str {
+    let neg = (std.f32.to_bits(v) & 0x8000_0000u32) != 0u32
+    let s = fmt_fixed(v, 1u64)
+    if neg || !std.f32.is_finite(v) { s } else { "+${s}" }
+}
+
+pub fn fmt_signed_f2(v: f32) -> str {
+    let neg = (std.f32.to_bits(v) & 0x8000_0000u32) != 0u32
+    let s = fmt_fixed(v, 2u64)
+    if neg || !std.f32.is_finite(v) { s } else { "+${s}" }
+}
+
+pub fn fmt_db(v: f32) -> str { "${fmt_f1(v)} dB" }
+pub fn fmt_db_signed(v: f32) -> str { "${fmt_signed_f1(v)} dB" }
+pub fn fmt_dbfs_signed(v: f32) -> str { "${fmt_signed_f1(v)} dBFS" }
+pub fn fmt_db_c(v: f32) -> str { "${fmt_f1(v)} dB(C)" }
+pub fn fmt_db_a(v: f32) -> str { "${fmt_f1(v)} dB(A)" }
+
+pub fn fmt_rms_peak(rms: f32, peak: f32) -> str {
+    "RMS ${fmt_signed_f1(rms)} · Peak ${fmt_signed_f1(peak)} dBFS"
+}
+
+pub fn fmt_hz(v: f32) -> str { "${fmt_f1(v)} Hz" }
+pub fn fmt_hz_round(v: f32) -> str { "${fmt_f0(v)} Hz" }
+
+pub fn fmt_freq_label(hz: f32) -> str {
+    if hz >= 1000.0_f32 {
+        let khz = hz / 1000.0_f32
+        if std.f32.abs(khz - std.f32.round(khz)) < 0.08_f32 {
+            "${std.f32.round(khz).to_u64()}k"
+        } else {
+            "${fmt_f1(khz)}k"
+        }
+    } else {
+        "${std.f32.round(hz).to_u64()}"
+    }
+}
+
+pub fn fmt_q(q: f32) -> str { "Q ${fmt_f2(q)}" }
+pub fn fmt_q_value(q: f32) -> str { fmt_f2(q) }
+pub fn fmt_pct(pct: f32) -> str { "${fmt_f0(pct)}%" }
+pub fn fmt_pct_f1(pct: f32) -> str { "${fmt_f1(pct)}%" }
+pub fn fmt_seconds(v: f32) -> str { "${fmt_f1(v)} s" }
+
+pub fn fmt_clock(total_sec: u64) -> str {
+    let mins = total_sec / 60u64
+    let secs = total_sec % 60u64
+    let mraw = "${mins}"
+    let sraw = "${secs}"
+    let ms = if mraw.len() < 2u64 { "0${mraw}" } else { mraw }
+    let ss = if sraw.len() < 2u64 { "0${sraw}" } else { sraw }
+    "${ms}:${ss}"
+}

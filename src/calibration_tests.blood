@@ -1,0 +1,86 @@
+namespace sreq.calibration
+
+test "parses_umik_90deg_format_and_interpolates" {
+    let sample: str = "\"Sens Factor =-1.771dB, SERNO: 7167223\"\n\"Auto-generated 90-degree calibration file\"\n10.0\t-3.6\n20.0\t-1.0\n100.0\t0.0\n1000.0\t0.5\n10000.0\t1.5\n20000.0\t-2.0\n"
+    let cal: CalibrationFile = match parse(sample, "7167223_90deg.txt") {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    match cal.serial_number {
+        .Some(sn) => assert sn == "7167223"
+        .None => assert false
+    }
+    assert std.f64.abs(cal.sens_factor_db - (-1.771)) < 1e-6
+    assert cal.is_90deg
+    // At 100 Hz mic response is 0.0 dB
+    assert std.f64.abs(cal.correction_db(100.0)) < 1e-6
+    // At 10 Hz mic response is -3.6 dB, so correction adds +3.6 dB
+    assert std.f64.abs(cal.correction_db(10.0) - 3.6) < 1e-6
+    // Midpoint in log space between 100 and 1000 is ~316.23 Hz -> mic response 0.25 dB
+    assert std.f64.abs(cal.mic_response_db(316.227766) - 0.25) < 1e-3
+    // Calling methods must not move `cal`.
+    assert cal.points.len() == 6u64
+    assert cal.display_name == "UMIK-1 #7167223 (90° Room) — 7167223_90deg.txt"
+}
+
+test "parses_on_axis_file_without_serial_number" {
+    let sample: str = "\"Sens Factor =0.000dB\"\n\"Auto-generated calibration file\"\n20.0\t-1.0\n100.0\t0.0\n1000.0\t0.0\n10000.0\t0.5\n20000.0\t1.0\n"
+    let cal: CalibrationFile = match parse(sample, "7012345.txt") {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert cal.serial_number is .None
+    assert !cal.is_90deg
+    assert std.f64.abs(cal.sens_factor_db) < 1e-9
+    assert cal.display_name == "7012345.txt (0° On-Axis)"
+    assert cal.path == "7012345.txt"
+    assert cal.points.len() == 5u64
+}
+
+test "rejects_calibration_with_too_few_points" {
+    let sample: str = "\"Sens Factor =-1.0dB\"\n20.0\t-1.0\n100.0\t0.0\n1000.0\t0.5\n20000.0\t-2.0\n"
+    match parse(sample, "short.txt") {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "Calibration file short.txt has too few frequency points (4)"
+    }
+}
+
+test "clamps_outside_range_and_handles_empty_points" {
+    let sample: str = "10.0\t-3.6\n20.0\t-1.0\n100.0\t0.0\n1000.0\t0.5\n20000.0\t-2.0\n"
+    let cal: CalibrationFile = match parse(sample, "clamp.txt") {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    // Below the lowest frequency: clamp to first point.
+    assert std.f64.abs(cal.mic_response_db(5.0) - (-3.6)) < 1e-12
+    assert std.f64.abs(cal.correction_db(5.0) - 3.6) < 1e-12
+    // Above the highest frequency: clamp to last point.
+    assert std.f64.abs(cal.mic_response_db(30000.0) - (-2.0)) < 1e-12
+    assert std.f64.abs(cal.correction_db(30000.0) - 2.0) < 1e-12
+
+    let empty: CalibrationFile = CalibrationFile {
+        path: "empty.txt"
+        display_name: "empty.txt (0° On-Axis)"
+        serial_number: .None
+        sens_factor_db: 0.0
+        is_90deg: false
+        points: []
+    }
+    assert empty.mic_response_db(1000.0) == 0.0
+    assert empty.correction_db(1000.0) == 0.0
+}
+
+test "log_frequency_interpolation_is_accurate" {
+    let sample: str = "10.0\t-3.6\n100.0\t0.0\n1000.0\t0.5\n10000.0\t1.5\n20000.0\t-2.0\n"
+    let cal: CalibrationFile = match parse(sample, "interp.txt") {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    // Geometric midpoint of 100 Hz (0.0 dB) and 1000 Hz (0.5 dB) is exactly linear in log frequency.
+    assert std.f64.abs(cal.mic_response_db(316.22776601683794) - 0.25) < 1e-9
+    // Arbitrary point between 100 and 1000 Hz: t = ln(200/100) / ln(1000/100).
+    let t: f64 = std.f64.ln(2.0) / std.f64.ln(10.0)
+    assert std.f64.abs(cal.mic_response_db(200.0) - 0.5 * t) < 1e-9
+    // Geometric midpoint of 1000 Hz (0.5 dB) and 10000 Hz (1.5 dB).
+    assert std.f64.abs(cal.mic_response_db(3162.2776601683795) - 1.0) < 1e-9
+}

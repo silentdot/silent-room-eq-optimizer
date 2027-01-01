@@ -1,0 +1,703 @@
+// Port of src/apo.rs to Blood (namespace sreq.apo), cross-platform facade + Windows Equalizer APO.
+namespace sreq.apo
+
+pub const DEFAULT_APO_CONFIG_DIR: str = r"C:\Program Files\EqualizerAPO\config"
+pub const RUNE_EQ_FILENAME: str = "rune_room_eq.txt"
+pub const BACKUP_CONFIG_FILENAME: str = "config.backup.before_rune.txt"
+pub const DEFAULT_EXPORT_DIR: str = "exports"
+
+// ---------------------------------------------------------------------------
+// Small private helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(text)
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch { _ => return .None }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ApoMode {
+    RuneEq
+    PeaceEq
+    Bypass
+    Custom
+    NotInstalled
+}
+
+pub fn ApoMode.label(m: ApoMode) -> str {
+    match m {
+        .RuneEq => "Rune Room EQ Active"
+        .PeaceEq => "Peace EQ Active"
+        .Bypass => "Bypassed (EQ Off)"
+        .Custom => "Custom config.txt"
+        .NotInstalled => "Equalizer APO Not Found"
+    }
+}
+
+pub struct ActiveRuneEqInfo {
+    pub history_id: Option<str>,
+    pub name: str,
+    pub target_curve: Option<sreq.eq.TargetCurve>,
+    pub preamp_db: f64,
+    pub filter_count: u64,
+    pub fingerprint: str,
+    pub metadata: sreq.history.ParsedApoMetadata,
+}
+
+pub struct ApoStatus {
+    pub config_dir: str,
+    pub installed: bool,
+    pub writable: bool,
+    pub mode: ApoMode,
+    pub has_backup: bool,
+    pub has_peace: bool,
+    pub peace_filter_count: u64,
+    pub active_rune_eq: Option<ActiveRuneEqInfo>,
+    pub active_config_preview: str,
+    pub backend_name: str,
+    pub short_name: str,
+    pub external_eq_name: Option<str>,
+}
+
+pub fn ApoStatus.mode_label(s: ApoStatus) -> str {
+    match s.mode {
+        .RuneEq => "Rune Room EQ Active"
+        .PeaceEq => match s.external_eq_name {
+            .Some(name) => {
+                let out = ""
+                out.push(name)
+                out.push(" Active")
+                out
+            },
+            .None => "Peace EQ Active",
+        },
+        .Bypass => "Bypassed (EQ Off)"
+        .Custom => {
+            let out = "Custom "
+            out.push(s.short_name)
+            out.push(" Config")
+            out
+        },
+        .NotInstalled => {
+            let out = ""
+            out.push(s.backend_name)
+            out.push(" Not Found")
+            out
+        },
+    }
+}
+
+pub struct ApoManager {
+    pub config_dir: str,
+}
+
+pub enum EqManager {
+    SoundSource(sreq.soundsource.SoundSourceManager)
+    EqualizerApo(ApoManager)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform facade
+// ---------------------------------------------------------------------------
+
+pub fn EqManager.default() -> EqManager needs { std.sys.Env } {
+    if std.os.target() is .MacOs {
+        .SoundSource(sreq.soundsource.SoundSourceManager.default())
+    } else {
+        .EqualizerApo(ApoManager.default())
+    }
+}
+
+pub fn EqManager.status(m: EqManager) -> ApoStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.status(),
+        .EqualizerApo(apo) => apo.status(),
+    }
+}
+
+pub fn EqManager.apply_rune_eq_with_meta(m: EqManager, solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.apply_rune_eq_with_meta(solution, profile_name, target_name, history_id, name, source_label),
+        .EqualizerApo(apo) => apo.apply_rune_eq_with_meta(solution, profile_name, target_name, history_id, name, source_label),
+    }
+}
+
+pub fn EqManager.set_measurement_flat(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.set_measurement_flat(),
+        .EqualizerApo(apo) => apo.set_measurement_flat(),
+    }
+}
+
+pub fn EqManager.reactivate_rune_eq(m: EqManager) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.reactivate_rune_eq(),
+        .EqualizerApo(apo) => apo.reactivate_rune_eq(),
+    }
+}
+
+pub fn EqManager.set_bypass(m: EqManager, preamp_db: Option<f64>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.set_bypass(preamp_db),
+        .EqualizerApo(apo) => apo.set_bypass(preamp_db),
+    }
+}
+
+pub fn EqManager.restore_previous(m: EqManager) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match m {
+        .SoundSource(ss) => ss.restore_previous(),
+        .EqualizerApo(apo) => apo.restore_previous(),
+    }
+}
+
+pub fn EqManager.backend_name(m: EqManager) -> str {
+    match m {
+        .SoundSource(_) => "SoundSource"
+        .EqualizerApo(_) => "Equalizer APO"
+    }
+}
+
+pub fn EqManager.short_name(m: EqManager) -> str {
+    match m {
+        .SoundSource(_) => "SoundSource"
+        .EqualizerApo(_) => "APO"
+    }
+}
+
+pub fn EqManager.restore_label(m: EqManager) -> str {
+    match m {
+        .SoundSource(_) => "Vorheriges SoundSource-EQ wiederherstellen"
+        .EqualizerApo(_) => "Peace-EQ wiederherstellen"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Equalizer APO manager
+// ---------------------------------------------------------------------------
+
+pub fn ApoManager.default() -> ApoManager {
+    ApoManager { config_dir: DEFAULT_APO_CONFIG_DIR.clone() }
+}
+
+pub fn ApoManager.new(config_dir: str) -> ApoManager {
+    ApoManager { config_dir: config_dir.clone() }
+}
+
+pub fn ApoManager.config_txt_path(m: ApoManager) -> str {
+    path_join(m.config_dir, "config.txt")
+}
+
+pub fn ApoManager.rune_eq_path(m: ApoManager) -> str {
+    path_join(m.config_dir, RUNE_EQ_FILENAME)
+}
+
+pub fn ApoManager.backup_path(m: ApoManager) -> str {
+    path_join(m.config_dir, BACKUP_CONFIG_FILENAME)
+}
+
+pub fn ApoManager.peace_path(m: ApoManager) -> str {
+    path_join(m.config_dir, "peace.txt")
+}
+
+pub fn ApoManager.status(m: ApoManager) -> ApoStatus needs { std.sys.Fs } {
+    let installed: bool = path_is_dir(m.config_dir)
+    if !installed {
+        return ApoStatus {
+            config_dir: m.config_dir.clone(),
+            installed: false,
+            writable: false,
+            mode: ApoMode.NotInstalled,
+            has_backup: false,
+            has_peace: false,
+            peace_filter_count: 0u64,
+            active_rune_eq: .None,
+            active_config_preview: "",
+            backend_name: "Equalizer APO",
+            short_name: "APO",
+            external_eq_name: .None,
+        }
+    }
+
+    let writable: bool = m.check_writable()
+    let active_config: str = try { std.sys.Fs.read_text(m.config_txt_path())? } catch { _ => "".clone() }
+    let lower: str = std.text.ascii_lower_str(active_config)
+
+    let mode: ApoMode = .Custom
+    if lower.contains(std.text.ascii_lower_str(RUNE_EQ_FILENAME)) {
+        mode = .RuneEq
+    } else if lower.contains("peace.txt") {
+        mode = .PeaceEq
+    } else if lower.contains("# bypassed") || config_is_bypass_only(active_config) {
+        mode = .Bypass
+    } else {
+        mode = .Custom
+    }
+
+    let has_peace: bool = path_is_file(m.peace_path())
+    let peace_filter_count: u64 = if has_peace {
+        match read_text_opt(m.peace_path()) {
+            .Some(t) => parse_apo_filters(t).len(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+
+    let active_rune_eq: Option<ActiveRuneEqInfo> = if mode == ApoMode.RuneEq {
+        match read_text_opt(m.rune_eq_path()) {
+            .Some(text) => .Some(build_active_info(text)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    ApoStatus {
+        config_dir: m.config_dir.clone(),
+        installed: true,
+        writable,
+        mode,
+        has_backup: path_is_file(m.backup_path()),
+        has_peace,
+        peace_filter_count,
+        active_rune_eq,
+        active_config_preview: active_config.trim().clone(),
+        backend_name: "Equalizer APO",
+        short_name: "APO",
+        external_eq_name: if mode == ApoMode.PeaceEq { .Some("Peace EQ".clone()) } else { .None },
+    }
+}
+
+priv fn config_is_bypass_only(text: str) -> bool {
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let t: str = line.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_active_info(text: str) -> ActiveRuneEqInfo {
+    let meta: sreq.history.ParsedApoMetadata = sreq.history.parse_apo_metadata(text)
+    let name: str = match meta.name.clone() {
+        .Some(n) => n.clone(),
+        .None => match (meta.target_curve.clone(), meta.source_label.clone()) {
+            (.Some(tc), .Some(src)) => {
+                let out = ""
+                out.push(tc)
+                out.push(" · ")
+                out.push(src)
+                out
+            },
+            (.Some(tc), .None) => tc.clone(),
+            _ => "Silent Room EQ".clone(),
+        },
+    }
+    let target_curve: Option<sreq.eq.TargetCurve> = match meta.target_curve.clone() {
+        .Some(tc) => sreq.history.parse_target_curve_label(tc),
+        .None => .None,
+    }
+    ActiveRuneEqInfo {
+        history_id: meta.history_id.clone(),
+        name,
+        target_curve,
+        preamp_db: meta.preamp_db,
+        filter_count: meta.filters.len(),
+        fingerprint: meta.fingerprint.clone(),
+        metadata: meta,
+    }
+}
+
+priv fn ApoManager.check_writable(m: ApoManager) -> bool needs { std.sys.Fs } {
+    let probe: str = path_join(m.config_dir, ".rune_write_probe.tmp")
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(probe, "ok")
+    match res {
+        .Ok(_) => {
+            let _ = try { std.sys.Fs.remove(probe)?; true } catch { _ => false }
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn ApoManager.ensure_backup(m: ApoManager) -> Result<(), str> needs { std.sys.Fs } {
+    let backup: str = m.backup_path()
+    if !path_exists(backup) && path_is_file(m.config_txt_path()) {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(m.config_txt_path(), backup)
+        match res {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Failed to back up config.txt: ${e}"),
+        }
+    }
+    .Ok(())
+}
+
+pub fn ApoManager.format_apo_config(solution: sreq.eq.EqSolution, profile_name: str, target_name: str) -> str {
+    ApoManager.format_apo_config_with_meta(solution, profile_name, target_name, .None, .None, .None)
+}
+
+pub fn ApoManager.format_apo_config_with_meta(solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> str {
+    let out: str = ""
+    out.push("# Generated by Silent Room EQ Optimizer (Rune)\n")
+    match history_id {
+        .Some(hid) => {
+            out.push("# History ID:     ${hid}\n")
+        },
+        .None => {}
+    }
+    match name {
+        .Some(n) => {
+            out.push("# Name:           ${n}\n")
+        },
+        .None => {}
+    }
+    match source_label {
+        .Some(src) => {
+            out.push("# Source Mode:    ${src}\n")
+        },
+        .None => {}
+    }
+    out.push("# Device Profile: ${profile_name}\n")
+    out.push("# Target Curve:   ${target_name}\n")
+    out.push("# RMS Error:      ")
+    out.push_f64_ties_even(solution.before_rms_db, 2u8)
+    out.push(" dB -> ")
+    out.push_f64_ties_even(solution.after_rms_db, 2u8)
+    out.push(" dB\n")
+    out.push("Device: all\n")
+    out.push("Channel: all\n")
+    out.push("Preamp: ")
+    out.push_f64_ties_even(solution.preamp_db, 1u8)
+    out.push(" dB\n")
+
+    let count: u64 = solution.filters.len()
+    for i in 0u64..count {
+        let f = solution.filters[i]
+        out.push("Filter ")
+        out.push_u64(i + 1u64)
+        out.push(": ")
+        if f.enabled {
+            out.push("ON")
+        } else {
+            out.push("OFF")
+        }
+        out.push(" ")
+        out.push(f.filter_type.apo_code())
+        out.push(" Fc ")
+        out.push_f64_ties_even(f.freq_hz, 1u8)
+        out.push(" Hz Gain ")
+        out.push_f64_ties_even(f.gain_db, 1u8)
+        out.push(" dB Q ")
+        out.push_f64_ties_even(f.q, 2u8)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn ApoManager.apply_rune_eq(m: ApoManager, solution: sreq.eq.EqSolution, profile_name: str, target_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    m.apply_rune_eq_with_meta(solution, profile_name, target_name, .None, .None, .None)
+}
+
+pub fn ApoManager.apply_rune_eq_with_meta(m: ApoManager, solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let eq_text: str = ApoManager.format_apo_config_with_meta(solution, profile_name, target_name, history_id, name, source_label)
+    let filter_count: u64 = solution.filters.len()
+    let label: str = match name {
+        .Some(n) => n.clone(),
+        .None => target_name.clone(),
+    }
+    m.apply_raw_rune_eq(eq_text, filter_count, label)
+}
+
+priv fn ApoManager.apply_raw_rune_eq(m: ApoManager, eq_text: str, filter_count: u64, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !path_is_dir(m.config_dir) {
+        return .Err("Equalizer APO config folder not found: ${m.config_dir}")
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+
+    let rune_path: str = m.rune_eq_path()
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(rune_path, eq_text)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to write ${rune_path}: ${e}"),
+    }
+
+    let root_cfg: str = "Include: "
+    root_cfg.push(RUNE_EQ_FILENAME)
+    root_cfg.push("\n")
+    let res_cfg: Result<(), std.sys.IoError> = try std.sys.write_text(m.config_txt_path(), root_cfg)
+    match res_cfg {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to update config.txt: ${e}"),
+    }
+
+    let msg: str = "Aktiviert: "
+    msg.push(label)
+    msg.push(" (")
+    msg.push_u64(filter_count)
+    msg.push(" Filter in Equalizer APO)")
+    .Ok(msg)
+}
+
+pub fn ApoManager.set_measurement_flat(m: ApoManager) -> Result<str, str> needs { std.sys.Fs } {
+    if !path_is_dir(m.config_dir) {
+        return .Err("Equalizer APO config folder not found".clone())
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let body: str = "# Bypassed (Temporary Flat 0 dB EQ for clean measurement) by Silent Room EQ Optimizer\nDevice: all\nChannel: all\nPreamp: 0.0 dB\n"
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(m.config_txt_path(), body)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to write temporary flat config.txt: ${e}"),
+    }
+    .Ok("Equalizer APO temporär auf Flat (0 dB) gesetzt für saubere Rohmessung…".clone())
+}
+
+pub fn ApoManager.reactivate_rune_eq(m: ApoManager) -> Result<(), str> needs { std.sys.Fs } {
+    if !path_is_file(m.rune_eq_path()) {
+        return .Ok(())
+    }
+    let root_cfg: str = "Include: "
+    root_cfg.push(RUNE_EQ_FILENAME)
+    root_cfg.push("\n")
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(m.config_txt_path(), root_cfg)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to restore config.txt: ${e}"),
+    }
+    .Ok(())
+}
+
+pub fn ApoManager.set_bypass(m: ApoManager, preamp_db: Option<f64>) -> Result<str, str> needs { std.sys.Fs } {
+    if !path_is_dir(m.config_dir) {
+        return .Err("Equalizer APO config folder not found".clone())
+    }
+    match m.ensure_backup() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let body: str = ""
+    let msg: str = ""
+    match preamp_db {
+        .Some(db) if db < -0.05 => {
+            body = "# Bypassed (Auto-Gain Loudness Matched) by Silent Room EQ Optimizer\nDevice: all\nChannel: all\nPreamp: "
+            body.push_f64_ties_even(db, 1u8)
+            body.push(" dB\n")
+            msg = "Bypassed (Auto-Gain matched at "
+            msg.push_f64_ties_even(db, 1u8)
+            msg.push(" dB)")
+        },
+        _ => {
+            body = "# Bypassed by Silent Room EQ Optimizer (for A/B test or raw measurement)\n"
+            msg = "Equalizer APO bypassed (all filters off, 0.0 dB)"
+        },
+    }
+    let res: Result<(), std.sys.IoError> = try std.sys.write_text(m.config_txt_path(), body)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Failed to write bypass config.txt: ${e}"),
+    }
+    .Ok(msg)
+}
+
+pub fn ApoManager.restore_previous(m: ApoManager) -> Result<str, str> needs { std.sys.Fs } {
+    if !path_is_dir(m.config_dir) {
+        return .Err("Equalizer APO config folder not found".clone())
+    }
+    let backup: str = m.backup_path()
+    if path_is_file(backup) {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(backup, m.config_txt_path())
+        match res {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Failed to restore backup: ${e}"),
+        }
+        return .Ok("Restored original config.txt (Peace EQ)".clone())
+    }
+    if path_is_file(m.peace_path()) {
+        let res: Result<(), std.sys.IoError> = try std.sys.write_text(m.config_txt_path(), "Include: peace.txt\n")
+        match res {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Failed to restore peace.txt include: ${e}"),
+        }
+        return .Ok("Restored Include: peace.txt".clone())
+    }
+    .Err("No backup or peace.txt found to restore".clone())
+}
+
+pub fn ApoManager.load_filters_from(m: ApoManager, path: str) -> Result<Vec<sreq.eq.BiquadFilter>, str> needs { std.sys.Fs } {
+    let read_res = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match read_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err("Failed to read ${path}: ${e}"),
+    }
+    let utf8_res = try std.text.from_utf8(bytes)
+    let text: str = match utf8_res {
+        .Ok(t) => t,
+        .Err(_) => return .Err("Failed to read ${path}: stream did not contain valid UTF-8".clone()),
+    }
+    .Ok(parse_apo_filters(text))
+}
+
+// ---------------------------------------------------------------------------
+// APO filter parser (shared by APO + history)
+// ---------------------------------------------------------------------------
+
+pub fn parse_apo_filters(text: str) -> Vec<sreq.eq.BiquadFilter> {
+    let filters: Vec<sreq.eq.BiquadFilter> = Vec.new()
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if !(trimmed.len >= 6u64 && std.text.eq_ignore_ascii_case(trimmed[0..6u64], "filter")) {
+            continue
+        }
+        let tokens: Vec<str> = std.text.split_whitespace(trimmed)
+        let enabled: bool = false
+        let is_lsc: bool = false
+        let is_hsc: bool = false
+        for t in tokens {
+            if std.text.eq_ignore_ascii_case(t, "ON") {
+                enabled = true
+            }
+            if std.text.eq_ignore_ascii_case(t, "LSC") {
+                is_lsc = true
+            }
+            if std.text.eq_ignore_ascii_case(t, "HSC") {
+                is_hsc = true
+            }
+        }
+        let filter_type: sreq.eq.FilterType = if is_lsc {
+            sreq.eq.FilterType.LowShelf
+        } else if is_hsc {
+            sreq.eq.FilterType.HighShelf
+        } else {
+            sreq.eq.FilterType.Peaking
+        }
+
+        let fc: Option<f64> = .None
+        let gain: Option<f64> = .None
+        let q: Option<f64> = .None
+        if tokens.len() >= 2u64 {
+            for i in 0u64..(tokens.len() - 1u64) {
+                let w0: str = tokens[i]
+                let w1: str = tokens[i + 1u64]
+                if std.text.eq_ignore_ascii_case(w0, "Fc") {
+                    fc = parse_f64_opt(w1)
+                } else if std.text.eq_ignore_ascii_case(w0, "Gain") {
+                    gain = parse_f64_opt(w1)
+                } else if std.text.eq_ignore_ascii_case(w0, "Q") {
+                    q = parse_f64_opt(w1)
+                }
+            }
+        }
+        match (fc, gain, q) {
+            (.Some(freq_hz), .Some(gain_db), .Some(q_val)) => {
+                filters.push(sreq.eq.BiquadFilter { enabled, filter_type, freq_hz, gain_db, q: q_val })
+            },
+            _ => {}
+        }
+    }
+    filters
+}
+
+// ---------------------------------------------------------------------------
+// Export file saving (exports/)
+// ---------------------------------------------------------------------------
+
+/// Writes `content` to `<dir>/<file_name>` (creating `<dir>` if needed) and returns the file path.
+pub fn write_export_file(dir: str, file_name: str, content: str) -> Result<str, str> needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Export-Ordner ${dir} konnte nicht erstellt werden: ${e}"),
+    }
+    let path: str = path_join(dir, file_name)
+    let wres: Result<(), std.sys.IoError> = try std.sys.write_text(path, content)
+    match wres {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Export-Datei konnte nicht geschrieben werden: ${e}"),
+    }
+    .Ok(path)
+}
+
+/// Saves a generated APO config as `exports/room_eq_<unix_secs>[_N].txt` and returns its path.
+pub fn save_export_config(content: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    save_export_config_in(DEFAULT_EXPORT_DIR, content)
+}
+
+/// Like [[save_export_config]] but into an explicit directory.
+pub fn save_export_config_in(dir: str, content: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Export-Ordner ${dir} konnte nicht erstellt werden: ${e}"),
+    }
+    let ns: i64 = std.time.wall_ns()
+    let ts: u64 = if ns <= 0i64 { 0u64 } else { (ns / 1000000000i64).to_u64() }
+    let base_name: str = "room_eq_"
+    base_name.push_u64(ts)
+    base_name.push(".txt")
+    let base_path: str = path_join(dir, base_name)
+    let path: str = if !path_exists(base_path) {
+        base_path
+    } else {
+        let found: str = base_path.clone()
+        for suffix in 2u64..1000u64 {
+            let name: str = "room_eq_"
+            name.push_u64(ts)
+            name.push("_")
+            name.push_u64(suffix)
+            name.push(".txt")
+            let candidate: str = path_join(dir, name)
+            if !path_exists(candidate) {
+                found = candidate
+                break
+            }
+        }
+        found
+    }
+    let wres: Result<(), std.sys.IoError> = try std.sys.write_text(path, content)
+    match wres {
+        .Ok(_) => {}
+        .Err(e) => return .Err("Export-Datei konnte nicht geschrieben werden: ${e}"),
+    }
+    .Ok(path)
+}
+
+/// Formats an APO config with metadata and saves it under `exports/`.
+pub fn export_apo_config(solution: sreq.eq.EqSolution, profile_name: str, target_name: str, history_id: Option<str>, name: Option<str>, source_label: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let text: str = ApoManager.format_apo_config_with_meta(solution, profile_name, target_name, history_id, name, source_label)
+    save_export_config(text)
+}

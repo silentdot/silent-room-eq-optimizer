@@ -1,0 +1,748 @@
+/// Unit tests ported from `src/eq.rs` (Rust) — Blood v0.0.30.
+namespace sreq.eq
+
+priv fn load_csv_freq_response(path: str) -> Option<sreq.dsp.FrequencyResponse> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return .None
+    }
+    let cols = lines[0].split(",")
+    let val_col: u64 = 1
+    let raw_col: u64 = 1
+    let found_raw = false
+    for ci in 0..cols.len() {
+        if cols[ci].trim() == "raw_db" {
+            raw_col = ci
+            found_raw = true
+            break
+        }
+    }
+    if found_raw {
+        val_col = raw_col
+    } else {
+        let measured_col: u64 = 1
+        let found_meas = false
+        for ci in 0..cols.len() {
+            if cols[ci].trim() == "measured_db" {
+                measured_col = ci
+                found_meas = true
+                break
+            }
+        }
+        if found_meas {
+            val_col = measured_col
+        } else {
+            val_col = 1
+        }
+    }
+
+    let freqs: Vec<f64> = []
+    let spl_db: Vec<f64> = []
+    for li in 1..lines.len() {
+        let parts = lines[li].split(",")
+        if parts.len() > val_col {
+            let opt_f: Option<f64> = try {
+                .Some(std.num.parse_f64(parts[0].trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if opt_f is .Some(fv) {
+                let opt_m: Option<f64> = try {
+                    .Some(std.num.parse_f64(parts[val_col].trim())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if opt_m is .Some(mv) {
+                    freqs.push(fv)
+                    spl_db.push(mv)
+                }
+            }
+        }
+    }
+    if freqs.len() >= 20 {
+        .Some(sreq.dsp.FrequencyResponse {
+            freqs,
+            spl_db,
+            label: "Real Room (last_measurement.csv)",
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn real_or_sim(opt: Option<sreq.dsp.FrequencyResponse>) -> sreq.dsp.FrequencyResponse {
+    let .Some(r) = opt else { return sreq.dsp.simulate_room_measurement(.None).raw_response }
+    r.clone()
+}
+
+priv fn make_archetype(
+    label: str,
+    modes: [(f64, f64, f64)],
+    tilt_slope: f64,
+) -> sreq.dsp.FrequencyResponse {
+    let freqs = sreq.dsp.FrequencyResponse.log_grid()
+    let spl_db: Vec<f64> = Vec.with_capacity(freqs.len())
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        let db = 75.0 + tilt_slope * (f / 1000.0).log10()
+        for mi in 0..modes.len() {
+            let fc = modes[mi].0
+            let gain = modes[mi].1
+            let q = modes[mi].2
+            let r = f / fc
+            let bw = r - 1.0 / r
+            let qbw = q * bw
+            db += gain / (1.0 + qbw * qbw)
+        }
+        spl_db.push(db)
+    }
+    sreq.dsp.FrequencyResponse {
+        freqs,
+        spl_db,
+        label: label.clone(),
+    }
+}
+
+priv fn band_rms_and_max(
+    freqs: [f64],
+    pred: [f64],
+    target: [f64],
+    f_lo: f64,
+    f_hi: f64,
+) -> (f64, f64) {
+    let sq = 0.0f64
+    let max_abs = 0.0f64
+    let cnt: u64 = 0
+    let m = std.num.min(freqs.len(), std.num.min(pred.len(), target.len()))
+    for i in 0..m {
+        let f = freqs[i]
+        if f >= f_lo && f <= f_hi {
+            let d = pred[i] - target[i]
+            sq += d * d
+            max_abs = max_abs.max(d.abs())
+            cnt += 1
+        }
+    }
+    let rms = if cnt > 0 {
+        (sq / cnt.to_f64()).sqrt()
+    } else {
+        0.0
+    }
+    (rms, max_abs)
+}
+
+priv fn freq_dep_max_q(freq_hz: f64) -> f64 {
+    if freq_hz <= 350.0 {
+        10.0
+    } else if freq_hz >= 500.0 {
+        3.5
+    } else {
+        let t = (freq_hz.ln() - (350.0f64).ln()) / ((500.0f64).ln() - (350.0f64).ln())
+        10.0 + t * (3.5 - 10.0)
+    }
+}
+
+priv fn apply_freq_dep_q_cap(filters: [BiquadFilter]) -> Vec<BiquadFilter> {
+    let out: Vec<BiquadFilter> = Vec.with_capacity(filters.len())
+    for i in 0..filters.len() {
+        let f = filters[i]
+        let c = f
+        if c.filter_type == FilterType.Peaking {
+            c.q = c.q.min(freq_dep_max_q(c.freq_hz))
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn shift_comb_response(
+    base: sreq.dsp.FrequencyResponse,
+    shift_cm: f64,
+) -> sreq.dsp.FrequencyResponse {
+    // Above ~400 Hz, moving the head by ±15 cm shifts desk/wall comb-filter paths
+    let delay_s = shift_cm / 34_300.0
+    let freqs = base.freqs.clone()
+    let spl_db: Vec<f64> = Vec.with_capacity(freqs.len())
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        let db = base.spl_db[i]
+        if f < 400.0 {
+            spl_db.push(db)
+        } else {
+            let blend = ((f - 400.0) / 800.0).clamp(0.0, 1.0)
+            let comb_delta = 3.2 * blend * (2.0 * std.f64.PI * f * delay_s).sin()
+            spl_db.push(db + comb_delta)
+        }
+    }
+    sreq.dsp.FrequencyResponse {
+        freqs,
+        spl_db,
+        label: "Shift",
+    }
+}
+
+test "optimizer_significantly_reduces_room_mode_error" {
+    let meas = sreq.dsp.simulate_room_measurement(.None)
+    let smoothed = meas.raw_response.smoothed(sreq.dsp.SmoothingMode.Var)
+    let profile = DeviceProfile.equalizer_apo_default()
+    let sol = optimize_eq(smoothed, TargetCurve.HarmanRoom, profile, 48_000.0)
+
+    assert !sol.filters.is_empty()
+    assert sol.filters.len() <= profile.max_bands
+    assert sol.after_rms_db < sol.before_rms_db * 0.55
+    assert sol.preamp_db <= -0.5
+}
+
+test "auto_gain_match_handles_flat_and_room_cut_eq" {
+    let freqs = sreq.dsp.FrequencyResponse.log_grid()
+    let flat_eq = Vec.filled<f64>(freqs.len(), 0.0)
+    let flat_match = compute_auto_gain_match(freqs, flat_eq, -0.5)
+    assert (flat_match.matched_bypass_preamp_db - (-0.5)).abs() < 1e-6
+
+    let cut_eq: Vec<f64> = Vec.with_capacity(freqs.len())
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        if f < 300.0 {
+            cut_eq.push(-4.0)
+        } else {
+            cut_eq.push(-1.0)
+        }
+    }
+    let preamp_db = -0.5
+    let cut_match = compute_auto_gain_match(freqs, cut_eq, preamp_db)
+    assert cut_match.matched_bypass_preamp_db < preamp_db
+}
+
+test "benchmark_optimizer_three_rooms" {
+    let profile = DeviceProfile.equalizer_apo_default()
+    profile.max_bands = 12
+    profile.max_freq_hz = 500.0
+
+    let modes1: [(f64, f64, f64); 4] = [
+        (42.0, 7.5, 6.0),
+        (85.0, 10.0, 4.5),
+        (160.0, -5.0, 5.0),
+        (240.0, 5.5, 5.0),
+    ]
+    let resp1 = make_archetype("Nearfield Desk", modes1, -0.6)
+    let sol1 = optimize_eq(resp1, TargetCurve.HarmanRoom, profile, 48_000.0)
+    assert sol1.filters.len() <= profile.max_bands
+    assert sol1.after_rms_db < sol1.before_rms_db * 0.6
+
+    let modes2: [(f64, f64, f64); 5] = [
+        (32.0, 12.0, 7.0),
+        (48.0, 9.5, 7.5),
+        (76.0, 11.0, 4.0),
+        (112.0, -7.5, 6.0),
+        (145.0, 7.0, 7.0),
+    ]
+    let resp2 = make_archetype("Boomy Bass Room", modes2, -0.8)
+    let sol2 = optimize_eq(resp2, TargetCurve.HarmanRoom, profile, 48_000.0)
+    assert sol2.filters.len() <= profile.max_bands
+    assert sol2.after_rms_db < sol2.before_rms_db * 0.6
+
+    let modes3: [(f64, f64, f64); 5] = [
+        (55.0, 5.0, 5.5),
+        (120.0, 4.0, 4.5),
+        (380.0, -4.0, 4.0),
+        (2400.0, 5.5, 3.0),
+        (5200.0, 4.0, 3.5),
+    ]
+    let resp3 = make_archetype("Bright Room", modes3, 0.8)
+    let sol3 = optimize_eq(resp3, TargetCurve.HarmanRoom, profile, 48_000.0)
+    assert sol3.filters.len() <= profile.max_bands
+    assert sol3.after_rms_db < sol3.before_rms_db * 0.6
+}
+
+test "optimizer_handles_real_sub_bass_rolloff_in_full_range" {
+    let freqs = sreq.dsp.FrequencyResponse.log_grid()
+    let modes: [(f64, f64, f64); 5] = [
+        (52.0, -7.0, 3.0),
+        (89.0, 6.5, 5.0),
+        (143.0, 8.0, 5.5),
+        (280.0, 6.0, 4.5),
+        (1450.0, -4.0, 3.5),
+    ]
+    let spl_db: Vec<f64> = Vec.with_capacity(freqs.len())
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        let sub = if f < 38.0 {
+            let t = ((38.0f64).ln() - f.ln()) / ((38.0f64).ln() - (20.0f64).ln())
+            -32.0 * t.pow(1.3)
+        } else {
+            0.0
+        }
+        let treble = if f > 2500.0 {
+            -3.2
+                * ((f / 2500.0).log2() / (12_000.0f64 / 2500.0).log2())
+                    .clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+        let db = 75.5 + sub + treble
+        for mi in 0..5 {
+            let fc = modes[mi].0
+            let g = modes[mi].1
+            let q = modes[mi].2
+            let r = f / fc
+            let bw = r - 1.0 / r
+            let qbw = q * bw
+            db += g / (1.0 + qbw * qbw)
+        }
+        spl_db.push(db)
+    }
+    let resp = sreq.dsp.FrequencyResponse {
+        freqs,
+        spl_db,
+        label: "Real-Shape Roll-off",
+    }
+    let profile = DeviceProfile.equalizer_apo_default()
+    profile.max_freq_hz = 18_000.0
+    let sol = optimize_eq(resp, TargetCurve.HarmanRoom, profile, 48_000.0)
+    assert sol.effective_min_freq_hz >= 30.0
+    assert sol.filters.len() >= 5
+    let all_above_rolloff = true
+    for i in 0..sol.filters.len() {
+        if sol.filters[i].freq_hz < 30.0 {
+            all_above_rolloff = false
+        }
+    }
+    assert all_above_rolloff
+    assert sol.after_rms_db <= sol.before_rms_db * 0.60
+}
+
+test "shelf_filters_hit_dc_and_nyquist_targets" {
+    let sr = 48_000.0
+    let ls = BiquadFilter {
+        enabled: true,
+        filter_type: FilterType.LowShelf,
+        freq_hz: 200.0,
+        gain_db: 6.0,
+        q: 0.7071,
+    }
+    let ls_low = biquad_magnitude_db(ls, 20.0, sr)
+    let ls_high = biquad_magnitude_db(ls, 12_000.0, sr)
+    assert (ls_low - 6.0).abs() < 0.25
+    assert ls_high.abs() < 0.25
+
+    let hs = BiquadFilter {
+        enabled: true,
+        filter_type: FilterType.HighShelf,
+        freq_hz: 3000.0,
+        gain_db: -5.0,
+        q: 0.7071,
+    }
+    let hs_low = biquad_magnitude_db(hs, 30.0, sr)
+    let hs_high = biquad_magnitude_db(hs, 18_000.0, sr)
+    assert hs_low.abs() < 0.25
+    assert (hs_high - (-5.0)).abs() < 0.4
+}
+
+test "verify_real_room_and_high_end_improvement" {
+    let resp_opt = provide { std.sys.SystemFs, std.sys.FsSys } {
+        load_csv_freq_response("recordings/last_measurement.csv")
+    }
+    let resp = real_or_sim(resp_opt)
+
+    let old_profile = DeviceProfile {
+        id: "legacy-pk-12",
+        name: "Legacy PK-Only 12",
+        format: ExportFormat.EqualizerApo,
+        max_bands: 12,
+        min_freq_hz: 24.0,
+        max_freq_hz: 18_000.0,
+        max_boost_db: 3.0,
+        max_cut_db: -15.0,
+        min_q: 0.7,
+        max_q: 12.0,
+    }
+    let new_profile = DeviceProfile.equalizer_apo_default()
+
+    let old_sol = optimize_eq(resp, TargetCurve.HarmanRoom, old_profile, 48_000.0)
+    let new_sol = optimize_eq(resp, TargetCurve.HarmanRoom, new_profile, 48_000.0)
+
+    let f_low = new_sol.effective_min_freq_hz
+    let base_full_pair = band_rms_and_max(
+        resp.freqs,
+        resp.spl_db,
+        new_sol.target_curve_db,
+        f_low,
+        18_000.0,
+    )
+    let base_full = base_full_pair.0
+    let base_bass_pair = band_rms_and_max(
+        resp.freqs,
+        resp.spl_db,
+        new_sol.target_curve_db,
+        f_low,
+        500.0,
+    )
+    let base_bass = base_bass_pair.0
+    let base_hf_pair = band_rms_and_max(
+        resp.freqs,
+        resp.spl_db,
+        new_sol.target_curve_db,
+        2_000.0,
+        18_000.0,
+    )
+    let base_hf = base_hf_pair.0
+    let base_hf_max = base_hf_pair.1
+
+    let old_full = band_rms_and_max(
+        resp.freqs,
+        old_sol.predicted_db,
+        new_sol.target_curve_db,
+        f_low,
+        18_000.0,
+    ).0
+    let old_bass = band_rms_and_max(
+        resp.freqs,
+        old_sol.predicted_db,
+        new_sol.target_curve_db,
+        f_low,
+        500.0,
+    ).0
+    let old_hf_pair = band_rms_and_max(
+        resp.freqs,
+        old_sol.predicted_db,
+        new_sol.target_curve_db,
+        2_000.0,
+        18_000.0,
+    )
+    let old_hf = old_hf_pair.0
+    let old_hf_max = old_hf_pair.1
+
+    let new_full = band_rms_and_max(
+        resp.freqs,
+        new_sol.predicted_db,
+        new_sol.target_curve_db,
+        f_low,
+        18_000.0,
+    ).0
+    let new_bass = band_rms_and_max(
+        resp.freqs,
+        new_sol.predicted_db,
+        new_sol.target_curve_db,
+        f_low,
+        500.0,
+    ).0
+    let new_hf_pair = band_rms_and_max(
+        resp.freqs,
+        new_sol.predicted_db,
+        new_sol.target_curve_db,
+        2_000.0,
+        18_000.0,
+    )
+    let new_hf = new_hf_pair.0
+    let new_hf_max = new_hf_pair.1
+
+    assert base_bass.is_finite() && base_hf.is_finite() && base_hf_max.is_finite()
+    assert old_bass.is_finite() && old_hf.is_finite() && old_hf_max.is_finite()
+    assert new_bass.is_finite() && new_hf.is_finite() && new_hf_max.is_finite()
+
+    assert new_full <= old_full + 0.05
+    assert new_hf <= old_hf + 0.05
+    assert new_full < base_full * 0.60
+}
+
+test "benchmark_parameter_grid_and_spatial_robustness" {
+    let boosts: [f64; 5] = [0.0, 2.0, 3.0, 4.5, 6.0]
+    let resp_opt = provide { std.sys.SystemFs, std.sys.FsSys } {
+        load_csv_freq_response("recordings/last_measurement.csv")
+    }
+    let real_resp = real_or_sim(resp_opt)
+    let shifts: [f64; 5] = [-15.0, -7.5, 0.0, 7.5, 15.0]
+
+    for bi in 0..boosts.len() {
+        let max_boost = boosts[bi]
+        let profile = DeviceProfile.equalizer_apo_default()
+        profile.max_boost_db = max_boost
+        profile.max_q = 12.0
+
+        let sol = optimize_eq(real_resp, TargetCurve.HarmanRoom, profile, 48_000.0)
+        assert sol.filters.len() <= profile.max_bands
+        assert sol.preamp_db <= -0.5
+        let f_low = sol.effective_min_freq_hz
+
+        // 1. Flat Q (max_q = 12.0 everywhere)
+        let full_flat = band_rms_and_max(
+            real_resp.freqs,
+            sol.predicted_db,
+            sol.target_curve_db,
+            f_low,
+            18_000.0,
+        ).0
+        let bass_flat = band_rms_and_max(
+            real_resp.freqs,
+            sol.predicted_db,
+            sol.target_curve_db,
+            f_low,
+            500.0,
+        ).0
+        let hf_flat = band_rms_and_max(
+            real_resp.freqs,
+            sol.predicted_db,
+            sol.target_curve_db,
+            2_000.0,
+            18_000.0,
+        ).0
+        assert full_flat.is_finite() && bass_flat.is_finite() && hf_flat.is_finite()
+
+        // 2. Frequency-Dependent Q
+        let capped_filters = apply_freq_dep_q_cap(sol.filters)
+        let capped_eq = evaluate_filter_bank(capped_filters, real_resp.freqs, 48_000.0)
+        let capped_pred: Vec<f64> = Vec.with_capacity(real_resp.spl_db.len())
+        for i in 0..real_resp.spl_db.len() {
+            capped_pred.push(real_resp.spl_db[i] + capped_eq[i])
+        }
+        let capped_max_boost = 0.0f64
+        for i in 0..capped_eq.len() {
+            capped_max_boost = capped_max_boost.max(capped_eq[i])
+        }
+        let capped_preamp = if capped_max_boost > 0.05 {
+            -(((capped_max_boost + 0.5) * 10.0).ceil() / 10.0)
+        } else {
+            -0.5
+        }
+        let full_fq = band_rms_and_max(
+            real_resp.freqs,
+            capped_pred,
+            sol.target_curve_db,
+            f_low,
+            18_000.0,
+        ).0
+        let bass_fq = band_rms_and_max(
+            real_resp.freqs,
+            capped_pred,
+            sol.target_curve_db,
+            f_low,
+            500.0,
+        ).0
+        let hf_fq = band_rms_and_max(
+            real_resp.freqs,
+            capped_pred,
+            sol.target_curve_db,
+            2_000.0,
+            18_000.0,
+        ).0
+        assert full_fq.is_finite() && bass_fq.is_finite() && hf_fq.is_finite()
+        assert capped_preamp <= -0.5
+    }
+
+    // Spatial Head-Movement Robustness (±15 cm across 5 positions)
+    let modes_boomy: [(f64, f64, f64); 7] = [
+        (32.0, 12.0, 7.0),
+        (48.0, 9.5, 7.5),
+        (76.0, 11.0, 4.0),
+        (112.0, -7.5, 6.0),
+        (145.0, 7.0, 7.0),
+        (920.0, 4.0, 7.0),
+        (2400.0, -5.0, 8.0),
+    ]
+    let modes_bright: [(f64, f64, f64); 5] = [
+        (55.0, 5.0, 5.5),
+        (120.0, 4.0, 4.5),
+        (380.0, -4.0, 4.0),
+        (1800.0, 5.5, 8.5),
+        (5200.0, 4.0, 6.0),
+    ]
+    let sim_rooms: [sreq.dsp.FrequencyResponse; 3] = [
+        sreq.dsp.simulate_room_measurement(.None).raw_response,
+        make_archetype("Boomy", modes_boomy, -0.8),
+        make_archetype("Bright", modes_bright, 0.8),
+    ]
+    let spatial_boosts: [f64; 3] = [0.0, 3.0, 6.0]
+    for ri in 0..sim_rooms.len() {
+        let base = sim_rooms[ri]
+        let shifted_positions: Vec<sreq.dsp.FrequencyResponse> = Vec.with_capacity(shifts.len())
+        for si in 0..shifts.len() {
+            shifted_positions.push(shift_comb_response(base, shifts[si]))
+        }
+        for mb in 0..spatial_boosts.len() {
+            let max_boost = spatial_boosts[mb]
+            let profile = DeviceProfile.equalizer_apo_default()
+            profile.max_boost_db = max_boost
+            profile.max_q = 12.0
+
+            // Optimize at center position (0 cm)
+            let sol = optimize_eq(base, TargetCurve.HarmanRoom, profile, 48_000.0)
+            let f_low = sol.effective_min_freq_hz
+
+            let policy_filters: [Vec<BiquadFilter>; 2] = [
+                sol.filters.clone(),
+                apply_freq_dep_q_cap(sol.filters),
+            ]
+            for pi in 0..2 {
+                let flts = policy_filters[pi]
+                let eq_curve = evaluate_filter_bank(flts, base.freqs, 48_000.0)
+                let max_b = 0.0f64
+                for i in 0..eq_curve.len() {
+                    max_b = max_b.max(eq_curve[i])
+                }
+                let preamp = if max_b > 0.05 {
+                    -(((max_b + 0.5) * 10.0).ceil() / 10.0)
+                } else {
+                    -0.5
+                }
+
+                let on_pred: Vec<f64> = Vec.with_capacity(base.spl_db.len())
+                for i in 0..base.spl_db.len() {
+                    on_pred.push(base.spl_db[i] + eq_curve[i])
+                }
+                let on_rms = band_rms_and_max(
+                    base.freqs,
+                    on_pred,
+                    sol.target_curve_db,
+                    f_low,
+                    18_000.0,
+                ).0
+
+                let off_sum = 0.0f64
+                for si in 0..shifted_positions.len() {
+                    let sh = shifted_positions[si]
+                    let sp: Vec<f64> = Vec.with_capacity(sh.spl_db.len())
+                    for i in 0..sh.spl_db.len() {
+                        sp.push(sh.spl_db[i] + eq_curve[i])
+                    }
+                    let r = band_rms_and_max(sh.freqs, sp, sol.target_curve_db, f_low, 18_000.0).0
+                    off_sum += r
+                }
+                let off_rms = off_sum / shifted_positions.len().to_f64()
+                assert preamp <= -0.5
+                assert on_rms.is_finite() && off_rms.is_finite()
+            }
+        }
+    }
+}
+
+test "benchmark_all_settings_matrix" {
+    let resp_opt = provide { std.sys.SystemFs, std.sys.FsSys } {
+        load_csv_freq_response("recordings/last_measurement.csv")
+    }
+    let real_resp = real_or_sim(resp_opt)
+    let eval_ref = real_resp.smoothed(sreq.dsp.SmoothingMode.Oct1_12)
+    let base_profile = DeviceProfile.equalizer_apo_default()
+    let ref_sol = optimize_eq(eval_ref, TargetCurve.HarmanRoom, base_profile, 48_000.0)
+    let f_low = ref_sol.effective_min_freq_hz
+
+    // 1. SmoothingMode sweep (optimize on smoothed, evaluate against high-res 1/12 Oct)
+    let modes = sreq.dsp.SmoothingMode.ALL
+    for mi in 0..5 {
+        let mode = modes[mi]
+        let opt_in = real_resp.smoothed(mode)
+        let sol = optimize_eq(opt_in, TargetCurve.HarmanRoom, base_profile, 48_000.0)
+        assert sol.filters.len() <= base_profile.max_bands
+        let eq_curve = evaluate_filter_bank(sol.filters, eval_ref.freqs, 48_000.0)
+        let eval_pred: Vec<f64> = Vec.with_capacity(eval_ref.spl_db.len())
+        for i in 0..eval_ref.spl_db.len() {
+            eval_pred.push(eval_ref.spl_db[i] + eq_curve[i])
+        }
+        let full_rms = band_rms_and_max(eval_ref.freqs, eval_pred, sol.target_curve_db, f_low, 18_000.0).0
+        let bass_rms = band_rms_and_max(eval_ref.freqs, eval_pred, sol.target_curve_db, f_low, 500.0).0
+        let hf_rms = band_rms_and_max(eval_ref.freqs, eval_pred, sol.target_curve_db, 2_000.0, 18_000.0).0
+        assert full_rms.is_finite() && bass_rms.is_finite() && hf_rms.is_finite()
+    }
+
+    // 2. max_bands sweep
+    let band_options: [u64; 4] = [8, 12, 16, 20]
+    for bi in 0..4 {
+        let bands = band_options[bi]
+        let p = base_profile.clone()
+        p.max_bands = bands
+        let sol = optimize_eq(real_resp, TargetCurve.HarmanRoom, p, 48_000.0)
+        assert sol.filters.len() <= p.max_bands
+        let full_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, f_low, 18_000.0).0
+        let bass_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, f_low, 500.0).0
+        let hf_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, 2_000.0, 18_000.0).0
+        assert full_rms.is_finite() && bass_rms.is_finite() && hf_rms.is_finite()
+    }
+
+    // 3. TargetCurve sweep
+    let targets = TargetCurve.ALL
+    for ti in 0..3 {
+        let tc = targets[ti]
+        let sol = optimize_eq(real_resp, tc, base_profile, 48_000.0)
+        assert sol.filters.len() <= base_profile.max_bands
+        let base_rms = band_rms_and_max(real_resp.freqs, real_resp.spl_db, sol.target_curve_db, f_low, 18_000.0).0
+        let after_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, f_low, 18_000.0).0
+        let hf_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, 2_000.0, 18_000.0).0
+        assert base_rms.is_finite() && after_rms.is_finite() && hf_rms.is_finite()
+    }
+
+    // 4. FreqRangePreset sweep
+    let max_hzs: [f64; 2] = [500.0, 18_000.0]
+    for ri in 0..2 {
+        let max_hz = max_hzs[ri]
+        let p = base_profile.clone()
+        p.max_freq_hz = max_hz
+        let sol = optimize_eq(real_resp, TargetCurve.HarmanRoom, p, 48_000.0)
+        assert sol.filters.len() <= p.max_bands
+        let full_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, f_low, 18_000.0).0
+        let bass_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, f_low, 500.0).0
+        let hf_rms = band_rms_and_max(real_resp.freqs, sol.predicted_db, sol.target_curve_db, 2_000.0, 18_000.0).0
+        assert full_rms.is_finite() && bass_rms.is_finite() && hf_rms.is_finite()
+    }
+}
+
+test "real_recordings_flat_harman_studio_bass_accuracy_benchmark" {
+    // Standalone port: the Rust test consumes `history::MeasurementHistoryStore` entries.
+    // Here the latest real combined recording is loaded directly (falls back to simulated).
+    let resp_opt = provide { std.sys.SystemFs, std.sys.FsSys } {
+        load_csv_freq_response("recordings/measurement_1798633624_combined.csv")
+    }
+    let loaded = resp_opt is .Some(_)
+    let entry = real_or_sim(resp_opt)
+    let entry_id = if loaded {
+        "measurement_1798633624_combined"
+    } else {
+        "simulated"
+    }
+    let smoothed = entry.smoothed(sreq.dsp.SmoothingMode.Var)
+    let profile = DeviceProfile.equalizer_apo_default()
+    let targets = TargetCurve.ALL
+    for ti in 0..3 {
+        let target = targets[ti]
+        let sol = optimize_eq(smoothed, target, profile, 48_000.0)
+        let bass_sq = 0.0f64
+        let bass_sum = 0.0f64
+        let bass_cnt: u64 = 0
+        let m = std.num.min(smoothed.freqs.len(), std.num.min(sol.predicted_db.len(), sol.target_curve_db.len()))
+        for i in 0..m {
+            let f = smoothed.freqs[i]
+            if f >= sol.effective_min_freq_hz && f <= 250.0 {
+                let e = sol.predicted_db[i] - sol.target_curve_db[i]
+                bass_sq += e * e
+                bass_sum += e
+                bass_cnt += 1
+            }
+        }
+        let bass_rms = if bass_cnt > 0 {
+            (bass_sq / bass_cnt.to_f64()).sqrt()
+        } else {
+            0.0
+        }
+        let bass_mean = if bass_cnt > 0 {
+            bass_sum / bass_cnt.to_f64()
+        } else {
+            0.0
+        }
+        let max_eq = 0.0f64
+        for i in 0..sol.eq_curve_db.len() {
+            max_eq = max_eq.max(sol.eq_curve_db[i])
+        }
+        assert bass_rms.is_finite() && bass_mean.is_finite()
+
+        if entry_id == "measurement_1798633624_combined" && target == TargetCurve.Flat {
+            assert sol.after_rms_db < 1.50
+            assert bass_mean.abs() < 0.80
+        }
+        assert max_eq <= profile.max_boost_db + 1.2
+    }
+}

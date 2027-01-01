@@ -1,0 +1,1941 @@
+﻿namespace sreq.audio
+
+// Port of `C:\Dev\silent-room-eq-optimizer\src\audio.rs` to Blood v0.0.30.
+//
+// Architecture: the native C helper (`c/native_audio_win.c` on Windows,
+// `c/native_audio_macos.c` on macOS) owns all real-time audio threads /
+// AudioUnits. The Blood side exposes non-blocking, timer-poll-friendly session
+// state machines (`SweepSession`, `LiveMeterSession`, `LevelCheckSession`,
+// `TruePlaySession`) that are driven by `ui.Cmds.after(...)` ticks. Each poll
+// returns the events produced since the previous poll. Pure helpers
+// (`resample_sinc`, device enumeration, channel modes) mirror Rust exactly.
+
+// ---------------------------------------------------------------------------
+// Native C ABI (implemented by c/native_audio_win.c / c/native_audio_macos.c)
+// ---------------------------------------------------------------------------
+
+extern service NativeAudio {
+    fn enumerate(flow: i32, mut out: [u8]) -> i64 = "na_enumerate"
+    fn session_open(input_id: [u8], have_input: i32, output_id: [u8], have_output: i32,
+                    mut err: [u8]) -> u64 = "na_session_open"
+    fn session_set_playback(h: u64, samples: [f32], looping: i32, mode: i32) -> i32 = "na_session_set_playback"
+    fn session_start(h: u64, mut err: [u8]) -> i32 = "na_session_start"
+    fn session_set_playing(h: u64, on: i32) -> i32 = "na_session_set_playing"
+    fn session_read(h: u64, mut out: [f32]) -> i64 = "na_session_read"
+    fn session_status(h: u64) -> i32 = "na_session_status"
+    fn session_error(h: u64, mut out: [u8]) -> i64 = "na_session_error"
+    fn session_input_rate(h: u64) -> u32 = "na_session_input_rate"
+    fn session_input_channels(h: u64) -> u32 = "na_session_input_channels"
+    fn session_output_rate(h: u64) -> u32 = "na_session_output_rate"
+    fn session_output_channels(h: u64) -> u32 = "na_session_output_channels"
+    fn session_frames_captured(h: u64) -> u64 = "na_session_frames_captured"
+    fn session_frames_played(h: u64) -> u64 = "na_session_frames_played"
+    fn session_dropped(h: u64) -> u64 = "na_session_dropped"
+    fn session_stop(h: u64) = "na_session_stop"
+    fn session_close(h: u64) = "na_session_close"
+    fn dialog_open_csv(mut out: [u8]) -> i64 = "na_dialog_open_csv"
+    fn dialog_save_csv(default_name: [u8], mut out: [u8]) -> i64 = "na_dialog_save_csv"
+}
+
+pub fn dialog_open_csv() -> Option<str> needs { sreq.audio.NativeAudio } {
+    let cap = 4096u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let n = NativeAudio.dialog_open_csv(mut sl)
+    if n <= 0i64 {
+        return .None
+    }
+    let path = buf.to_str_range(0, n.to_u64()) ?? ""
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+pub fn dialog_save_csv(default_name: str) -> Option<str> needs { sreq.audio.NativeAudio } {
+    let cap = 4096u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let name_bytes = std.bytes.of_str(default_name)
+    let n = NativeAudio.dialog_save_csv(name_bytes.view_of(), mut sl)
+    if n <= 0i64 {
+        return .None
+    }
+    let path = buf.to_str_range(0, n.to_u64()) ?? ""
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+// ---------------------------------------------------------------------------
+// OutputChannelMode (Rust: Stereo / Left / Right)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum OutputChannelMode {
+    Both
+    Left
+    Right
+}
+
+pub fn OutputChannelMode.label(m: OutputChannelMode) -> str {
+    match m {
+        .Both => "L + R"
+        .Left => "Left"
+        .Right => "Right"
+    }
+}
+
+pub fn OutputChannelMode.all() -> [OutputChannelMode; 3] {
+    [OutputChannelMode.Both, OutputChannelMode.Left, OutputChannelMode.Right]
+}
+
+pub fn OutputChannelMode.c_mode(m: OutputChannelMode) -> i32 {
+    match m {
+        .Both => 0i32
+        .Left => 1i32
+        .Right => 2i32
+    }
+}
+
+pub const OUTPUT_CHANNEL_ALL: [OutputChannelMode; 3] = [
+    OutputChannelMode.Both,
+    OutputChannelMode.Left,
+    OutputChannelMode.Right,
+]
+
+// ---------------------------------------------------------------------------
+// Device enumeration
+// ---------------------------------------------------------------------------
+
+pub struct AudioDeviceInfo {
+    pub id: str
+    pub name: str
+    pub flags: u64
+    pub rate: u64
+    pub channels: u64
+    pub bits: u64
+    pub fmt_tag: u64
+    pub is_float: bool
+    pub state: u64
+}
+
+pub struct AudioDeviceList {
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub default_input: Option<str> = .None
+    pub default_output: Option<str> = .None
+    pub recommended_input: Option<str> = .None
+    pub recommended_output: Option<str> = .None
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => fallback }
+}
+
+fn parse_devices_text(text: str, mut out: Vec<AudioDeviceInfo>) {
+    for line in text.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() >= 9u64 {
+            out.push(AudioDeviceInfo {
+                id: cols[0].clone(),
+                name: cols[1].clone(),
+                flags: parse_u64_or(cols[2], 0u64),
+                rate: parse_u64_or(cols[3], 0u64),
+                channels: parse_u64_or(cols[4], 0u64),
+                bits: parse_u64_or(cols[5], 0u64),
+                fmt_tag: parse_u64_or(cols[6], 0u64),
+                is_float: cols[7] == "1",
+                state: parse_u64_or(cols[8], 0u64),
+            })
+        }
+    }
+}
+
+/// Enumerate real system endpoints for one flow: 0 = output/render, 1 = input/capture.
+pub fn enumerate_devices(flow: i32) -> Vec<AudioDeviceInfo> needs { sreq.audio.NativeAudio } {
+    let out: Vec<AudioDeviceInfo> = []
+    let cap = 32768u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let n = NativeAudio.enumerate(flow, mut sl)
+    if n <= 0i64 {
+        return out
+    }
+    let got = n.to_u64()
+    if got > cap {
+        let need = got
+        let buf2 = std.bytes.Bytes.zeroed(need)
+        let sl2 = buf2.slice_mut(0, need)
+        let n2 = NativeAudio.enumerate(flow, mut sl2)
+        if n2 <= 0i64 {
+            return out
+        }
+        let text = buf2.to_str_range(0, n2.to_u64()) ?? ""
+        parse_devices_text(text, mut out)
+        return out
+    }
+    let text = buf.to_str_range(0, got) ?? ""
+    parse_devices_text(text, mut out)
+    out
+}
+
+fn ci_contains(name: str, needle: str) -> bool {
+    std.text.ascii_lower_str(name).contains(needle)
+}
+
+fn name_in_list(names: Vec<str>, target: str) -> bool {
+    for n in names {
+        if n == target {
+            return true
+        }
+    }
+    false
+}
+
+fn default_input_name(devs: Vec<AudioDeviceInfo>) -> Option<str> {
+    for d in devs {
+        if (d.flags & 1u64) != 0u64 {
+            return .Some(d.name.clone())
+        }
+    }
+    .None
+}
+
+fn default_output_name(devs: Vec<AudioDeviceInfo>) -> Option<str> {
+    for d in devs {
+        if (d.flags & 1u64) != 0u64 {
+            return .Some(d.name.clone())
+        }
+    }
+    .None
+}
+
+fn find_input_device(devs: Vec<AudioDeviceInfo>, selected: Option<str>) -> Option<AudioDeviceInfo> {
+    match selected {
+        .Some(target) => {
+            for d in devs {
+                if d.name == target {
+                    return .Some(d.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    for d in devs {
+        if (d.flags & 1u64) != 0u64 {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+fn find_output_device(devs: Vec<AudioDeviceInfo>, selected: Option<str>) -> Option<AudioDeviceInfo> {
+    match selected {
+        .Some(target) => {
+            for d in devs {
+                if d.name == target {
+                    return .Some(d.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    for d in devs {
+        if (d.flags & 1u64) != 0u64 {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+/// Rust `list_audio_devices()`: deduplicated names plus defaults and the exact
+/// recommendation priority (UMIK-1/miniDSP -> USB -> default -> first for input;
+/// default -> Audient -> first for output).
+pub fn list_audio_devices() -> AudioDeviceList needs { sreq.audio.NativeAudio } {
+    let in_devs = enumerate_devices(1)
+    let out_devs = enumerate_devices(0)
+
+    let inputs: Vec<str> = []
+    for d in in_devs {
+        if !name_in_list(inputs, d.name) {
+            inputs.push(d.name.clone())
+        }
+    }
+    let outputs: Vec<str> = []
+    for d in out_devs {
+        if !name_in_list(outputs, d.name) {
+            outputs.push(d.name.clone())
+        }
+    }
+
+    let default_input = default_input_name(in_devs)
+    let default_output = default_output_name(out_devs)
+
+    let recommended_input: Option<str> = .None
+    for n in inputs {
+        if ci_contains(n, "umik") || ci_contains(n, "minidsp") {
+            recommended_input = .Some(n.clone())
+            break
+        }
+    }
+    if recommended_input.is_none() {
+        for n in inputs {
+            if ci_contains(n, "usb") {
+                recommended_input = .Some(n.clone())
+                break
+            }
+        }
+    }
+    if recommended_input.is_none() {
+        match default_input {
+            .Some(dn) => {
+                if name_in_list(inputs, dn) {
+                    recommended_input = .Some(dn.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    if recommended_input.is_none() {
+        if inputs.len() > 0u64 {
+            recommended_input = .Some(inputs[0].clone())
+        }
+    }
+
+    let recommended_output: Option<str> = .None
+    match default_output {
+        .Some(dn) => {
+            if name_in_list(outputs, dn) {
+                recommended_output = .Some(dn.clone())
+            }
+        }
+        .None => {}
+    }
+    if recommended_output.is_none() {
+        for n in outputs {
+            if ci_contains(n, "audient") {
+                recommended_output = .Some(n.clone())
+                break
+            }
+        }
+    }
+    if recommended_output.is_none() {
+        if outputs.len() > 0u64 {
+            recommended_output = .Some(outputs[0].clone())
+        }
+    }
+
+    AudioDeviceList {
+        inputs: inputs,
+        outputs: outputs,
+        default_input: default_input,
+        default_output: default_output,
+        recommended_input: recommended_input,
+        recommended_output: recommended_output,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resampler â€” exact port of `resample_sinc` from src/audio.rs
+// ---------------------------------------------------------------------------
+
+/// High-quality 16-tap Hann-windowed sinc anti-aliasing resampler.
+/// Preserves high-frequency response up to 18 kHz (unlike linear interpolation which
+/// introduces severe sincÂ² HF droop when resampling 48 kHz UMIK-1 <-> 44.1 kHz interfaces).
+pub fn resample_sinc(input: [f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(input.len())
+    if src_sr == dst_sr || input.len() < 2u64 {
+        for i in 0..input.len() {
+            out.push(input[i])
+        }
+        return out
+    }
+    let ratio = src_sr.to_f64() / dst_sr.to_f64()
+    let out_len = std.f64.round(input.len().to_f64() / ratio).to_u64()
+    let half_width: i64 = 8i64
+    let half_width_f = half_width.to_f64()
+    let dst_f = dst_sr.to_f64()
+    let src_f = src_sr.to_f64()
+    let unit_ratio = dst_f / src_f
+    let min_ratio = if unit_ratio < 1.0 { unit_ratio } else { 1.0 }
+    let fc = 0.94 * min_ratio
+    let pi = std.f64.PI
+    let len_i = input.len().to_i64()
+
+    for i in 0..out_len {
+        let center = i.to_f64() * ratio
+        let base = std.f64.floor(center).to_i64()
+        let acc = 0.0
+        let wsum = 0.0
+        let k = 1i64 - half_width
+        while k <= half_width {
+            let idx = base + k
+            if idx >= 0i64 && idx < len_i {
+                let x = center - idx.to_f64()
+                let ax = std.f64.abs(x)
+                if ax < half_width_f {
+                    let arg = fc * x
+                    let aarg = std.f64.abs(arg)
+                    let sinc = if aarg < 1e-8 {
+                        1.0
+                    } else {
+                        std.f64.sin(pi * arg) / (pi * arg)
+                    }
+                    let win = 0.5 * (1.0 + std.f64.cos(pi * x / half_width_f))
+                    let w = sinc * win
+                    acc += input[idx.to_u64()].to_f64() * w
+                    wsum += w
+                }
+            }
+            k += 1i64
+        }
+        let sample = if std.f64.abs(wsum) > 1e-12 { acc / wsum } else { 0.0 }
+        out.push(sample.to_f32())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Small Blood-side helpers
+// ---------------------------------------------------------------------------
+
+fn fixed1(x: f64) -> str {
+    let neg = x < 0.0
+    let a = std.f64.abs(x)
+    let scaled = std.f64.round_ties_even(a * 10.0)
+    let n = scaled.to_u64()
+    let whole = n / 10u64
+    let frac = n % 10u64
+    let body = "${whole}.${frac}"
+    if neg {
+        "-${body}"
+    } else {
+        body
+    }
+}
+
+fn bytes_cstr(buf: std.bytes.Bytes, cap: u64) -> str {
+    let bytes = buf.view_of()
+    let n = 0u64
+    while n < cap && n < bytes.len() && bytes[n] != 0u8 {
+        n += 1u64
+    }
+    buf.to_str_range(0, n) ?? ""
+}
+
+/// Map the native start error text onto the exact Rust error prefixes.
+fn start_error_text(err: str, live_meter: bool) -> str {
+    let low = std.text.ascii_lower_str(err)
+    let is_input = low.contains("input") || low.contains("capture")
+    let is_start = low.contains("::start") || low.contains("did not start") || low.contains("not start")
+    if live_meter {
+        if is_start {
+            return "Failed to start live meter input stream: ${err}"
+        } else {
+            return "Failed to open live meter input stream: ${err}"
+        }
+    }
+    if is_input {
+        if is_start {
+            "Failed to start input stream: ${err}"
+        } else {
+            "Failed to open input stream: ${err}"
+        }
+    } else {
+        if is_start {
+            "Failed to start output stream: ${err}"
+        } else {
+            "Failed to open output stream: ${err}"
+        }
+    }
+}
+
+fn stream_error_prefix(msg: str) -> str {
+    let low = std.text.ascii_lower_str(msg)
+    if low.contains("output") || low.contains("render") {
+        "Output stream error: ${msg}"
+    } else {
+        "Input stream error: ${msg}"
+    }
+}
+
+fn chunk_rms_dbfs(xs: Vec<f32>, from: u64) -> f32 {
+    let n = xs.len()
+    if n <= from {
+        return -90.0_f32
+    }
+    let sum = 0.0
+    for i in from..n {
+        let v = xs[i].to_f64()
+        sum += v * v
+    }
+    let rms = std.f64.max(std.f64.sqrt(sum / (n - from).to_f64()), 1e-6)
+    (20.0 * std.f64.log10(rms)).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// Low-level session wrapper
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Session {
+    pub h: u64
+    pub in_sr: u32
+    pub in_ch: u32
+    pub out_sr: u32
+    pub out_ch: u32
+}
+
+pub fn Session.empty() -> Session {
+    Session { h: 0u64, in_sr: 0u32, in_ch: 0u32, out_sr: 0u32, out_ch: 0u32 }
+}
+
+pub fn session_open_raw(input_id: str, have_in: bool, output_id: str, have_out: bool) -> Session needs { sreq.audio.NativeAudio } {
+    let err = std.bytes.Bytes.zeroed(1024u64)
+    let errsl = err.slice_mut(0, 1024u64)
+    let have_i: i32 = if have_in { 1i32 } else { 0i32 }
+    let have_o: i32 = if have_out { 1i32 } else { 0i32 }
+    let h = NativeAudio.session_open(input_id, have_i, output_id, have_o, mut errsl)
+    Session { h: h, in_sr: 0u32, in_ch: 0u32, out_sr: 0u32, out_ch: 0u32 }
+}
+
+pub fn Session.start(mut se: Session) -> Result<(), str> needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return Result.Err("failed to allocate audio session")
+    }
+    let err = std.bytes.Bytes.zeroed(1024u64)
+    let sl = err.slice_mut(0, 1024u64)
+    let rc = NativeAudio.session_start(se.h, mut sl)
+    if rc != 0i32 {
+        let msg = bytes_cstr(err, 1024u64)
+        if msg.is_empty() {
+            return Result.Err("audio session start failed")
+        }
+        return Result.Err(msg)
+    }
+    se.in_sr = NativeAudio.session_input_rate(se.h)
+    se.in_ch = NativeAudio.session_input_channels(se.h)
+    se.out_sr = NativeAudio.session_output_rate(se.h)
+    se.out_ch = NativeAudio.session_output_channels(se.h)
+    Result.Ok(())
+}
+
+pub fn Session.set_playback(se: Session, samples: [f32], looping: bool, mode: OutputChannelMode) -> i32 needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return -1i32
+    }
+    let lp: i32 = if looping { 1i32 } else { 0i32 }
+    NativeAudio.session_set_playback(se.h, samples, lp, mode.c_mode())
+}
+
+pub fn Session.set_playing(se: Session, on: bool) -> i32 needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return -1i32
+    }
+    let v: i32 = if on { 1i32 } else { 0i32 }
+    NativeAudio.session_set_playing(se.h, v)
+}
+
+pub fn Session.drain(se: Session, mut scratch: Vec<f32>, mut rec: Vec<f32>) -> i64 needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return 0i64
+    }
+    let total: i64 = 0i64
+    loop (iter: u64 = 0u64) {
+        if iter >= 1024u64 {
+            break total
+        }
+        let sl = scratch.slice_mut(0, scratch.len())
+        let got = NativeAudio.session_read(se.h, mut sl)
+        if got < 0i64 {
+            return got
+        }
+        if got == 0i64 {
+            break total
+        }
+        let g = got.to_u64()
+        for j in 0..g {
+            rec.push(scratch[j])
+        }
+        total += got
+        if g < scratch.len() {
+            break total
+        }
+        continue(iter + 1u64)
+    }
+    total
+}
+
+pub fn Session.error_text(se: Session) -> str needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return ""
+    }
+    let err = std.bytes.Bytes.zeroed(1024u64)
+    let sl = err.slice_mut(0, 1024u64)
+    let n = NativeAudio.session_error(se.h, mut sl)
+    if n <= 0i64 {
+        return ""
+    }
+    err.to_str_range(0, n.to_u64()) ?? ""
+}
+
+pub fn Session.status_failed(se: Session) -> Option<str> needs { sreq.audio.NativeAudio } {
+    if se.h == 0u64 {
+        return .None
+    }
+    let st = NativeAudio.session_status(se.h)
+    if st >= 0i32 {
+        return .None
+    }
+    let msg = se.error_text()
+    if msg.is_empty() {
+        .Some("Audio stream failed (status=${st})")
+    } else {
+        .Some(msg)
+    }
+}
+
+pub fn Session.close(mut se: Session) needs { sreq.audio.NativeAudio } {
+    if se.h != 0u64 {
+        NativeAudio.session_stop(se.h)
+        NativeAudio.session_close(se.h)
+        se.h = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sweep measurement
+// ---------------------------------------------------------------------------
+
+pub struct SweepConfig {
+    pub input_device: Option<str>
+    pub output_device: Option<str>
+    pub duration_sec: f64
+    pub level_dbfs: f64
+    pub channel_mode: OutputChannelMode
+    pub calibration: Option<sreq.calibration.CalibrationFile>
+    pub label: str
+}
+
+pub enum SweepEvent {
+    Progress { fraction: f32, input_rms_dbfs: f32, stage: str }
+    Completed(sreq.dsp.MeasurementResult)
+    Failed(str)
+}
+
+pub struct SweepSession {
+    session: Session
+    duration_sec: f64
+    level_dbfs: f64
+    channel_mode: OutputChannelMode
+    calibration: Option<sreq.calibration.CalibrationFile>
+    label: str
+    in_sr: u32
+    out_sr: u32
+    total_sec: f64
+    pre_roll_sec: f64
+    post_roll_sec: f64
+    settle_deadline_ns: u64
+    started_ns: u64
+    armed: bool
+    cancel_requested: bool
+    done: bool
+    pending_failed: str
+    initial_progress_pending: bool
+    initial_in_sr: u32
+    initial_out_sr: u32
+    recorded: Vec<f32>
+    scratch: Vec<f32>
+    latest_rms: f32
+}
+
+fn build_sweep_playback(sr: u32, duration_sec: f64, level_dbfs: f64) -> Vec<f32> {
+    let sweep = sreq.dsp.generate_log_sweep(sr, duration_sec, 20.0, 20000.0, level_dbfs)
+    let pre = (sr.to_f64() * 0.35).to_u64()
+    let post = (sr.to_f64() * 0.65).to_u64()
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(pre + sweep.len() + post)
+    for i in 0..pre {
+        out.push(0.0_f32)
+    }
+    for i in 0..sweep.len() {
+        out.push(sweep[i])
+    }
+    for i in 0..post {
+        out.push(0.0_f32)
+    }
+    out
+}
+
+fn SweepSession.blank(config: SweepConfig) -> SweepSession {
+    SweepSession {
+        session: Session.empty(),
+        duration_sec: config.duration_sec,
+        level_dbfs: config.level_dbfs,
+        channel_mode: config.channel_mode,
+        calibration: config.calibration.clone(),
+        label: config.label.clone(),
+        in_sr: 0u32,
+        out_sr: 0u32,
+        total_sec: 0.0,
+        pre_roll_sec: 0.35,
+        post_roll_sec: 0.65,
+        settle_deadline_ns: 0u64,
+        started_ns: 0u64,
+        armed: false,
+        cancel_requested: false,
+        done: false,
+        pending_failed: "",
+        initial_progress_pending: false,
+        initial_in_sr: 0u32,
+        initial_out_sr: 0u32,
+        recorded: std.Vec.with_capacity<f32>(48000u64),
+        scratch: std.Vec.filled<f32>(4096u64, 0.0_f32),
+        latest_rms: -90.0_f32,
+    }
+}
+
+/// Start a sweep measurement. Never fails synchronously: device/open/start
+/// errors and the initial "Preparing sweep" progress are surfaced by `poll`.
+pub fn SweepSession.new(config: SweepConfig, now_ns: u64) -> SweepSession needs { sreq.audio.NativeAudio } {
+    let s = SweepSession.blank(config)
+    let in_devs = enumerate_devices(1)
+    let out_devs = enumerate_devices(0)
+    let in_opt = find_input_device(in_devs, config.input_device)
+    let out_opt = find_output_device(out_devs, config.output_device)
+    let .Some(in_dev) = in_opt else {
+        s.pending_failed = "No audio input device (UMIK-1) found"
+        s.done = true
+        return s
+    }
+    let .Some(out_dev) = out_opt else {
+        s.pending_failed = "No audio output device found"
+        s.done = true
+        return s
+    }
+
+    let in_sr0 = in_dev.rate.to_u32()
+    let out_sr0 = out_dev.rate.to_u32()
+    s.in_sr = in_sr0
+    s.out_sr = out_sr0
+    s.initial_in_sr = in_sr0
+    s.initial_out_sr = out_sr0
+    s.initial_progress_pending = true
+    s.total_sec = s.pre_roll_sec + s.duration_sec + s.post_roll_sec
+    let playback0 = build_sweep_playback(out_sr0, s.duration_sec, s.level_dbfs)
+
+    let opened = session_open_raw(in_dev.id, true, out_dev.id, true)
+    s.session = opened
+    let se = s.session
+    let start_res = se.start()
+    s.session = se
+    let start_err = ""
+    match start_res {
+        .Ok(_) => {}
+        .Err(e) => { start_err = e }
+    }
+    if !start_err.is_empty() {
+        s.pending_failed = start_error_text(start_err, false)
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+
+    // Rates/channels are now the actual device mix formats.
+    if s.session.in_sr > 0u32 {
+        s.in_sr = s.session.in_sr
+    }
+    let actual_out = s.session.out_sr
+    let playback = playback0
+    if actual_out > 0u32 {
+        s.out_sr = actual_out
+        if actual_out != out_sr0 {
+            playback = build_sweep_playback(actual_out, s.duration_sec, s.level_dbfs)
+        }
+    }
+    let rc = s.session.set_playback(playback.view_of(), false, s.channel_mode)
+    if rc != 0i32 {
+        s.pending_failed = "Failed to start output stream: playback buffer failed (status=${rc})"
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    s.settle_deadline_ns = now_ns + 250_000_000u64
+    s
+}
+
+pub fn SweepSession.is_running(s: SweepSession) -> bool {
+    !s.done
+}
+
+pub fn SweepSession.recorded_len(s: SweepSession) -> u64 {
+    s.recorded.len()
+}
+
+/// Advance the sweep state machine. Call every ~50 ms with a monotonic
+/// nanosecond timestamp from `std.sys.Clock.now()`.
+pub fn SweepSession.poll(mut s: SweepSession, now_ns: u64) -> Vec<SweepEvent> needs { sreq.audio.NativeAudio } {
+    let events: Vec<SweepEvent> = []
+    if s.initial_progress_pending {
+        s.initial_progress_pending = false
+        events.push(SweepEvent.Progress {
+            fraction: 0.02_f32,
+            input_rms_dbfs: -90.0_f32,
+            stage: "Preparing sweep (${s.initial_out_sr} Hz out / ${s.initial_in_sr} Hz in)â€¦",
+        })
+    }
+    if !s.pending_failed.is_empty() {
+        events.push(SweepEvent.Failed(s.pending_failed.clone()))
+        s.pending_failed = ""
+        return events
+    }
+    if s.done {
+        return events
+    }
+    if s.cancel_requested {
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(SweepEvent.Failed("Measurement cancelled"))
+        return events
+    }
+    match s.session.status_failed() {
+        .Some(msg) => {
+            let se_close = s.session
+            se_close.close()
+            s.session = Session.empty()
+            s.done = true
+            events.push(SweepEvent.Failed(stream_error_prefix(msg)))
+            return events
+        }
+        .None => {}
+    }
+
+    if !s.armed {
+        if now_ns < s.settle_deadline_ns {
+            return events
+        }
+        // Drain-and-discard whatever the capture thread collected during the
+        // 250 ms settle delay so recording starts at playback start.
+        let discard: Vec<f32> = []
+        let se = s.session
+        let drained = se.drain(mut s.scratch, mut discard)
+        if drained < 0i64 {
+            match se.status_failed() {
+                .Some(msg) => {
+                    let se_close = s.session
+                    se_close.close()
+                    s.session = Session.empty()
+                    s.done = true
+                    events.push(SweepEvent.Failed(stream_error_prefix(msg)))
+                    return events
+                }
+                .None => {}
+            }
+        }
+        s.session.set_playing(true)
+        s.started_ns = now_ns
+        s.armed = true
+        // Fall through: Rust emits the first progress at elapsed ~= 0.
+    }
+
+    let elapsed = if now_ns > s.started_ns {
+        (now_ns - s.started_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+    if elapsed >= s.total_sec + 0.15 {
+        // Capture the last ring samples, close the streams, then deconvolve.
+        let se = s.session
+        let tail_drain = se.drain(mut s.scratch, mut s.recorded)
+        if tail_drain < 0i64 {
+            match se.status_failed() {
+                .Some(msg) => {
+                    let se_close = s.session
+                    se_close.close()
+                    s.session = Session.empty()
+                    s.done = true
+                    events.push(SweepEvent.Failed(stream_error_prefix(msg)))
+                    return events
+                }
+                .None => {}
+            }
+        }
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        events.push(SweepEvent.Progress {
+            fraction: 0.97_f32,
+            input_rms_dbfs: -90.0_f32,
+            stage: "Deconvolving impulse response & applying UMIK-1 calibrationâ€¦",
+        })
+        let outcome = if s.in_sr != s.out_sr && s.recorded.len() > 0u64 {
+            let resampled = resample_sinc(s.recorded.view_of(), s.in_sr, s.out_sr)
+            sreq.dsp.deconvolve_sweep(
+                resampled.view_of(),
+                s.out_sr,
+                s.duration_sec,
+                20.0,
+                20000.0,
+                s.calibration,
+                s.label,
+            )
+        } else {
+            sreq.dsp.deconvolve_sweep(
+                s.recorded.view_of(),
+                s.out_sr,
+                s.duration_sec,
+                20.0,
+                20000.0,
+                s.calibration,
+                s.label,
+            )
+        }
+        match outcome {
+            .Ok(result) => events.push(SweepEvent.Completed(result))
+            .Err(e) => events.push(SweepEvent.Failed(e))
+        }
+        s.done = true
+        return events
+    }
+
+    let prev_len = s.recorded.len()
+    let se = s.session
+    let got = se.drain(mut s.scratch, mut s.recorded)
+    if got < 0i64 {
+        match se.status_failed() {
+            .Some(msg) => {
+                let se_close = s.session
+                se_close.close()
+                s.session = Session.empty()
+                s.done = true
+                events.push(SweepEvent.Failed(stream_error_prefix(msg)))
+                return events
+            }
+            .None => {}
+        }
+    }
+    if s.recorded.len() > prev_len {
+        s.latest_rms = chunk_rms_dbfs(s.recorded, prev_len)
+    }
+
+    let elapsed2 = if now_ns > s.started_ns {
+        (now_ns - s.started_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+    let frac = std.f64.clamp(elapsed2 / s.total_sec, 0.0, 0.95).to_f32()
+    let stage = if elapsed2 < s.pre_roll_sec {
+        "Measuring ambient noise floorâ€¦"
+    } else if elapsed2 < s.pre_roll_sec + s.duration_sec {
+        "Sweeping 20 Hz â†’ 20 kHz (${fixed1(elapsed2 - s.pre_roll_sec)}s)â€¦"
+    } else {
+        "Capturing room decayâ€¦"
+    }
+    events.push(SweepEvent.Progress {
+        fraction: frac,
+        input_rms_dbfs: s.latest_rms,
+        stage: stage,
+    })
+    events
+}
+
+/// Request cancellation. Stops playback/streams immediately; the next poll
+/// emits `Failed("Measurement cancelled")`.
+pub fn SweepSession.cancel(mut s: SweepSession) needs { sreq.audio.NativeAudio } {
+    if s.done {
+        return
+    }
+    s.cancel_requested = true
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        NativeAudio.session_stop(s.session.h)
+    }
+}
+
+/// Force-close without emitting an event (used by aggregators on shutdown).
+pub fn SweepSession.abort(mut s: SweepSession) needs { sreq.audio.NativeAudio } {
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+    }
+    s.done = true
+    s.cancel_requested = false
+    s.pending_failed = ""
+    s.initial_progress_pending = false
+}
+
+// ---------------------------------------------------------------------------
+// Live SPL meter (mic only)
+// ---------------------------------------------------------------------------
+
+pub struct LiveMeterConfig {
+    pub input_device: Option<str>
+    pub calibration: Option<sreq.calibration.CalibrationFile>
+}
+
+pub enum LiveMeterEvent {
+    Reading(sreq.dsp.LiveSplReading)
+    Failed(str)
+}
+
+pub struct LiveMeterSession {
+    session: Session
+    analyzer: sreq.dsp.LiveSplAnalyzer
+    integrator: sreq.dsp.SplIntegrator
+    ring: Vec<f32>
+    scratch: Vec<f32>
+    reset_requested: bool
+    stop_requested: bool
+    done: bool
+    pending_failed: str
+    last_sent: Option<sreq.dsp.LiveSplReading>
+}
+
+pub fn LiveMeterSession.new(config: LiveMeterConfig) -> LiveMeterSession needs { sreq.audio.NativeAudio } {
+    let s = LiveMeterSession {
+        session: Session.empty(),
+        analyzer: sreq.dsp.LiveSplAnalyzer.new(48000u32, .None),
+        integrator: sreq.dsp.SplIntegrator.new(0.125),
+        ring: std.Vec.with_capacity<f32>(8192u64),
+        scratch: std.Vec.filled<f32>(4096u64, 0.0_f32),
+        reset_requested: false,
+        stop_requested: false,
+        done: false,
+        pending_failed: "",
+        last_sent: .None,
+    }
+    let in_devs = enumerate_devices(1)
+    let in_opt = find_input_device(in_devs, config.input_device)
+    let .Some(in_dev) = in_opt else {
+        s.pending_failed = "Kein Mikrofon (UMIK-1) fÃ¼r Live-Meter gefunden"
+        s.done = true
+        return s
+    }
+    s.session = session_open_raw(in_dev.id, true, "", false)
+    let se = s.session
+    let start_res = se.start()
+    s.session = se
+    let start_err = ""
+    match start_res {
+        .Ok(_) => {}
+        .Err(e) => { start_err = e }
+    }
+    if !start_err.is_empty() {
+        s.pending_failed = start_error_text(start_err, true)
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    let in_sr = s.session.in_sr
+    s.analyzer = sreq.dsp.LiveSplAnalyzer.new(in_sr, config.calibration)
+    s.integrator = sreq.dsp.SplIntegrator.new(0.125)
+    s.ring = std.Vec.with_capacity<f32>(8192u64)
+    s
+}
+
+pub fn LiveMeterSession.is_running(s: LiveMeterSession) -> bool {
+    !s.done
+}
+
+/// Advance the meter. Call every ~125 ms.
+pub fn LiveMeterSession.poll(mut s: LiveMeterSession, now_ns: u64) -> Vec<LiveMeterEvent> needs { sreq.audio.NativeAudio } {
+    let events: Vec<LiveMeterEvent> = []
+    if !s.pending_failed.is_empty() {
+        events.push(LiveMeterEvent.Failed(s.pending_failed.clone()))
+        s.pending_failed = ""
+        return events
+    }
+    if s.done {
+        return events
+    }
+    if s.stop_requested {
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        return events
+    }
+    if s.session.h != 0u64 {
+        match s.session.status_failed() {
+            .Some(msg) => {
+                let se_close = s.session
+                se_close.close()
+                s.session = Session.empty()
+                s.done = true
+                events.push(LiveMeterEvent.Failed(msg))
+                return events
+            }
+            .None => {}
+        }
+    }
+
+    let se = s.session
+    let got = se.drain(mut s.scratch, mut s.ring)
+    if got < 0i64 {
+        let msg = match se.status_failed() {
+            .Some(m) => m,
+            .None => "Live meter input stream failed",
+        }
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(LiveMeterEvent.Failed(msg))
+        return events
+    }
+    if s.ring.len() > 8192u64 {
+        s.ring.drop_front(s.ring.len() - 8192u64)
+    }
+    if s.reset_requested {
+        s.reset_requested = false
+        s.integrator.reset()
+        s.last_sent = .None
+    }
+    if s.ring.len() < 1024u64 {
+        return events
+    }
+    let frame = s.analyzer.analyze(s.ring.view_of())
+    let reading = s.integrator.push(frame)
+    let changed = match s.last_sent {
+        .None => true
+        .Some(prev) => {
+            reading.elapsed_sec != prev.elapsed_sec
+                || std.f32.abs(reading.dba_fast - prev.dba_fast) >= 0.05_f32
+                || std.f32.abs(reading.dbb_fast - prev.dbb_fast) >= 0.05_f32
+                || std.f32.abs(reading.dbc_fast - prev.dbc_fast) >= 0.05_f32
+                || std.f32.abs(reading.dba_slow - prev.dba_slow) >= 0.05_f32
+                || std.f32.abs(reading.dbb_slow - prev.dbb_slow) >= 0.05_f32
+                || std.f32.abs(reading.dbc_slow - prev.dbc_slow) >= 0.05_f32
+                || std.f32.abs(reading.laeq_short - prev.laeq_short) >= 0.05_f32
+                || std.f32.abs(reading.laeq_long - prev.laeq_long) >= 0.05_f32
+                || std.f32.abs(reading.lc_peak - prev.lc_peak) >= 0.05_f32
+                || std.f32.abs(reading.rms_dbfs - prev.rms_dbfs) >= 0.05_f32
+        }
+    }
+    if changed {
+        s.last_sent = .Some(reading)
+        events.push(LiveMeterEvent.Reading(reading))
+    }
+    let _ = now_ns
+    events
+}
+
+/// Request integrator reset (applied on the next poll).
+pub fn LiveMeterSession.reset(mut s: LiveMeterSession) {
+    s.reset_requested = true
+}
+
+/// Stop immediately (no Finished event; matches Rust).
+pub fn LiveMeterSession.stop(mut s: LiveMeterSession) needs { sreq.audio.NativeAudio } {
+    if s.done {
+        return
+    }
+    s.stop_requested = true
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        NativeAudio.session_stop(s.session.h)
+    }
+}
+
+pub fn LiveMeterSession.abort(mut s: LiveMeterSession) needs { sreq.audio.NativeAudio } {
+    if s.session.h != 0u64 {
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+    }
+    s.done = true
+    s.pending_failed = ""
+}
+
+// ---------------------------------------------------------------------------
+// Level check / Pegel-Check (pink noise loop)
+// ---------------------------------------------------------------------------
+
+pub struct LevelCheckConfig {
+    pub input_device: Option<str>
+    pub output_device: Option<str>
+    pub max_duration_sec: f64
+    pub level_dbfs: f64
+    pub channel_mode: OutputChannelMode
+    pub calibration: Option<sreq.calibration.CalibrationFile>
+}
+
+pub enum LevelCheckEvent {
+    Level { reading: sreq.dsp.LiveSplReading, elapsed_sec: f32, max_sec: f32 }
+    Finished
+    Failed(str)
+}
+
+pub struct LevelCheckSession {
+    session: Session
+    analyzer: sreq.dsp.LiveSplAnalyzer
+    integrator: sreq.dsp.SplIntegrator
+    ring: Vec<f32>
+    scratch: Vec<f32>
+    channel_mode: OutputChannelMode
+    level_dbfs: f64
+    max_sec: f64
+    armed: bool
+    started_ns: u64
+    settle_deadline_ns: u64
+    last_send_ns: u64
+    stop_requested: bool
+    done: bool
+    pending_failed: str
+}
+
+pub fn LevelCheckSession.new(config: LevelCheckConfig, now_ns: u64) -> LevelCheckSession needs { sreq.audio.NativeAudio } {
+    let s = LevelCheckSession {
+        session: Session.empty(),
+        analyzer: sreq.dsp.LiveSplAnalyzer.new(48000u32, .None),
+        integrator: sreq.dsp.SplIntegrator.new(0.080),
+        ring: std.Vec.with_capacity<f32>(8192u64),
+        scratch: std.Vec.filled<f32>(4096u64, 0.0_f32),
+        channel_mode: config.channel_mode,
+        level_dbfs: config.level_dbfs,
+        max_sec: std.f64.max(config.max_duration_sec, 5.0),
+        armed: false,
+        started_ns: 0u64,
+        settle_deadline_ns: 0u64,
+        last_send_ns: 0u64,
+        stop_requested: false,
+        done: false,
+        pending_failed: "",
+    }
+    let in_devs = enumerate_devices(1)
+    let out_devs = enumerate_devices(0)
+    let in_opt = find_input_device(in_devs, config.input_device)
+    let out_opt = find_output_device(out_devs, config.output_device)
+    let .Some(in_dev) = in_opt else {
+        s.pending_failed = "Kein Mikrofon (UMIK-1) gefunden"
+        s.done = true
+        return s
+    }
+    let .Some(out_dev) = out_opt else {
+        s.pending_failed = "Kein AusgabegerÃ¤t gefunden"
+        s.done = true
+        return s
+    }
+    s.session = session_open_raw(in_dev.id, true, out_dev.id, true)
+    let se = s.session
+    let start_res = se.start()
+    s.session = se
+    let start_err = ""
+    match start_res {
+        .Ok(_) => {}
+        .Err(e) => { start_err = e }
+    }
+    if !start_err.is_empty() {
+        s.pending_failed = start_error_text(start_err, false)
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    let out_sr = s.session.out_sr
+    let in_sr = s.session.in_sr
+    // Stationary band-limited pink noise loop at the actual output rate.
+    let loop_samples = sreq.dsp.generate_pink_noise_loop(out_sr, 4.0, s.level_dbfs)
+    let rc = s.session.set_playback(loop_samples.view_of(), true, s.channel_mode)
+    if rc != 0i32 {
+        s.pending_failed = "Failed to start output stream: playback buffer failed (status=${rc})"
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    s.analyzer = sreq.dsp.LiveSplAnalyzer.new(in_sr, config.calibration)
+    s.integrator = sreq.dsp.SplIntegrator.new(0.080)
+    s.settle_deadline_ns = now_ns + 250_000_000u64
+    s
+}
+
+pub fn LevelCheckSession.is_running(s: LevelCheckSession) -> bool {
+    !s.done
+}
+
+/// Advance the level check. Call every ~80 ms. Sends at most one `Level`
+/// every 70 ms; emits `Finished` on stop or when max_sec elapses.
+pub fn LevelCheckSession.poll(mut s: LevelCheckSession, now_ns: u64) -> Vec<LevelCheckEvent> needs { sreq.audio.NativeAudio } {
+    let events: Vec<LevelCheckEvent> = []
+    if !s.pending_failed.is_empty() {
+        events.push(LevelCheckEvent.Failed(s.pending_failed.clone()))
+        s.pending_failed = ""
+        return events
+    }
+    if s.done {
+        return events
+    }
+    if s.stop_requested {
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(LevelCheckEvent.Finished)
+        return events
+    }
+    if s.session.h != 0u64 {
+        match s.session.status_failed() {
+            .Some(msg) => {
+                let se_close = s.session
+                se_close.close()
+                s.session = Session.empty()
+                s.done = true
+                events.push(LevelCheckEvent.Failed(msg))
+                return events
+            }
+            .None => {}
+        }
+    }
+
+    if !s.armed {
+        if now_ns < s.settle_deadline_ns {
+            return events
+        }
+        // Discard pre-settle capture so the first window is post-play audio.
+        let discard: Vec<f32> = []
+        let se = s.session
+        let drained = se.drain(mut s.scratch, mut discard)
+        if drained < 0i64 {
+            match se.status_failed() {
+                .Some(msg) => {
+                    let se_close = s.session
+                    se_close.close()
+                    s.session = Session.empty()
+                    s.done = true
+                    events.push(LevelCheckEvent.Failed(msg))
+                    return events
+                }
+                .None => {}
+            }
+        }
+        s.session.set_playing(true)
+        s.started_ns = now_ns
+        s.last_send_ns = now_ns
+        s.armed = true
+        // Rust waits 80 ms before the first analysis tick.
+        return events
+    }
+
+    let elapsed = if now_ns > s.started_ns {
+        (now_ns - s.started_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+    if elapsed >= s.max_sec {
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(LevelCheckEvent.Finished)
+        return events
+    }
+
+    let se = s.session
+    let got = se.drain(mut s.scratch, mut s.ring)
+    if got < 0i64 {
+        let msg = match se.status_failed() {
+            .Some(m) => m,
+            .None => "Level check audio stream failed",
+        }
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(LevelCheckEvent.Failed(msg))
+        return events
+    }
+    if s.ring.len() > 8192u64 {
+        s.ring.drop_front(s.ring.len() - 8192u64)
+    }
+    if s.ring.len() < 1024u64 {
+        return events
+    }
+    if now_ns >= s.last_send_ns && now_ns - s.last_send_ns < 70_000_000u64 {
+        return events
+    }
+    s.last_send_ns = now_ns
+    let frame = s.analyzer.analyze(s.ring.view_of())
+    let reading = s.integrator.push(frame)
+    events.push(LevelCheckEvent.Level {
+        reading: reading,
+        elapsed_sec: elapsed.to_f32(),
+        max_sec: s.max_sec.to_f32(),
+    })
+    events
+}
+
+/// Immediate stop (mirrors commit 00c10d8): mutes playback and stops the
+/// native threads right away; the next poll emits `Finished`.
+pub fn LevelCheckSession.stop(mut s: LevelCheckSession) needs { sreq.audio.NativeAudio } {
+    if s.done || s.stop_requested {
+        return
+    }
+    s.stop_requested = true
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        NativeAudio.session_stop(s.session.h)
+    }
+}
+
+pub fn LevelCheckSession.abort(mut s: LevelCheckSession) needs { sreq.audio.NativeAudio } {
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+    }
+    s.done = true
+    s.stop_requested = false
+    s.pending_failed = ""
+}
+
+// ---------------------------------------------------------------------------
+// TruePlay spatial scan
+// ---------------------------------------------------------------------------
+
+pub struct TruePlayConfig {
+    pub input_device: Option<str>
+    pub output_device: Option<str>
+    pub max_duration_sec: f64
+    pub level_dbfs: f64
+    pub channel_mode: OutputChannelMode
+    pub calibration: Option<sreq.calibration.CalibrationFile>
+}
+
+pub enum TruePlayEvent {
+    Frame {
+        elapsed_sec: f32
+        max_sec: f32
+        frames_captured: u64
+        stability_pct: f32
+        rms_dbfs: f32
+        live_response: sreq.dsp.FrequencyResponse
+    }
+    Completed {
+        result: sreq.dsp.MeasurementResult
+        frames_captured: u64
+    }
+    Failed(str)
+}
+
+pub struct TruePlaySession {
+    session: Session
+    acc: sreq.dsp.TruePlayAccumulator
+    ring: Vec<f32>
+    scratch: Vec<f32>
+    max_ring: u64
+    latest_rms: f32
+    max_sec: f64
+    in_sr: u32
+    out_sr: u32
+    channel_mode: OutputChannelMode
+    calibration: Option<sreq.calibration.CalibrationFile>
+    armed: bool
+    started_ns: u64
+    settle_deadline_ns: u64
+    stop_requested: bool
+    done: bool
+    pending_failed: str
+    has_resp: bool
+    last_resp: sreq.dsp.FrequencyResponse
+}
+
+pub fn TruePlaySession.new(config: TruePlayConfig, now_ns: u64) -> TruePlaySession needs { sreq.audio.NativeAudio } {
+    let dummy_grid: Vec<f64> = std.Vec.filled<f64>(240u64, 1.0)
+    let s = TruePlaySession {
+        session: Session.empty(),
+        acc: sreq.dsp.TruePlayAccumulator.new(48000u32, dummy_grid),
+        ring: std.Vec.with_capacity<f32>(96000u64),
+        scratch: std.Vec.filled<f32>(4096u64, 0.0_f32),
+        max_ring: 96000u64,
+        latest_rms: -90.0_f32,
+        max_sec: std.f64.max(config.max_duration_sec, 3.0),
+        in_sr: 0u32,
+        out_sr: 0u32,
+        channel_mode: config.channel_mode,
+        calibration: config.calibration.clone(),
+        armed: false,
+        started_ns: 0u64,
+        settle_deadline_ns: 0u64,
+        stop_requested: false,
+        done: false,
+        pending_failed: "",
+        has_resp: false,
+        last_resp: sreq.dsp.FrequencyResponse { freqs: [], spl_db: [], label: "" },
+    }
+    let in_devs = enumerate_devices(1)
+    let out_devs = enumerate_devices(0)
+    let in_opt = find_input_device(in_devs, config.input_device)
+    let out_opt = find_output_device(out_devs, config.output_device)
+    let .Some(in_dev) = in_opt else {
+        s.pending_failed = "No audio input device (UMIK-1) found"
+        s.done = true
+        return s
+    }
+    let .Some(out_dev) = out_opt else {
+        s.pending_failed = "No audio output device found"
+        s.done = true
+        return s
+    }
+    s.session = session_open_raw(in_dev.id, true, out_dev.id, true)
+    let se = s.session
+    let start_res = se.start()
+    s.session = se
+    let start_err = ""
+    match start_res {
+        .Ok(_) => {}
+        .Err(e) => { start_err = e }
+    }
+    if !start_err.is_empty() {
+        s.pending_failed = start_error_text(start_err, false)
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    let out_sr = s.session.out_sr
+    let in_sr = s.session.in_sr
+    s.out_sr = out_sr
+    s.in_sr = in_sr
+    let (loop_samples, ref_power_grid) = sreq.dsp.generate_trueplay_loop(out_sr, 4.0, config.level_dbfs)
+    s.acc = sreq.dsp.TruePlayAccumulator.new(out_sr, ref_power_grid)
+    s.max_ring = (in_sr.to_f64() * 2.0).to_u64()
+    if s.max_ring < 1024u64 {
+        s.max_ring = 1024u64
+    }
+    let rc = s.session.set_playback(loop_samples.view_of(), true, s.channel_mode)
+    if rc != 0i32 {
+        s.pending_failed = "Failed to start output stream: playback buffer failed (status=${rc})"
+        s.done = true
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        return s
+    }
+    s.settle_deadline_ns = now_ns + 250_000_000u64
+    s
+}
+
+pub fn TruePlaySession.is_running(s: TruePlaySession) -> bool {
+    !s.done
+}
+
+pub fn TruePlaySession.frames_captured(s: TruePlaySession) -> u64 {
+    s.acc.frames_captured
+}
+
+pub fn TruePlaySession.stability_pct(s: TruePlaySession) -> f32 {
+    s.acc.stability_pct
+}
+
+fn TruePlaySession.push_samples(mut s: TruePlaySession, samples: [f32], elapsed_sec: f32, mut events: Vec<TruePlayEvent>) {
+    if samples.len() < s.acc.fft_len {
+        return
+    }
+    let maybe_resp = s.acc.push_frame(samples, s.calibration)
+    match maybe_resp {
+        .Some(resp) => {
+            s.last_resp = resp
+            s.has_resp = true
+            events.push(TruePlayEvent.Frame {
+                elapsed_sec: elapsed_sec,
+                max_sec: s.max_sec.to_f32(),
+                frames_captured: s.acc.frames_captured,
+                stability_pct: s.acc.stability_pct,
+                rms_dbfs: s.latest_rms,
+                live_response: s.last_resp.clone(),
+            })
+        }
+        .None => {}
+    }
+}
+
+fn TruePlaySession.finalize(mut s: TruePlaySession, mut events: Vec<TruePlayEvent>) needs { sreq.audio.NativeAudio } {
+    let se_close = s.session
+    se_close.close()
+    s.session = Session.empty()
+    s.done = true
+    if s.acc.frames_captured >= 3u64 && s.has_resp {
+        let cal_used: Option<str> = match s.calibration {
+            .Some(c) => .Some(c.display_name.clone()),
+            .None => .None,
+        }
+        let result = sreq.dsp.MeasurementResult {
+            raw_response: s.last_resp.clone(),
+            sample_rate: s.out_sr,
+            latency_ms: 0.0,
+            peak_snr_db: 40.0,
+            calibration_used: cal_used,
+            is_simulated: false,
+        }
+        events.push(TruePlayEvent.Completed {
+            result: result,
+            frames_captured: s.acc.frames_captured,
+        })
+    } else {
+        events.push(TruePlayEvent.Failed(
+            "Too few valid TruePlay frames captured (${s.acc.frames_captured}) â€” check UMIK-1 level and try again.",
+        ))
+    }
+}
+
+/// Advance the spatial scan. Call every ~180 ms.
+pub fn TruePlaySession.poll(mut s: TruePlaySession, now_ns: u64) -> Vec<TruePlayEvent> needs { sreq.audio.NativeAudio } {
+    let events: Vec<TruePlayEvent> = []
+    if !s.pending_failed.is_empty() {
+        events.push(TruePlayEvent.Failed(s.pending_failed.clone()))
+        s.pending_failed = ""
+        return events
+    }
+    if s.done {
+        return events
+    }
+
+    if !s.armed {
+        if s.stop_requested {
+            // Rust: stop during the 250 ms settle returns Ok without event.
+            let se_close = s.session
+            se_close.close()
+            s.session = Session.empty()
+            s.done = true
+            return events
+        }
+        if now_ns < s.settle_deadline_ns {
+            return events
+        }
+        let discard: Vec<f32> = []
+        let se = s.session
+        let drained = se.drain(mut s.scratch, mut discard)
+        if drained < 0i64 {
+            match se.status_failed() {
+                .Some(msg) => {
+                    let se_close = s.session
+                    se_close.close()
+                    s.session = Session.empty()
+                    s.done = true
+                    events.push(TruePlayEvent.Failed(stream_error_prefix(msg)))
+                    return events
+                }
+                .None => {}
+            }
+        }
+        s.session.set_playing(true)
+        s.started_ns = now_ns
+        s.armed = true
+        // Rust waits 180 ms before the first analysis tick.
+        return events
+    }
+
+    let elapsed = if now_ns > s.started_ns {
+        (now_ns - s.started_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+    if s.stop_requested || elapsed >= s.max_sec {
+        s.finalize(mut events)
+        return events
+    }
+
+    if s.session.h != 0u64 {
+        match s.session.status_failed() {
+            .Some(msg) => {
+                let se_close = s.session
+                se_close.close()
+                s.session = Session.empty()
+                s.done = true
+                events.push(TruePlayEvent.Failed(stream_error_prefix(msg)))
+                return events
+            }
+            .None => {}
+        }
+    }
+
+    let prev_len = s.ring.len()
+    let se = s.session
+    let got = se.drain(mut s.scratch, mut s.ring)
+    if got < 0i64 {
+        let msg = match se.status_failed() {
+            .Some(m) => m,
+            .None => "TruePlay input stream failed",
+        }
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+        s.done = true
+        events.push(TruePlayEvent.Failed(stream_error_prefix(msg)))
+        return events
+    }
+    if s.ring.len() > prev_len {
+        s.latest_rms = chunk_rms_dbfs(s.ring, prev_len)
+    }
+    if s.ring.len() > s.max_ring {
+        s.ring.drop_front(s.ring.len() - s.max_ring)
+    }
+    if s.ring.is_empty() {
+        return events
+    }
+
+    if s.in_sr != s.out_sr {
+        let ratio_in = s.in_sr.to_f64() / s.out_sr.to_f64()
+        let needed_in = std.f64.ceil(s.acc.fft_len.to_f64() * ratio_in).to_u64() + 32u64
+        let start = if s.ring.len() > needed_in { s.ring.len() - needed_in } else { 0u64 }
+        let tail_slice = s.ring.view_of()[start..s.ring.len()]
+        let resampled = resample_sinc(tail_slice, s.in_sr, s.out_sr)
+        s.push_samples(resampled.view_of(), elapsed.to_f32(), mut events)
+    } else {
+        let samples_ok = s.ring.len() >= s.acc.fft_len
+        if samples_ok {
+            s.push_samples(s.ring.view_of(), elapsed.to_f32(), mut events)
+        }
+    }
+    events
+}
+
+/// Finish or cancel the scan: silence immediately; next poll emits
+/// `Completed` (when >= 3 valid frames were captured) or `Failed`.
+pub fn TruePlaySession.stop(mut s: TruePlaySession) needs { sreq.audio.NativeAudio } {
+    if s.done || s.stop_requested {
+        return
+    }
+    s.stop_requested = true
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        NativeAudio.session_stop(s.session.h)
+    }
+}
+
+pub fn TruePlaySession.finish(mut s: TruePlaySession) needs { sreq.audio.NativeAudio } {
+    s.stop()
+}
+
+pub fn TruePlaySession.cancel(mut s: TruePlaySession) needs { sreq.audio.NativeAudio } {
+    s.stop()
+}
+
+pub fn TruePlaySession.abort(mut s: TruePlaySession) needs { sreq.audio.NativeAudio } {
+    if s.session.h != 0u64 {
+        s.session.set_playing(false)
+        let se_close = s.session
+        se_close.close()
+        s.session = Session.empty()
+    }
+    s.done = true
+    s.stop_requested = false
+    s.pending_failed = ""
+}
+
+// ---------------------------------------------------------------------------
+// AudioEngine: optional single-threaded aggregator for AppState
+// ---------------------------------------------------------------------------
+//
+// Holds at most one active job per feature. Drive it from `Msg.AudioTick`:
+//   `let evs = s.audio.poll_sweep(now_ns)` then reschedule
+//   `ui.Cmds.after(std.time.millis(50), Msg.AudioTick)` while
+//   `s.audio.has_active_job()`. Call `cancel_sweep` / `stop_level` /
+//   `finish_trueplay` to request an orderly stop (event arrives on next poll),
+//   and `shutdown()` on exit to silence + close everything immediately.
+
+pub struct AudioEngine {
+    pub sweep: Option<SweepSession>
+    pub meter: Option<LiveMeterSession>
+    pub level: Option<LevelCheckSession>
+    pub trueplay: Option<TruePlaySession>
+}
+
+pub fn AudioEngine.new() -> AudioEngine {
+    AudioEngine { sweep: .None, meter: .None, level: .None, trueplay: .None }
+}
+
+pub fn AudioEngine.has_active_job(e: AudioEngine) -> bool {
+    e.sweep.is_some() || e.meter.is_some() || e.level.is_some() || e.trueplay.is_some()
+}
+
+// --- sweep ---------------------------------------------------------------
+
+pub fn AudioEngine.start_sweep(mut e: AudioEngine, config: SweepConfig, now_ns: u64) needs { sreq.audio.NativeAudio } {
+    e.abort_sweep()
+    e.sweep = .Some(SweepSession.new(config, now_ns))
+}
+
+pub fn AudioEngine.poll_sweep(mut e: AudioEngine, now_ns: u64) -> Vec<SweepEvent> needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.sweep, .None)
+    match move taken {
+        .Some(job) => {
+            let evs = job.poll(now_ns)
+            if job.is_running() {
+                e.sweep = .Some(job)
+            }
+            evs
+        }
+        .None => []
+    }
+}
+
+pub fn AudioEngine.cancel_sweep(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.sweep, .None)
+    match move taken {
+        .Some(job) => {
+            job.cancel()
+            e.sweep = .Some(job)
+        }
+        .None => {}
+    }
+}
+
+pub fn AudioEngine.abort_sweep(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.sweep, .None)
+    match move taken {
+        .Some(job) => { job.abort() }
+        .None => {}
+    }
+}
+
+// --- live meter ----------------------------------------------------------
+
+pub fn AudioEngine.start_meter(mut e: AudioEngine, config: LiveMeterConfig) needs { sreq.audio.NativeAudio } {
+    e.abort_meter()
+    e.meter = .Some(LiveMeterSession.new(config))
+}
+
+pub fn AudioEngine.poll_meter(mut e: AudioEngine, now_ns: u64) -> Vec<LiveMeterEvent> needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.meter, .None)
+    match move taken {
+        .Some(job) => {
+            let evs = job.poll(now_ns)
+            if job.is_running() {
+                e.meter = .Some(job)
+            }
+            evs
+        }
+        .None => []
+    }
+}
+
+pub fn AudioEngine.reset_meter(mut e: AudioEngine) {
+    let taken = std.mem.replace(mut e.meter, .None)
+    match move taken {
+        .Some(job) => {
+            job.reset()
+            e.meter = .Some(job)
+        }
+        .None => {}
+    }
+}
+
+pub fn AudioEngine.stop_meter(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    // Rust's live meter emits no event on stop, so close immediately.
+    e.abort_meter()
+}
+
+pub fn AudioEngine.abort_meter(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.meter, .None)
+    match move taken {
+        .Some(job) => { job.abort() }
+        .None => {}
+    }
+}
+
+// --- level check ---------------------------------------------------------
+
+pub fn AudioEngine.start_level(mut e: AudioEngine, config: LevelCheckConfig, now_ns: u64) needs { sreq.audio.NativeAudio } {
+    e.abort_level()
+    e.level = .Some(LevelCheckSession.new(config, now_ns))
+}
+
+pub fn AudioEngine.poll_level(mut e: AudioEngine, now_ns: u64) -> Vec<LevelCheckEvent> needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.level, .None)
+    match move taken {
+        .Some(job) => {
+            let evs = job.poll(now_ns)
+            if job.is_running() {
+                e.level = .Some(job)
+            }
+            evs
+        }
+        .None => []
+    }
+}
+
+pub fn AudioEngine.stop_level(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.level, .None)
+    match move taken {
+        .Some(job) => {
+            job.stop()
+            e.level = .Some(job)
+        }
+        .None => {}
+    }
+}
+
+pub fn AudioEngine.abort_level(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.level, .None)
+    match move taken {
+        .Some(job) => { job.abort() }
+        .None => {}
+    }
+}
+
+// --- trueplay ------------------------------------------------------------
+
+pub fn AudioEngine.start_trueplay(mut e: AudioEngine, config: TruePlayConfig, now_ns: u64) needs { sreq.audio.NativeAudio } {
+    e.abort_trueplay()
+    e.trueplay = .Some(TruePlaySession.new(config, now_ns))
+}
+
+pub fn AudioEngine.poll_trueplay(mut e: AudioEngine, now_ns: u64) -> Vec<TruePlayEvent> needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.trueplay, .None)
+    match move taken {
+        .Some(job) => {
+            let evs = job.poll(now_ns)
+            if job.is_running() {
+                e.trueplay = .Some(job)
+            }
+            evs
+        }
+        .None => []
+    }
+}
+
+pub fn AudioEngine.finish_trueplay(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.trueplay, .None)
+    match move taken {
+        .Some(job) => {
+            job.stop()
+            e.trueplay = .Some(job)
+        }
+        .None => {}
+    }
+}
+
+pub fn AudioEngine.cancel_trueplay(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    e.finish_trueplay()
+}
+
+pub fn AudioEngine.abort_trueplay(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    let taken = std.mem.replace(mut e.trueplay, .None)
+    match move taken {
+        .Some(job) => { job.abort() }
+        .None => {}
+    }
+}
+
+// --- global --------------------------------------------------------------
+
+pub fn AudioEngine.shutdown(mut e: AudioEngine) needs { sreq.audio.NativeAudio } {
+    e.abort_sweep()
+    e.abort_meter()
+    e.abort_level()
+    e.abort_trueplay()
+}

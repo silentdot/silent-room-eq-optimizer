@@ -1,0 +1,1309 @@
+/// Analyzer, filter controls and measurement history.
+namespace sreq.ui_view_review
+
+// ── Formatting helpers ──────────────────────────────────────────────────────
+
+priv fn fmt0_f64(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 0u8)
+    out
+}
+
+priv fn fmt1_f64(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 1u8)
+    out
+}
+
+priv fn fmt2_f64(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 2u8)
+    out
+}
+
+priv fn fmt_signed1_f64(x: f64) -> str {
+    let s = fmt1_f64(x)
+    if s.starts_with("-") { s } else { "+${s}" }
+}
+
+priv fn fit_text<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if max_w <= 8.0_f32 { return "" }
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, font)
+    if ell_w > max_w { return "" }
+    let cut = text.len()
+    while cut > 0u64 {
+        cut -= 1u64
+        if std.text.is_char_boundary(text, cut) {
+            let piece: str = text[0u64..cut].clone()
+            if v.measure_text(piece, font) + ell_w <= max_w {
+                let out = ""
+                out.push(piece)
+                out.push(ell)
+                return out
+            }
+        }
+    }
+    ell
+}
+
+pub fn idx_to_hover(opt: Option<u64>) -> Option<f32> {
+    match opt {
+        .Some(i) => .Some(std.f32.clamp(i.to_f32() / 239.0_f32, 0.0_f32, 1.0_f32)),
+        .None => .None,
+    }
+}
+
+pub fn hover_to_idx(opt: Option<f32>) -> Option<u64> {
+    match opt {
+        .Some(x) => .Some(std.f32.round(std.f32.clamp(x, 0.0_f32, 1.0_f32) * 239.0_f32).to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn opt_str_eq(o: Option<str>, needle: str) -> bool {
+    match o {
+        .Some(v) => v == needle,
+        .None => false,
+    }
+}
+
+priv fn reduction_pct(before_rms_db: f64, after_rms_db: f64) -> f64 {
+    if before_rms_db > 0.01_f64 {
+        std.f64.max((1.0_f64 - after_rms_db / before_rms_db) * 100.0_f64, 0.0_f64)
+    } else {
+        0.0_f64
+    }
+}
+
+// ── Shared console typography helpers ───────────────────────────────────────
+
+priv fn style_section<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(sreq.ui_theme.LABEL_PT, ui.FACE_SEMIBOLD)
+        color: .Some(sreq.ui_theme.ink_primary())
+    })
+}
+
+priv fn style_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(sreq.ui_theme.TITLE_PT, ui.FACE_SEMIBOLD)
+        color: .Some(sreq.ui_theme.ink_primary())
+    })
+}
+
+priv fn style_subtle<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+        color: .Some(sreq.ui_theme.ink_muted())
+    })
+}
+
+priv fn style_field_label<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(11.5_f32, ui.FACE_MEDIUM)
+        color: .Some(sreq.ui_theme.ink_body())
+    })
+}
+
+priv fn style_mono<Msg>(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        font: sreq.ui_theme.font_tabular(11.5_f32, ui.FACE_MONO)
+        color: .Some(color)
+    })
+}
+
+priv fn section_text<Msg>(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = style_section(mut v)
+    v.text(key, label, st)
+}
+
+priv fn subtle_text<Msg>(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = style_subtle(mut v)
+    v.text(key, label, st)
+}
+
+priv fn field_label<Msg>(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = style_field_label(mut v)
+    v.text(key, label, st)
+}
+
+priv fn build_notice_block(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    s: sreq.ui_state.AppState,
+) {
+    match s.notice.clone() {
+        .Some(n) => {
+            let kind = match n.kind {
+                .Info => sreq.ui_widgets.NoticeKind.Info,
+                .Success => sreq.ui_widgets.NoticeKind.Success,
+                .Warning => sreq.ui_widgets.NoticeKind.Warning,
+                .Error => sreq.ui_widgets.NoticeKind.Error,
+            }
+            sreq.ui_widgets.notice_banner(
+                mut v,
+                key,
+                kind,
+                n.message.clone(),
+                sreq.ui_state.Msg.DismissNotice,
+            )
+        }
+        .None => {}
+    }
+}
+
+/// Bidirectional gain bar centered at 0 dB: warm tungsten right for boost, ice blue left for cut.
+priv fn gain_bar_widget(mut v: ui.View<sreq.ui_state.Msg>, gain_db: f64, enabled: bool, total_w: f32) {
+    let half_w = (total_w - 7.0_f32) * 0.5_f32
+    let mag = std.f32.clamp((std.f64.abs(gain_db) / 12.0_f64).to_f32(), 0.0_f32, 1.0_f32)
+    let bar_w = std.f32.max(mag * half_w, if mag > 0.01_f32 { 3.0_f32 } else { 0.0_f32 })
+    let is_boost = gain_db > 0.0_f64
+    let active_col = if !enabled {
+        sreq.ui_theme.grey_dot()
+    } else if is_boost {
+        sreq.ui_theme.accent_amber()
+    } else {
+        sreq.ui_theme.accent_sky()
+    }
+    let track_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_canvas())
+        border_w: 1.0_f32
+        border: .Some(sreq.ui_theme.border_subtle())
+        corners: .Capsule
+        pad: ui.Insets.xy(2.0_f32, 2.0_f32)
+    })
+    v.row("gain_meter", ui.Box {
+        w: .Fixed { pt: total_w }
+        h: .Fixed { pt: 8.5_f32 }
+        gap: 1.0_f32
+        align: .Center
+        style: track_st
+    }, |mut v| {
+        v.decorative()
+        v.row("cut_half", ui.Box { w: .Fixed { pt: half_w }, h: .Fill, justify: .End, align: .Center }, |mut v| {
+            if !is_boost && bar_w > 0.0_f32 {
+                let bst = v.style(ui.Style { bg: .Some(active_col), corners: .Capsule })
+                v.rect("cut_bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 4.0_f32 }, style: bst })
+            }
+        })
+        let tick_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_medium()) })
+        v.rect("zero_tick", ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: tick_st })
+        v.row("boost_half", ui.Box { w: .Fixed { pt: half_w }, h: .Fill, justify: .Start, align: .Center }, |mut v| {
+            if is_boost && bar_w > 0.0_f32 {
+                let bst = v.style(ui.Style { bg: .Some(active_col), corners: .Capsule })
+                v.rect("boost_bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 4.0_f32 }, style: bst })
+            }
+        })
+    })
+}
+
+/// Flush parametric band row inside the right Studio Inspector.
+priv fn inspector_filter_row(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    index: u64,
+    f: sreq.eq.BiquadFilter,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if index % 2u64 == 0u64 { sreq.ui_theme.bg_tile() } else { ui.Color.clear() })
+        radius: 5.0_f32
+        pad: ui.Insets.xy(9.0_f32, 7.0_f32)
+        opacity: if f.enabled { 1.0_f32 } else { 0.45_f32 }
+    })
+    let type_tone = match f.filter_type {
+        .Peaking => sreq.ui_widgets.PillTone.Muted,
+        .LowShelf => sreq.ui_widgets.PillTone.Sky,
+        .HighShelf => sreq.ui_widgets.PillTone.Emerald,
+    }
+    let gain_color = if f.gain_db > 0.0_f64 {
+        sreq.ui_theme.accent_amber()
+    } else {
+        sreq.ui_theme.accent_sky()
+    }
+    v.col_ix(index, ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32, style: row_st }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32, align: .Center }, |mut v| {
+            let num_st = style_subtle(mut v)
+            v.col("num_col", ui.Box { w: .Fixed { pt: 22.0_f32 }, h: .Hug }, |mut v| {
+                v.text("num", "F${index + 1u64}", num_st)
+            })
+            v.col("type_col", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                sreq.ui_widgets.badge_pill(mut v, "type_badge", f.filter_type.apo_code(), type_tone)
+            })
+            let freq_st = style_mono(mut v, sreq.ui_theme.ink_primary())
+            v.text_box("freq", "${fmt1_f64(f.freq_hz)} Hz", .Fill, .Hug, freq_st)
+            v.col("toggle_col", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                sreq.ui_widgets.button(
+                    mut v,
+                    "toggle",
+                    if f.enabled { "Ein" } else { "Aus" },
+                    sreq.ui_widgets.ButtonSpec {
+                        kind: if f.enabled { .Neutral } else { .GhostMuted }
+                        size: .Mini
+                        radius: 4.5_f32
+                    },
+                    sreq.ui_state.Msg.ToggleFilter(index),
+                )
+            })
+        })
+        v.row("bot", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32, align: .Center }, |mut v| {
+            let gain_st = style_mono(mut v, gain_color)
+            v.text_box("gain", "${fmt_signed1_f64(f.gain_db)} dB", .Fixed { pt: 60.0_f32 }, .Hug, gain_st)
+            gain_bar_widget(mut v, f.gain_db, f.enabled, 96.0_f32)
+            v.spacer("q_sp", .Fill, .Fixed { pt: 0.0_f32 })
+            let q_st = style_mono(mut v, sreq.ui_theme.ink_muted())
+            v.text_box("q", "Q ${fmt2_f64(f.q)}", .Hug, .Hug, q_st)
+        })
+    })
+}
+
+priv fn history_filter_row(
+    wide: bool,
+    mut v: ui.View<sreq.ui_state.Msg>,
+    index: u64,
+    f: sreq.eq.BiquadFilter,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if index % 2u64 == 0u64 { sreq.ui_theme.bg_tile() } else { ui.Color.clear() })
+        radius: 4.0_f32
+        pad: ui.Insets.xy(10.0_f32, 5.0_f32)
+        opacity: if f.enabled { 1.0_f32 } else { 0.48_f32 }
+    })
+    let type_tone = match f.filter_type {
+        .Peaking => sreq.ui_widgets.PillTone.Muted,
+        .LowShelf => sreq.ui_widgets.PillTone.Sky,
+        .HighShelf => sreq.ui_widgets.PillTone.Emerald,
+    }
+    let gain_color = if f.gain_db > 0.0_f64 { sreq.ui_theme.accent_amber() } else { sreq.ui_theme.accent_sky() }
+    v.row_ix(index, ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32, align: .Center, style: row_st }, |mut v| {
+        let num_st = style_subtle(mut v)
+        v.col("num_col", ui.Box { w: .Fixed { pt: 30.0_f32 }, h: .Hug }, |mut v| {
+            v.text("num", "F${index + 1u64}", num_st)
+        })
+        v.col("type_col", ui.Box { w: .Fixed { pt: 44.0_f32 }, h: .Hug }, |mut v| {
+            sreq.ui_widgets.badge_pill(mut v, "type_badge", f.filter_type.apo_code(), type_tone)
+        })
+        v.col("toggle_col", ui.Box { w: .Fixed { pt: 48.0_f32 }, h: .Hug }, |mut v| {
+            sreq.ui_widgets.badge_pill(
+                mut v,
+                "onoff_badge",
+                if f.enabled { "Ein" } else { "Aus" },
+                if f.enabled { .Emerald } else { .Muted },
+            )
+        })
+        let freq_st = style_mono(mut v, sreq.ui_theme.ink_primary())
+        v.text_box("freq", "${fmt1_f64(f.freq_hz)} Hz", .Fixed { pt: 84.0_f32 }, .Hug, freq_st)
+        let gain_st = style_mono(mut v, gain_color)
+        v.text_box("gain", "${fmt_signed1_f64(f.gain_db)} dB", .Fixed { pt: 72.0_f32 }, .Hug, gain_st)
+        if wide { gain_bar_widget(mut v, f.gain_db, f.enabled, 96.0_f32) }
+        let q_st = style_mono(mut v, sreq.ui_theme.ink_muted())
+        v.text_box("q", "Q ${fmt2_f64(f.q)}", .Fixed { pt: 60.0_f32 }, .Hug, q_st)
+    })
+}
+
+priv fn filter_markers(sol: sreq.eq.EqSolution) -> Vec<sreq.ui_charts.FilterMarker> {
+    let markers: Vec<sreq.ui_charts.FilterMarker> = []
+    for i in 0..sol.filters.len() {
+        let f = sol.filters[i]
+        if f.enabled {
+            let col = if f.gain_db > 0.0_f64 {
+                sreq.ui_theme.accent_amber()
+            } else {
+                sreq.ui_theme.accent_sky()
+            }
+            markers.push(sreq.ui_charts.FilterMarker.new(
+                f.freq_hz,
+                f.gain_db,
+                "F${i + 1u64}",
+                col,
+            ))
+        }
+    }
+    markers
+}
+
+priv fn enabled_filter_count(sol: sreq.eq.EqSolution) -> u64 {
+    let count = 0u64
+    for i in 0..sol.filters.len() {
+        if sol.filters[i].enabled {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn build_fr_series(
+    smoothed: sreq.dsp.FrequencyResponse,
+    sol: sreq.eq.EqSolution,
+) -> Vec<sreq.ui_charts.ChartSeries> {
+    let freqs = smoothed.freqs.clone()
+    let series: Vec<sreq.ui_charts.ChartSeries> = []
+    let s_meas = sreq.ui_charts.ChartSeries.new(
+        "Gemessen",
+        freqs.clone(),
+        smoothed.spl_db.clone(),
+        sreq.ui_theme.accent_amber(),
+    ).with_style(1.85_f32, false)
+    let s_targ = sreq.ui_charts.ChartSeries.new(
+        "Ziel",
+        freqs.clone(),
+        sol.target_curve_db.clone(),
+        sreq.ui_theme.accent_sky(),
+    ).with_style(1.65_f32, true)
+    let s_pred = sreq.ui_charts.ChartSeries.new(
+        "Korrigiert",
+        freqs,
+        sol.predicted_db.clone(),
+        sreq.ui_theme.accent_mint(),
+    ).with_style(2.25_f32, false).with_fill(0.09_f32)
+    series.push(move s_meas)
+    series.push(move s_targ)
+    series.push(move s_pred)
+    series
+}
+
+priv fn build_eq_series(
+    move freqs: Vec<f64>,
+    move eq_curve_db: Vec<f64>,
+) -> Vec<sreq.ui_charts.ChartSeries> {
+    let eq_series: Vec<sreq.ui_charts.ChartSeries> = []
+    let s_eq = sreq.ui_charts.ChartSeries.new(
+        "EQ Transfer",
+        move freqs,
+        move eq_curve_db,
+        sreq.ui_theme.accent_violet(),
+    ).with_style(2.05_f32, false).with_fill(0.15_f32)
+    eq_series.push(move s_eq)
+    eq_series
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Screen 3 — Flush Mastering Analyzer & Studio Inspector
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub fn build_review_screen(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    content_w: f32,
+    content_h: f32,
+) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_canvas())
+    })
+    match (s.review_smoothed_cached(), s.solution.clone()) {
+        (.Some(smoothed), .Some(sol)) => {
+            let canvas_w = content_w - sreq.ui_theme.INSPECTOR_W - 1.0_f32
+
+            v.row("review_workspace", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 0.0_f32
+                style: root_st
+            }, |mut v| {
+                build_analyzer_canvas(mut v, s, smoothed, sol.clone(), canvas_w, content_h)
+                let div_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+                v.rect("inspector_div", ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: div_st })
+                build_studio_inspector(mut v, s, sol)
+            })
+        }
+        _ => {
+            v.col("review_empty_host", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 12.0_f32
+                pad: ui.Insets.all(24.0_f32)
+                style: root_st
+            }, |mut v| {
+                build_notice_block(mut v, "review_notice", s)
+                build_review_empty_state(mut v, content_w - 48.0_f32)
+            })
+        }
+    }
+}
+
+priv fn build_review_empty_state(mut v: ui.View<sreq.ui_state.Msg>, inner_w: f32) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_card())
+        border_w: 1.0_f32
+        border: .Some(sreq.ui_theme.border_subtle())
+        radius: 7.0_f32
+        pad: ui.Insets.all(36.0_f32)
+    })
+    v.col("review_empty", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0_f32
+        align: .Center
+        style: card_st
+    }, |mut v| {
+        let title_st = style_title(mut v)
+        v.label_styled("Noch keine Messung geladen", title_st)
+        let desc_st = style_subtle(mut v)
+        v.text_box(
+            "empty_desc",
+            "Miss deinen Raum oder lade die Demo.",
+            .Fixed { pt: std.f32.min(std.f32.max(inner_w - 72.0_f32, 160.0_f32), 540.0_f32) },
+            .Hug,
+            desc_st,
+        )
+        v.row("empty_actions", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 10.0_f32
+            align: .Center
+        }, |mut v| {
+            sreq.ui_widgets.button(
+                mut v,
+                "btn_empty_measure",
+                "Messung starten",
+                sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Md, icon: .Some(.Play) },
+                sreq.ui_state.Msg.NavMeasure,
+            )
+            sreq.ui_widgets.button(
+                mut v,
+                "btn_empty_demo",
+                "Demo laden",
+                sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Md, icon: .Some(.Sparkles) },
+                sreq.ui_state.Msg.RunDemo,
+            )
+        })
+    })
+}
+
+/// Seamless flush dual-pane oscilloscope directly on the matte obsidian canvas
+/// (zero outer SaaS card wrapper around the acoustic instruments).
+priv fn build_analyzer_canvas(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    smoothed: sreq.dsp.FrequencyResponse,
+    sol: sreq.eq.EqSolution,
+    canvas_w: f32,
+    content_h: f32,
+) {
+    let apo_ready = s.apo_status.installed && s.apo_status.writable
+    let active_bands = enabled_filter_count(sol)
+    let filters_total = sol.filters.len()
+
+    let inner_w = std.f32.max(canvas_w - 32.0_f32, 300.0_f32)
+    let plot_w = std.f32.max(inner_w - sreq.ui_charts.CHART_Y_AXIS_W, 140.0_f32)
+    // Reserve room for the toolbars, chart legends and frequency axes.
+    let available = content_h - 178.0_f32 - if s.notice.is_some() { 48.0_f32 } else { 0.0_f32 }
+    let eq_h = std.f32.clamp(std.f32.round(available * 0.25_f32), 104.0_f32, 210.0_f32)
+    let fr_h = std.f32.max(available - eq_h, 218.0_f32)
+
+    v.scroll("review_scroll", ui.Box {
+        w: .Fixed { pt: canvas_w }
+        h: .Fill
+        gap: 0.0_f32
+    }, |mut v| {
+        v.col("review_content", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0_f32
+            pad: ui.Insets.xy(16.0_f32, 12.0_f32)
+        }, |mut v| {
+            build_notice_block(mut v, "review_notice", s)
+
+            // Quiet single-purpose command row (no duplicated KPI pills)
+            v.row("review_actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0_f32
+                align: .Center
+            }, |mut v| {
+                section_text(mut v, "fr_title", "Frequenzgang")
+                v.spacer("actions_spacer", .Fill, .Fixed { pt: 0.0_f32 })
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_remeasure",
+                    if canvas_w < 490.0_f32 { "Messen" } else { "Neu messen" },
+                    sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Sm, icon: .Some(.RotateCcw) },
+                    sreq.ui_state.Msg.Remeasure,
+                )
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_confirm_permanent",
+                    if s.confirmed_permanent { "Profil gesichert" } else { "Profil sichern" },
+                    sreq.ui_widgets.ButtonSpec {
+                        kind: .Primary
+                        size: .Sm
+                        disabled: !apo_ready
+                        icon: .Some(if s.confirmed_permanent { .Check } else { .Save })
+                    },
+                    sreq.ui_state.Msg.ConfirmPermanent,
+                )
+            })
+
+            // Flush full-bleed oscilloscope stack (zero card box wrapping!)
+            v.col("fr_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32 }, |mut v| {
+                let series = build_fr_series(smoothed.clone(), sol.clone())
+                sreq.ui_charts.frequency_response_chart(
+                    mut v,
+                    "fr_chart",
+                    plot_w,
+                    fr_h,
+                    series.view_of(),
+                    .Some((52.0_f64, 96.0_f64)),
+                    idx_to_hover(s.fr_hover),
+                    |h| sreq.ui_state.Msg.ReviewFrHover(hover_to_idx(h)),
+                )
+
+                sreq.ui_widgets.divider_h(mut v, "scope_split_div")
+
+                v.row("eq_strip_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                    let dot_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.accent_violet()), corners: .Capsule })
+                    v.rect("eq_dot", ui.Box { w: .Fixed { pt: 10.0_f32 }, h: .Fixed { pt: 3.0_f32 }, style: dot_st })
+                    let tst = v.style(ui.Style {
+                        font: ui.Font.sized(11.5_f32, ui.FACE_SEMIBOLD)
+                        color: .Some(sreq.ui_theme.ink_primary())
+                    })
+                    v.text("eq_title", "Filterkurve", tst)
+                    subtle_text(mut v, "eq_bands_pill", "${active_bands} von ${filters_total} aktiv")
+                    v.spacer("eq_sp", .Fill, .Fixed { pt: 0.0_f32 })
+                })
+
+                let eq_series = build_eq_series(smoothed.freqs.clone(), sol.eq_curve_db.clone())
+                let markers = filter_markers(sol)
+                sreq.ui_charts.eq_curve_chart_docked(
+                    mut v,
+                    "eq_curve_chart",
+                    plot_w,
+                    eq_h,
+                    eq_series.view_of(),
+                    markers.view_of(),
+                    idx_to_hover(s.eq_hover),
+                    |h| sreq.ui_state.Msg.ReviewEqHover(hover_to_idx(h)),
+                )
+            })
+        })
+    })
+}
+
+priv fn build_studio_inspector(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    sol: sreq.eq.EqSolution,
+) {
+    let filters_total = sol.filters.len()
+    let active_bands = enabled_filter_count(sol)
+    let before = sol.before_rms_db
+    let after = sol.after_rms_db
+    let reduction = reduction_pct(before, after)
+
+    let target_idx = match s.target_curve {
+        .HarmanRoom => 0u64,
+        .StudioHouse => 1u64,
+        .Flat => 2u64,
+    }
+    let smooth_idx = match s.smoothing {
+        .Var => 0u64,
+        .Oct1_12 => 1u64,
+        .Oct1_6 => 2u64,
+        .Oct1_3 => 3u64,
+        .None => 4u64,
+    }
+    let range_idx = match s.freq_preset {
+        .BassSchroeder => 0u64,
+        .FullRange => 1u64,
+    }
+    let has_listen = s.listening_measurement.is_some()
+    let has_room = s.room_measurement.is_some()
+    let restore_disabled = !s.apo_status.installed
+        || !s.apo_status.writable
+        || (!s.apo_status.has_backup && !s.apo_status.has_peace)
+    let restore_label = s.apo.restore_label()
+    let short_backend = s.apo_status.short_name.clone()
+
+    let insp_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_sidebar())
+    })
+    v.col("studio_inspector", ui.Box {
+        w: .Fixed { pt: sreq.ui_theme.INSPECTOR_W }
+        h: .Fill
+        gap: 0.0_f32
+        style: insp_st
+    }, |mut v| {
+        let tab_hdr_st = v.style(ui.Style {
+            pad: ui.Insets.xy(14.0_f32, 11.0_f32)
+        })
+        v.col("inspector_tabs_wrap", ui.Box { w: .Fill, h: .Hug, style: tab_hdr_st }, |mut v| {
+            let show_filters = s.show_filter_details
+            sreq.ui_widgets.segmented_bar(
+                mut v,
+                "inspector_tab_seg",
+                ["Abstimmung", "Filter (${filters_total})"],
+                if show_filters { 1u64 } else { 0u64 },
+                sreq.ui_widgets.SegmentSpec { size: .Normal, fill: true },
+                |i| {
+                    let want_filters = i == 1u64
+                    if want_filters != show_filters {
+                        sreq.ui_state.Msg.ToggleFilterDetails
+                    } else {
+                        sreq.ui_state.Msg.Tick
+                    }
+                },
+            )
+        })
+        sreq.ui_widgets.divider_h(mut v, "insp_top_div")
+
+        v.scroll("inspector_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+            v.col("inspector_body", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 13.0_f32
+                pad: ui.Insets.all(14.0_f32)
+            }, |mut v| {
+                if !s.show_filter_details {
+                    // Open typographic 2×2 acoustic readouts (zero stat-box borders!)
+                    v.col("metrics_grid", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32 }, |mut v| {
+                        v.row("metrics_row_1", ui.Box { w: .Fill, h: .Hug, gap: 12.0_f32 }, |mut v| {
+                            sreq.ui_widgets.metric_tile(
+                                mut v,
+                                "metric_before",
+                                "Vorher RMS",
+                                "${fmt1_f64(before)} dB",
+                                sreq.ui_widgets.MetricSpec { tone: .Amber, compact: true },
+                            )
+                            sreq.ui_widgets.metric_tile(
+                                mut v,
+                                "metric_after",
+                                "Nachher RMS",
+                                "${fmt1_f64(after)} dB",
+                                sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                            )
+                        })
+                        v.row("metrics_row_2", ui.Box { w: .Fill, h: .Hug, gap: 12.0_f32 }, |mut v| {
+                            sreq.ui_widgets.metric_tile(
+                                mut v,
+                                "metric_error",
+                                "Abweichung",
+                                "-${fmt0_f64(reduction)}%",
+                                sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                            )
+                            sreq.ui_widgets.metric_tile(
+                                mut v,
+                                "metric_preamp",
+                                "Preamp",
+                                "${fmt_signed1_f64(sol.preamp_db)} dB",
+                                sreq.ui_widgets.MetricSpec { tone: .Default, compact: true },
+                            )
+                        })
+                    })
+
+                    sreq.ui_widgets.divider_h(mut v, "insp_div_1")
+
+                    // Messquelle / Companion Scan
+                    if has_listen && has_room {
+                        let src_idx = match s.active_eq_source {
+                            .ListeningPosition => 0u64,
+                            .RoomScan => 1u64,
+                            .Combined => 2u64,
+                        }
+                        v.col("zone_source_bar", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                            field_label(mut v, "eq_source_label", "Messquelle")
+                            sreq.ui_widgets.segmented_bar(
+                                mut v,
+                                "eq_source_seg",
+                                ["Hörpos.", "Raum", "Kombi"],
+                                src_idx,
+                                sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                                |i| sreq.ui_state.Msg.EqSourcePick(i),
+                            )
+                        })
+                    } else if has_listen && !has_room {
+                        v.col("zone_source_bar", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_add_room_scan",
+                                "Raum-Scan ergänzen",
+                                sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Mic) },
+                                sreq.ui_state.Msg.AddRoomScan,
+                            )
+                        })
+                    } else if has_room && !has_listen {
+                        v.col("zone_source_bar", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_add_listen_scan",
+                                "Hörposition ergänzen",
+                                sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Mic) },
+                                sreq.ui_state.Msg.AddListenScan,
+                            )
+                        })
+                    }
+
+                    v.col("ctrl_target", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                        field_label(mut v, "target_label", "Zielkurve")
+                        sreq.ui_widgets.segmented_bar(
+                            mut v,
+                            "review_target_seg",
+                            ["Harman", "Studio", "Flat"],
+                            target_idx,
+                            sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                            |i| sreq.ui_state.Msg.ReviewTargetPick(i),
+                        )
+                    })
+
+                    v.col("ctrl_range", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                        field_label(mut v, "range_label", "Korrekturbereich")
+                        sreq.ui_widgets.segmented_bar(
+                            mut v,
+                            "review_range_seg",
+                            ["Bass (<500 Hz)", "Gesamt"],
+                            range_idx,
+                            sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                            |i| sreq.ui_state.Msg.RangePick(i),
+                        )
+                    })
+
+                    v.col("ctrl_smooth", ui.Box { w: .Fill, h: .Hug, gap: 5.0_f32 }, |mut v| {
+                        field_label(mut v, "smooth_label", "Glättung")
+                        sreq.ui_widgets.segmented_bar(
+                            mut v,
+                            "review_smooth_seg",
+                            ["VAR", "1/12", "1/6", "1/3", "Raw"],
+                            smooth_idx,
+                            sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                            |i| sreq.ui_state.Msg.SmoothingPick(i),
+                        )
+                    })
+
+                    sreq.ui_widgets.divider_h(mut v, "insp_div_2")
+
+                    sreq.ui_widgets.slider_control(
+                        mut v,
+                        "bands_slider",
+                        "Filterbänder",
+                        "${sreq.ui_theme.fmt_u(s.profile.max_bands)}",
+                        s.profile.max_bands.to_f32(),
+                        sreq.ui_widgets.SliderSpec { min: 4.0_f32, max: 20.0_f32, step: 1.0_f32 },
+                        |val| sreq.ui_state.Msg.SetMaxBands(std.f32.round(val).to_u64()),
+                    )
+                    sreq.ui_widgets.slider_control(
+                        mut v,
+                        "boost_slider",
+                        "Maximaler Boost",
+                        "+${fmt1_f64(s.profile.max_boost_db)} dB",
+                        s.profile.max_boost_db.to_f32(),
+                        sreq.ui_widgets.SliderSpec { min: 0.0_f32, max: 6.0_f32, step: 0.5_f32 },
+                        |val| sreq.ui_state.Msg.SetMaxBoost(val.to_f64()),
+                    )
+
+                    sreq.ui_widgets.divider_h(mut v, "insp_div_3")
+
+                    v.col("inspector_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_apply_apo",
+                            "In ${short_backend} testen",
+                            sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Zap) },
+                            sreq.ui_state.Msg.ApplyToApo,
+                        )
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_export_config",
+                            "EQ exportieren",
+                            sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Download) },
+                            sreq.ui_state.Msg.ExportConfig,
+                        )
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_export_measurement",
+                            "Messung exportieren",
+                            sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Download) },
+                            sreq.ui_state.Msg.ExportMeasurement,
+                        )
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_restore_previous",
+                            restore_label,
+                            sreq.ui_widgets.ButtonSpec {
+                                kind: .Ghost
+                                size: .Sm
+                                fill: true
+                                disabled: restore_disabled
+                                icon: .Some(.RotateCcw)
+                            },
+                            sreq.ui_state.Msg.RestorePrevious,
+                        )
+                    })
+                } else {
+                    v.row("filter_rack_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                        field_label(mut v, "fr_rack_lbl", "Parametrische Bänder")
+                        v.spacer("fr_sp", .Fill, .Fixed { pt: 0.0_f32 })
+                        subtle_text(mut v, "fr_active_cnt", "${active_bands} von ${filters_total} aktiv")
+                    })
+                    v.col("filter_rows", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                        for i in 0..filters_total {
+                            inspector_filter_row(mut v, i, sol.filters[i])
+                        }
+                    })
+                }
+            })
+        })
+    })
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Screen 4 — History ("Verlauf") Flush Studio Archive
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub fn build_history_screen(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    content_w: f32,
+) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_canvas())
+    })
+    v.stack("history_root", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0_f32
+        style: root_st
+    }, |mut v| {
+        let apo_ready = s.apo_status.installed && s.apo_status.writable
+        let eq_on = s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        v.row("history_body", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0_f32
+        }, |mut v| {
+            build_history_list(mut v, s, eq_on)
+            let div_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+            v.rect("hist_split_v", ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: div_st })
+            match s.selected_history_entry() {
+                .Some(entry) => {
+                    build_history_detail(mut v, s, entry, content_w, apo_ready, eq_on)
+                }
+                .None => {
+                    v.col("history_detail_empty_wrap", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        pad: ui.Insets.all(24.0_f32)
+                    }, |mut v| {
+                        let card_st = v.style(ui.Style {
+                            bg: .Some(sreq.ui_theme.bg_card())
+                            border_w: 1.0_f32
+                            border: .Some(sreq.ui_theme.border_subtle())
+                            radius: 7.0_f32
+                            pad: ui.Insets.all(24.0_f32)
+                        })
+                        v.col("history_no_selection", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: 220.0_f32 }
+                            gap: 8.0_f32
+                            align: .Center
+                            justify: .Center
+                            style: card_st
+                        }, |mut v| {
+                            let title_st = style_title(mut v)
+                            v.label_styled("Keine Messung ausgewählt", title_st)
+                            let sub_st = style_subtle(mut v)
+                            v.label_styled(
+                                "Wähle links eine Messung für den Vergleich.",
+                                sub_st,
+                            )
+                        })
+                    })
+                }
+            }
+        })
+
+        if s.notice.is_some() {
+            let toast_w = std.f32.min(520.0_f32, std.f32.max(content_w - 32.0_f32, 260.0_f32))
+            v.col("hist_notice_overlay", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .End
+                align: .End
+                pad: ui.Insets.all(16.0_f32)
+            }, |mut v| {
+                v.col("hist_notice_pad", ui.Box {
+                    w: .Fixed { pt: toast_w }
+                    h: .Hug
+                }, |mut v| {
+                    build_notice_block(mut v, "history_notice", s)
+                })
+            })
+        }
+    })
+}
+
+priv fn build_history_list(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    eq_on: bool,
+) {
+    let count = s.history_entries.len()
+    let list_bg = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_sidebar()) })
+    v.scroll("history_list", ui.Box {
+        w: .Fixed { pt: 274.0_f32 }
+        h: .Fill
+        gap: 0.0_f32
+        style: list_bg
+    }, |mut v| {
+        v.col("list_inner", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32, pad: ui.Insets.all(10.0_f32) }, |mut v| {
+            v.row("list_header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0_f32
+                align: .Center
+                pad: ui.Insets.xy(6.0_f32, 4.0_f32)
+            }, |mut v| {
+                field_label(mut v, "list_header_title", "Messungen (${count})")
+                v.spacer("list_header_spacer", .Fill, .Fixed { pt: 0.0_f32 })
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_refresh_history",
+                    "Aktualisieren",
+                    sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Mini, icon: .Some(.RefreshCw) },
+                    sreq.ui_state.Msg.RefreshHistory,
+                )
+            })
+            v.row("list_import_row", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets.xy(4.0_f32, 2.0_f32)
+            }, |mut v| {
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_import_measurement",
+                    "Messung importieren",
+                    sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, fill: true, icon: .Some(.Upload) },
+                    sreq.ui_state.Msg.ImportMeasurement,
+                )
+            })
+            if count == 0u64 {
+                v.col("history_empty_list", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 6.0_f32
+                    pad: ui.Insets.xy(8.0_f32, 20.0_f32)
+                }, |mut v| {
+                    let tst = v.style(ui.Style {
+                        font: ui.Font.sized(sreq.ui_theme.LABEL_PT, ui.FACE_SEMIBOLD)
+                        color: .Some(sreq.ui_theme.ink_primary())
+                    })
+                    v.label_styled("Noch keine Messungen", tst)
+                    let dst = style_subtle(mut v)
+                    v.text_box(
+                        "empty_desc",
+                        "Jede abgeschlossene Raum-Messung wird automatisch hier abgelegt.",
+                        .Fill,
+                        .Hug,
+                        dst,
+                    )
+                })
+            } else {
+                for i in 0..count {
+                    let entry = s.history_entries[i].clone()
+                    let is_active = eq_on && opt_str_eq(s.active_history_id, entry.id)
+                    let is_selected = opt_str_eq(s.selected_history_id, entry.id)
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(if is_selected { sreq.ui_theme.bg_elevated() } else { ui.Color.clear() })
+                        hover_bg: .Some(sreq.ui_theme.hover_tint())
+                        pressed_bg: .Some(sreq.ui_theme.hover_tint_strong())
+                        radius: 8.0_f32
+                        pad: ui.Insets.xy(11.0_f32, 9.0_f32)
+                        transition: .Curve(motion.SNAP.enter)
+                    })
+                    let dot_color = if is_active {
+                        sreq.ui_theme.accent_mint()
+                    } else if is_selected {
+                        sreq.ui_theme.accent_tungsten()
+                    } else {
+                        sreq.ui_theme.grey_dot()
+                    }
+                    let is_active_copy = is_active
+                    let entry_id_click = entry.id.clone()
+                    let name_font = ui.Font.sized(13.5_f32, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                    let name_max = if is_active_copy { 126.0_f32 } else { 214.0_f32 }
+                    let name = fit_text(mut v, entry.name.clone(), name_font, name_max)
+                    let ts = entry.formatted_timestamp()
+                    v.col_ix(i, ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 4.0_f32
+                        style: card_st
+                    }, |mut v| {
+                        v.on_click(sreq.ui_state.Msg.SelectHistoryEntry(entry_id_click))
+                        v.row("title_row", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: 24.0_f32 }
+                            gap: 6.0_f32
+                            align: .Center
+                        }, |mut v| {
+                            sreq.ui_widgets.status_dot(mut v, "dot", dot_color, 6.0_f32)
+                            let nst = v.style(ui.Style {
+                                font: name_font
+                                color: .Some(sreq.ui_theme.ink_primary())
+                            })
+                            v.text_box("name", name, .Fill, .Hug, nst)
+                            if is_active_copy {
+                                let short_tc = match s.active_history_target {
+                                    .HarmanRoom => "Harman",
+                                    .StudioHouse => "Studio",
+                                    .Flat => "Flat",
+                                }
+                                sreq.ui_widgets.badge_pill(
+                                    mut v,
+                                    "active_pill",
+                                    "Aktiv (${short_tc})",
+                                    .Emerald,
+                                )
+                            }
+                        })
+                        let ts_st = v.style(ui.Style {
+                            font: sreq.ui_theme.font_tabular(12.0_f32, ui.FACE_REGULAR)
+                            color: .Some(sreq.ui_theme.ink_muted())
+                        })
+                        v.row("meta_row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            v.spacer("indent", .Fixed { pt: 12.0_f32 }, .Fixed { pt: 0.0_f32 })
+                            v.text_box("meta", ts, .Fill, .Hug, ts_st)
+                        })
+                    })
+                }
+            }
+        })
+    })
+}
+
+priv fn build_history_detail(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    entry: sreq.history.MeasurementHistoryEntry,
+    content_w: f32,
+    apo_ready: bool,
+    eq_on: bool,
+) {
+    let detail_w = std.f32.max(content_w + 28.0_f32 - 275.0_f32, 320.0_f32)
+    let inner_w = std.f32.max(detail_w - 36.0_f32, 260.0_f32)
+    let plot_w = std.f32.max(inner_w - sreq.ui_charts.CHART_Y_AXIS_W, 140.0_f32)
+    let is_active_pair = eq_on
+        && opt_str_eq(s.active_history_id, entry.id)
+        && s.active_history_target == s.history_target_curve
+    let target_idx = match s.history_target_curve {
+        .HarmanRoom => 0u64,
+        .StudioHouse => 1u64,
+        .Flat => 2u64,
+    }
+    let entry_id_del = entry.id.clone()
+
+    v.scroll("history_detail", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0_f32
+    }, |mut v| {
+        v.col("detail_inner", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 12.0_f32
+            pad: ui.Insets.xy(18.0_f32, 14.0_f32)
+        }, |mut v| {
+            // Flush detail header + profile switcher
+            v.col("history_entry_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32 }, |mut v| {
+                v.row("entry_header_row", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0_f32
+                    align: .Center
+                }, |mut v| {
+                    v.col("entry_title_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0_f32 }, |mut v| {
+                        let title_st = style_title(mut v)
+                        let title_w = inner_w - if is_active_pair { 224.0_f32 } else { 330.0_f32 }
+                        let title = fit_text(mut v, entry.name.clone(), sreq.ui_theme.font_title(), title_w)
+                        v.text_box("entry_name", title, .Fill, .Hug, title_st)
+                        let ts = entry.formatted_timestamp()
+                        let cal_text = match entry.calibration_used.clone() {
+                            .Some(cal) => cal,
+                            .None => "Unkalibriert",
+                        }
+                        let meta_line = fit_text(
+                            mut v,
+                            "${ts}, ${entry.sample_rate} Hz, ${cal_text}",
+                            sreq.ui_theme.font_small(),
+                            std.f32.max(title_w, 120.0_f32),
+                        )
+                        let sub_st = style_subtle(mut v)
+                        v.text_box("entry_line2", meta_line, .Fill, .Hug, sub_st)
+                    })
+                    v.row("header_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                        if !is_active_pair {
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_history_apply",
+                                "Aktivieren",
+                                sreq.ui_widgets.ButtonSpec {
+                                    kind: .Primary
+                                    size: .Sm
+                                    disabled: !apo_ready
+                                    icon: .Some(.Check)
+                                },
+                                sreq.ui_state.Msg.ApplySelectedHistory,
+                            )
+                        }
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_history_export",
+                            "Exportieren",
+                            sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, icon: .Some(.Download) },
+                            sreq.ui_state.Msg.ExportMeasurement,
+                        )
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_history_delete",
+                            "Löschen",
+                            sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Sm, icon: .Some(.Trash2) },
+                            sreq.ui_state.Msg.DeleteHistoryEntry(entry_id_del),
+                        )
+                    })
+                })
+                v.row("profile_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32, align: .Center }, |mut v| {
+                    subtle_text(mut v, "profile_label", "Zielkurve")
+                    sreq.ui_widgets.segmented_bar(
+                        mut v,
+                        "history_target_seg",
+                        ["Harman", "Studio", "Flat"],
+                        target_idx,
+                        sreq.ui_widgets.SegmentSpec { size: .Compact, fill: false },
+                        |i| sreq.ui_state.Msg.HistoryTargetPick(i),
+                    )
+                    v.spacer("profile_spacer", .Fill, .Fixed { pt: 0.0_f32 })
+                    if is_active_pair {
+                        sreq.ui_widgets.badge_pill_dot(
+                            mut v,
+                            "status_badge",
+                            "Aktiv in ${s.apo_status.short_name}",
+                            .Emerald,
+                        )
+                    } else {
+                        subtle_text(mut v, "status_badge", "Vorschau")
+                    }
+                })
+            })
+
+            sreq.ui_widgets.divider_h(mut v, "hist_hdr_div")
+
+            match (s.history_smoothed_cached(), s.history_solution.clone()) {
+                (.Some(smoothed), .Some(sol)) => {
+                    let filters_total = sol.filters.len()
+                    let before = sol.before_rms_db
+                    let after = sol.after_rms_db
+                    let reduction = reduction_pct(before, after)
+
+                    let compact = inner_w < 520.0_f32
+                    v.row("history_metrics_row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: if compact { 6.0_f32 } else { 16.0_f32 }
+                        align: .Center
+                    }, |mut v| {
+                        sreq.ui_widgets.metric_tile(
+                            mut v,
+                            "hist_metric_before",
+                            if compact { "Vorher" } else { "Vorher RMS" },
+                            "${fmt1_f64(before)} dB",
+                            sreq.ui_widgets.MetricSpec { tone: .Amber, compact: true },
+                        )
+                        sreq.ui_widgets.metric_tile(
+                            mut v,
+                            "hist_metric_after",
+                            if compact { "Nachher" } else { "Nachher RMS" },
+                            "${fmt1_f64(after)} dB",
+                            sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                        )
+                        sreq.ui_widgets.metric_tile(
+                            mut v,
+                            "hist_metric_error",
+                            if compact { "Differenz" } else { "Abweichung" },
+                            "-${fmt0_f64(reduction)}%",
+                            sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                        )
+                        sreq.ui_widgets.metric_tile(
+                            mut v,
+                            "hist_metric_bands",
+                            "Bänder",
+                            "${enabled_filter_count(sol)} / ${filters_total}",
+                            sreq.ui_widgets.MetricSpec { tone: .Default, compact: true },
+                        )
+                        sreq.ui_widgets.metric_tile(
+                            mut v,
+                            "hist_metric_preamp",
+                            "Preamp",
+                            "${fmt_signed1_f64(sol.preamp_db)} dB",
+                            sreq.ui_widgets.MetricSpec { tone: .Default, compact: true },
+                        )
+                    })
+
+                    // Flush dual-pane oscilloscope (FR + aligned EQ Transfer Curve)
+                    v.col("history_fr_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                        v.row("history_fr_header", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0_f32
+                            align: .Center
+                        }, |mut v| {
+                            section_text(
+                                mut v,
+                                "history_fr_title",
+                                "Frequenzgang",
+                            )
+                            v.spacer("hist_fr_header_spacer", .Fill, .Fixed { pt: 0.0_f32 })
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_history_toggle_filters",
+                                if s.show_history_filters {
+                                    "Bänder ausblenden"
+                                } else {
+                                    "Bänder anzeigen"
+                                },
+                                sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Sm, icon: .Some(.SlidersHorizontal) },
+                                sreq.ui_state.Msg.ToggleHistoryFilters,
+                            )
+                        })
+                        let series = build_fr_series(smoothed.clone(), sol.clone())
+                        sreq.ui_charts.frequency_response_chart(
+                            mut v,
+                            "history_fr_chart",
+                            plot_w,
+                            sreq.ui_theme.CHART_FR_HISTORY_H,
+                            series.view_of(),
+                            .Some((52.0_f64, 96.0_f64)),
+                            idx_to_hover(s.history_fr_hover),
+                            |h| sreq.ui_state.Msg.HistoryFrHover(hover_to_idx(h)),
+                        )
+
+                        sreq.ui_widgets.divider_h(mut v, "hist_split_div")
+
+                        let eq_series = build_eq_series(smoothed.freqs.clone(), sol.eq_curve_db.clone())
+                        let markers = filter_markers(sol.clone())
+                        sreq.ui_charts.eq_curve_chart_docked(
+                            mut v,
+                            "history_eq_chart",
+                            plot_w,
+                            sreq.ui_theme.CHART_EQ_HISTORY_H,
+                            eq_series.view_of(),
+                            markers.view_of(),
+                            idx_to_hover(s.history_eq_hover),
+                            |h| sreq.ui_state.Msg.HistoryEqHover(hover_to_idx(h)),
+                        )
+                    })
+
+                    if s.show_history_filters {
+                        sreq.ui_widgets.divider_h(mut v, "hist_tbl_div")
+                        v.col("history_filter_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                            section_text(mut v, "history_eq_title", "Parametrische Bänder (${filters_total})")
+                            v.col("history_filter_rows", ui.Box { w: .Fill, h: .Hug, gap: 3.0_f32 }, |mut v| {
+                                for i in 0..filters_total {
+                                    history_filter_row(inner_w >= 520.0_f32, mut v, i, sol.filters[i])
+                                }
+                            })
+                        })
+                    }
+                }
+                _ => {}
+            }
+        })
+    })
+}

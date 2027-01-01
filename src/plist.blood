@@ -1,0 +1,1954 @@
+namespace sreq.plist
+
+// Self-contained Apple Property List (XML plist 1.0 + binary bplist00)
+// reader and writer in pure Blood.
+//
+// Supported value types:
+//   Dict(Vec<PlistEntry>) : ordered dictionary (insertion order preserved)
+//   Array(Vec<PlistValue>)
+//   Str(str)
+//   Int(i64)
+//   Real(f64)
+//   Bool(bool)
+//   Data(Vec<u8>)
+//   Date(str)             : ISO-8601 UTC string, e.g. "2024-01-01T00:00:00Z"
+//   Uid(u64)              : NSKeyedArchiver UID (binary 0x8n marker; XML CF$UID dict)
+//   Null                  : binary plist null marker (0x00); XML has no native null
+
+const APPLE_EPOCH_UNIX: i64 = 978307200
+
+@derive(Show)
+pub struct PlistEntry {
+    pub key: str
+    pub value: PlistValue
+}
+
+@derive(Show)
+pub enum PlistValue {
+    Dict(Vec<PlistEntry>)
+    Array(Vec<PlistValue>)
+    Str(str)
+    Int(i64)
+    Real(f64)
+    Bool(bool)
+    Data(Vec<u8>)
+    Date(str)
+    Uid(u64)
+    Null
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic accessors and dictionary / array helpers
+// ---------------------------------------------------------------------------
+
+pub fn as_dict(v: PlistValue) -> Option<[PlistEntry]> {
+    match v {
+        .Dict(entries) => .Some(entries)
+        _ => .None
+    }
+}
+
+pub fn as_array(v: PlistValue) -> Option<[PlistValue]> {
+    match v {
+        .Array(items) => .Some(items)
+        _ => .None
+    }
+}
+
+pub fn as_str(v: PlistValue) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn as_f64(v: PlistValue) -> Option<f64> {
+    match v {
+        .Real(f) => .Some(f)
+        .Int(i) => .Some(i.to_f64())
+        _ => .None
+    }
+}
+
+pub fn as_i64(v: PlistValue) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i)
+        _ => .None
+    }
+}
+
+pub fn as_u64(v: PlistValue) -> Option<u64> {
+    match v {
+        .Int(i) => {
+            if i >= 0 { .Some(i.to_u64()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn as_bool(v: PlistValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn as_data(v: PlistValue) -> Option<[u8]> {
+    match v {
+        .Data(bytes) => .Some(bytes)
+        _ => .None
+    }
+}
+
+pub fn as_date(v: PlistValue) -> Option<view str> {
+    match v {
+        .Date(s) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn as_uid(v: PlistValue) -> Option<u64> {
+    match v {
+        .Uid(u) => .Some(u)
+        _ => .None
+    }
+}
+
+pub fn is_null(v: PlistValue) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn dict_get(v: PlistValue, key: str) -> Option<PlistValue> {
+    let entries = match v {
+        .Dict(es) => es
+        _ => return .None
+    }
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn dict_get_view(v: PlistValue, key: str) -> Option<view PlistValue> {
+    match v {
+        .Dict(entries) => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn dict_contains(v: PlistValue, key: str) -> bool {
+    let entries = match v {
+        .Dict(es) => es
+        _ => return false
+    }
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Inserts or replaces `value` under `key` in a Dict. Returns false if `v` is
+/// not a Dict. Existing key order is preserved on replace; new keys append.
+pub fn dict_set(mut v: PlistValue, key: str, move value: PlistValue) -> bool {
+    match move v {
+        .Dict(entries) => {
+            for e in mut entries {
+                if e.key == key {
+                    e.value = move value
+                    v = .Dict(entries)
+                    return true
+                }
+            }
+            entries.push(PlistEntry { key: key.clone(), value: move value })
+            v = .Dict(entries)
+            true
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}
+
+/// Removes the first entry with `key` from a Dict and returns its value.
+pub fn dict_remove(mut v: PlistValue, key: str) -> Option<PlistValue> {
+    match move v {
+        .Dict(entries) => {
+            let n = entries.len()
+            let idx_opt: Option<u64> = .None
+            let i: u64 = 0
+            while i < n {
+                if entries[i].key == key {
+                    idx_opt = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            match idx_opt {
+                .Some(idx) => {
+                    let res = try std.Vec.remove(mut entries, idx)
+                    match res {
+                        .Ok(removed) => {
+                            let val = removed.value
+                            v = .Dict(entries)
+                            .Some(val)
+                        }
+                        .Err(_) => {
+                            v = .Dict(entries)
+                            .None
+                        }
+                    }
+                }
+                .None => {
+                    v = .Dict(entries)
+                    .None
+                }
+            }
+        }
+        other => {
+            v = other
+            .None
+        }
+    }
+}
+
+pub fn dict_len(v: PlistValue) -> u64 {
+    match v {
+        .Dict(entries) => entries.len()
+        _ => 0
+    }
+}
+
+pub fn dict_keys(v: PlistValue) -> Vec<str> {
+    let out: Vec<str> = []
+    let entries = match v {
+        .Dict(es) => es
+        _ => return out
+    }
+    for e in entries {
+        out.push(e.key.clone())
+    }
+    out
+}
+
+pub fn array_get(v: PlistValue, index: u64) -> Option<PlistValue> {
+    match v {
+        .Array(items) => {
+            if index < items.len() {
+                .Some(items[index].clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn array_get_view(v: PlistValue, index: u64) -> Option<view PlistValue> {
+    match v {
+        .Array(items) => {
+            if index < items.len() {
+                .Some(items[index])
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn array_len(v: PlistValue) -> u64 {
+    match v {
+        .Array(items) => items.len()
+        _ => 0
+    }
+}
+
+pub fn array_push(mut v: PlistValue, move value: PlistValue) -> bool {
+    match move v {
+        .Array(items) => {
+            items.push(move value)
+            v = .Array(items)
+            true
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}
+
+pub fn array_set(mut v: PlistValue, index: u64, move value: PlistValue) -> bool {
+    match move v {
+        .Array(items) => {
+            if index < items.len() {
+                items[index] = move value
+                v = .Array(items)
+                true
+            } else {
+                v = .Array(items)
+                false
+            }
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}
+
+pub fn array_remove(mut v: PlistValue, index: u64) -> Option<PlistValue> {
+    match move v {
+        .Array(items) => {
+            if index >= items.len() {
+                v = .Array(items)
+                return .None
+            }
+            let res = try std.Vec.remove(mut items, index)
+            match res {
+                .Ok(removed) => {
+                    v = .Array(items)
+                    .Some(removed)
+                }
+                .Err(_) => {
+                    v = .Array(items)
+                    .None
+                }
+            }
+        }
+        other => {
+            v = other
+            .None
+        }
+    }
+}
+
+pub fn array_insert(mut v: PlistValue, index: u64, move value: PlistValue) -> bool {
+    match move v {
+        .Array(items) => {
+            if index > items.len() {
+                v = .Array(items)
+                return false
+            }
+            let res = try std.Vec.insert(mut items, index, move value)
+            match res {
+                .Ok(_) => {
+                    v = .Array(items)
+                    true
+                }
+                .Err(_) => {
+                    v = .Array(items)
+                    false
+                }
+            }
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}
+
+pub fn array_pop(mut v: PlistValue) -> Option<PlistValue> {
+    match move v {
+        .Array(items) => {
+            let res = try std.Vec.pop(mut items)
+            match res {
+                .Ok(x) => {
+                    v = .Array(items)
+                    .Some(x)
+                }
+                .Err(_) => {
+                    v = .Array(items)
+                    .None
+                }
+            }
+        }
+        other => {
+            v = other
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level decoding and encoding entry points
+// ---------------------------------------------------------------------------
+
+/// Decodes an Apple property list from raw bytes. Auto-detects binary
+/// (`bplist00`) versus XML (`<?xml` / `<plist` / bare value element).
+pub fn from_bytes(bytes: [u8]) -> Result<PlistValue, str> {
+    if bytes.len() == 0u64 {
+        return .Err("empty plist input")
+    }
+    if bytes_start_with(bytes, 0u64, std.bytes.of_str("bplist00")) {
+        return decode_binary(bytes)
+    }
+    if bytes_start_with(bytes, 0u64, std.bytes.of_str("bplist0")) {
+        return .Err("unsupported binary plist version")
+    }
+    decode_xml(bytes)
+}
+
+/// Reads and decodes a plist file from disk (XML or binary).
+pub fn from_file(path: str) -> Result<PlistValue, str> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(path)
+    match res {
+        .Ok(bytes) => from_bytes(bytes)
+        .Err(_) => {
+            let msg = "Failed to read plist file: "
+            msg.push(path)
+            .Err(msg)
+        }
+    }
+}
+
+/// Encodes `val` as a binary property list (`bplist00`).
+pub fn to_binary_bytes(val: PlistValue) -> Result<Vec<u8>, str> {
+    let total = count_nodes(val)
+    let ref_size = size_for_max_index(total - 1u64)
+    let magic = std.bytes.of_str("bplist00")
+    let out: Vec<u8> = []
+    out.push_bytes(magic)
+    let offsets = std.Vec.filled<u64>(total, 0u64)
+    let st = EncState { out: move out, offsets: move offsets, ref_size }
+    encode_node(mut st, val, 0u64)?
+    let offset_table_offset = st.out.len()
+    let max_offset = if offset_table_offset == 0u64 { 0u64 } else { offset_table_offset - 1u64 }
+    let offset_int_size = size_for_max_index(max_offset)
+    let i: u64 = 0
+    while i < total {
+        let off = st.offsets[i]
+        push_uint_be(mut st.out, off, offset_int_size)
+        i += 1u64
+    }
+    // Trailer: 6 zero bytes (unused + sort version), offset_int_size,
+    // object_ref_size, num_objects, top_object, offset_table_offset.
+    let z: u64 = 0
+    while z < 6u64 {
+        st.out.push(0u8)
+        z += 1u64
+    }
+    st.out.push(offset_int_size.to_u8())
+    st.out.push(st.ref_size.to_u8())
+    push_uint_be(mut st.out, total, 8u64)
+    push_uint_be(mut st.out, 0u64, 8u64)
+    push_uint_be(mut st.out, offset_table_offset, 8u64)
+    .Ok(st.out)
+}
+
+/// Encodes `val` as an XML property list 1.0 document.
+pub fn to_xml_string(val: PlistValue) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n"
+    write_xml_value(mut out, val, 0u64)
+    out.push("</plist>\n")
+    out
+}
+
+/// Convenience wrapper: encode a value as UTF-8 XML plist bytes.
+pub fn to_xml_bytes(val: PlistValue) -> Vec<u8> {
+    let s = to_xml_string(val)
+    std.bytes.of_str(s)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level byte helpers
+// ---------------------------------------------------------------------------
+
+fn read_u64_be(bytes: [u8], pos: u64, n: u64) -> Result<u64, str> {
+    if n == 0u64 || n > 8u64 {
+        return .Err("invalid integer width in binary plist")
+    }
+    if pos + n > bytes.len() {
+        return .Err("truncated binary plist")
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        acc = (acc << 8) | bytes[pos + i].to_u64()
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+fn push_uint_be(mut out: Vec<u8>, value: u64, nbytes: u64) {
+    let i: u64 = nbytes
+    while i > 0u64 {
+        i -= 1u64
+        let sh: u64 = i * 8u64
+        out.push((value >> sh).to_u8())
+    }
+}
+
+fn bytes_start_with(bytes: [u8], pos: u64, lit: Vec<u8>) -> bool {
+    if pos + lit.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if bytes[pos + i] != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn str_bytes_start_with(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn size_for_max_index(max_value: u64) -> u64 {
+    if max_value <= 0xFFu64 {
+        1u64
+    } else if max_value <= 0xFFFFu64 {
+        2u64
+    } else if max_value <= 0xFFFFFFFFu64 {
+        4u64
+    } else {
+        8u64
+    }
+}
+
+fn is_valid_width(n: u64) -> bool {
+    n == 1u64 || n == 2u64 || n == 4u64 || n == 8u64
+}
+
+fn text_from_utf8_slice(bs: [u8]) -> Result<str, str> {
+    let res = try std.text.from_utf8_slice(bs)
+    match res {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("invalid UTF-8 string in plist")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO-8601 date helpers (UTC, second precision)
+// ---------------------------------------------------------------------------
+
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = y0
+    if m <= 2 {
+        y -= 1i64
+    }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z: i64 = z0 + 719468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y: i64 = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    (y, m, d)
+}
+
+fn parse_two_digits(s: str, pos: u64) -> Result<i64, str> {
+    if pos + 2u64 > s.len() {
+        return .Err("invalid ISO-8601 date")
+    }
+    let a = s.byte(pos)
+    let b = s.byte(pos + 1u64)
+    if a < 0x30u8 || a > 0x39u8 || b < 0x30u8 || b > 0x39u8 {
+        return .Err("invalid ISO-8601 date")
+    }
+    .Ok((a.to_i64() - 48i64) * 10i64 + (b.to_i64() - 48i64))
+}
+
+fn parse_four_digits(s: str, pos: u64) -> Result<i64, str> {
+    let hi = parse_two_digits(s, pos)?
+    let lo = parse_two_digits(s, pos + 2u64)?
+    .Ok(hi * 100i64 + lo)
+}
+
+/// Parses "YYYY-MM-DDTHH:MM:SSZ" (optionally with fractional seconds before Z)
+/// into Unix seconds since 1970-01-01T00:00:00Z.
+fn parse_iso_date(s: str) -> Result<i64, str> {
+    if s.len() < 20u64 {
+        return .Err("invalid ISO-8601 date (too short)")
+    }
+    if s.byte(4u64) != 0x2Du8 || s.byte(7u64) != 0x2Du8 {
+        return .Err("invalid ISO-8601 date (expected YYYY-MM-DD)")
+    }
+    let sep = s.byte(10u64)
+    if sep != 0x54u8 && sep != 0x74u8 {
+        return .Err("invalid ISO-8601 date (expected T separator)")
+    }
+    if s.byte(13u64) != 0x3Au8 || s.byte(16u64) != 0x3Au8 {
+        return .Err("invalid ISO-8601 date (expected HH:MM:SS)")
+    }
+    let year = parse_four_digits(s, 0u64)?
+    let month = parse_two_digits(s, 5u64)?
+    let day = parse_two_digits(s, 8u64)?
+    let hour = parse_two_digits(s, 11u64)?
+    let minute = parse_two_digits(s, 14u64)?
+    let second = parse_two_digits(s, 17u64)?
+    // Optional fractional seconds: ".ddd" before Z / end.
+    let after: u64 = 19u64
+    if after < s.len() && s.byte(after) == 0x2Eu8 {
+        after += 1u64
+        while after < s.len() {
+            let b = s.byte(after)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                after += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    // Accept trailing 'Z' (or z), or no suffix; reject numeric offsets.
+    if after < s.len() {
+        let tail = s.byte(after)
+        if tail == 0x5Au8 || tail == 0x7Au8 {
+            after += 1u64
+        } else if tail == 0x2Bu8 || tail == 0x2Du8 {
+            return .Err("ISO-8601 date timezone offsets are not supported; use UTC Z")
+        } else {
+            return .Err("invalid ISO-8601 date suffix")
+        }
+    }
+    if after != s.len() {
+        return .Err("invalid ISO-8601 date trailing characters")
+    }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 {
+        return .Err("invalid ISO-8601 date field range")
+    }
+    if hour > 23i64 || minute > 59i64 || second > 60i64 {
+        return .Err("invalid ISO-8601 time field range")
+    }
+    if second == 60i64 {
+        // Clamp a leap second to 59 for Unix time representation.
+        return .Err("leap seconds are not supported in plist dates")
+    }
+    let days = days_from_civil(year, month, day)
+    .Ok(days * 86400i64 + hour * 3600i64 + minute * 60i64 + second)
+}
+
+fn format_iso_date(unix_secs: i64) -> str {
+    let q = unix_secs / 86400i64
+    let r = unix_secs % 86400i64
+    let mut_days = q
+    let mut_secs = r
+    if mut_secs < 0i64 {
+        mut_days -= 1i64
+        mut_secs += 86400i64
+    }
+    let civ = civil_from_days(mut_days)
+    let y = civ.0
+    let mo = civ.1
+    let da = civ.2
+    let hh = mut_secs / 3600i64
+    let mi = (mut_secs % 3600i64) / 60i64
+    let ss = mut_secs % 60i64
+    let out = ""
+    if y < 0i64 {
+        out.push("-")
+    }
+    let abs_y: u64 = if y < 0i64 { (-y).to_u64() } else { y.to_u64() }
+    std.text.push_u64_pad_start(mut out, abs_y, 4u64, std.text.Char(48u32))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, mo.to_u64(), 2u64, std.text.Char(48u32))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, da.to_u64(), 2u64, std.text.Char(48u32))
+    out.push("T")
+    std.text.push_u64_pad_start(mut out, hh.to_u64(), 2u64, std.text.Char(48u32))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, mi.to_u64(), 2u64, std.text.Char(48u32))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, ss.to_u64(), 2u64, std.text.Char(48u32))
+    out.push("Z")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16BE helpers
+// ---------------------------------------------------------------------------
+
+fn is_ascii_str(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn utf16_unit_count(s: str) -> u64 {
+    let units: u64 = 0
+    let idx: u64 = 0
+    while idx < s.len() {
+        let d = std.text.decode_char(s, idx)
+        if d.c.to_u64() > 0xFFFFu64 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+        idx += d.len
+    }
+    units
+}
+
+fn push_utf16be(mut out: Vec<u8>, s: str) {
+    let idx: u64 = 0
+    while idx < s.len() {
+        let d = std.text.decode_char(s, idx)
+        let cp: u64 = d.c.to_u64()
+        if cp <= 0xFFFFu64 {
+            out.push((cp >> 8).to_u8())
+            out.push(cp.to_u8())
+        } else {
+            let v = cp - 0x10000u64
+            let hi = 0xD800u64 + (v >> 10)
+            let lo = 0xDC00u64 + (v & 0x3FFu64)
+            out.push((hi >> 8).to_u8())
+            out.push(hi.to_u8())
+            out.push((lo >> 8).to_u8())
+            out.push(lo.to_u8())
+        }
+        idx += d.len
+    }
+}
+
+fn decode_utf16be(bytes: [u8], start: u64, units: u64) -> Result<str, str> {
+    let s = ""
+    let i: u64 = 0
+    while i < units {
+        let p0 = start + i * 2u64
+        let u = (bytes[p0].to_u64() << 8) | bytes[p0 + 1u64].to_u64()
+        if u >= 0xD800u64 && u <= 0xDBFFu64 {
+            if i + 1u64 >= units {
+                return .Err("unpaired high surrogate in binary plist UTF-16 string")
+            }
+            let p1 = start + (i + 1u64) * 2u64
+            let u2 = (bytes[p1].to_u64() << 8) | bytes[p1 + 1u64].to_u64()
+            if u2 < 0xDC00u64 || u2 > 0xDFFFu64 {
+                return .Err("invalid low surrogate in binary plist UTF-16 string")
+            }
+            let cp = 0x10000u64 + ((u - 0xD800u64) << 10) + (u2 - 0xDC00u64)
+            std.text.push_char(mut s, std.text.Char(cp.to_u32()))
+            i += 2u64
+        } else if u >= 0xDC00u64 && u <= 0xDFFFu64 {
+            return .Err("unpaired low surrogate in binary plist UTF-16 string")
+        } else {
+            std.text.push_char(mut s, std.text.Char(u.to_u32()))
+            i += 1u64
+        }
+    }
+    .Ok(s)
+}
+
+// ---------------------------------------------------------------------------
+// Binary plist (bplist00) decoder
+// ---------------------------------------------------------------------------
+
+struct BplistCtx {
+    offset_int_size: u64
+    object_ref_size: u64
+    num_objects: u64
+    top_object: u64
+    offset_table_offset: u64
+}
+
+fn read_offset_entry(bytes: [u8], ctx: BplistCtx, index: u64) -> Result<u64, str> {
+    if index >= ctx.num_objects {
+        return .Err("binary plist object reference out of range")
+    }
+    let pos = ctx.offset_table_offset + index * ctx.offset_int_size
+    read_u64_be(bytes, pos, ctx.offset_int_size)
+}
+
+/// Reads a nibble length / count, consuming the inline extended integer
+/// object when the nibble is 0xF. Returns (value, position_after_length).
+fn read_bin_length(bytes: [u8], info: u64, pos: u64) -> Result<(u64, u64), str> {
+    if info < 15u64 {
+        return .Ok((info, pos))
+    }
+    if pos >= bytes.len() {
+        return .Err("truncated binary plist extended length")
+    }
+    let marker = bytes[pos].to_u64()
+    if (marker >> 4) != 1u64 {
+        return .Err("expected integer marker for binary plist extended length")
+    }
+    let nibble = marker & 15u64
+    if nibble > 3u64 {
+        return .Err("unsupported binary plist extended length width")
+    }
+    let width: u64 = 1u64 << nibble
+    let v = read_u64_be(bytes, pos + 1u64, width)?
+    .Ok((v, pos + 1u64 + width))
+}
+
+fn decode_binary(bytes: [u8]) -> Result<PlistValue, str> {
+    let len = bytes.len()
+    if len < 40u64 {
+        return .Err("binary plist too short")
+    }
+    let trailer: u64 = len - 32u64
+    let offset_int_size = bytes[trailer + 6u64].to_u64()
+    let object_ref_size = bytes[trailer + 7u64].to_u64()
+    if !is_valid_width(offset_int_size) {
+        return .Err("invalid offset_int_size in binary plist trailer")
+    }
+    if !is_valid_width(object_ref_size) {
+        return .Err("invalid object_ref_size in binary plist trailer")
+    }
+    let num_objects = read_u64_be(bytes, trailer + 8u64, 8u64)?
+    let top_object = read_u64_be(bytes, trailer + 16u64, 8u64)?
+    let offset_table_offset = read_u64_be(bytes, trailer + 24u64, 8u64)?
+    if num_objects == 0u64 {
+        return .Err("binary plist has no objects")
+    }
+    if top_object >= num_objects {
+        return .Err("binary plist top_object out of range")
+    }
+    if offset_table_offset < 8u64 || offset_table_offset > trailer {
+        return .Err("binary plist offset table offset out of range")
+    }
+    let avail = trailer - offset_table_offset
+    if num_objects > avail / offset_int_size {
+        return .Err("binary plist offset table out of bounds")
+    }
+    let ctx = BplistCtx {
+        offset_int_size: offset_int_size
+        object_ref_size: object_ref_size
+        num_objects: num_objects
+        top_object: top_object
+        offset_table_offset: offset_table_offset
+    }
+    read_bin_object(bytes, ctx, top_object, 0u64)
+}
+
+fn read_bin_object(bytes: [u8], ctx: BplistCtx, index: u64, depth: u64) -> Result<PlistValue, str> {
+    if depth > 128u64 {
+        return .Err("binary plist nesting too deep")
+    }
+    let offset = read_offset_entry(bytes, ctx, index)?
+    if offset < 8u64 || offset >= ctx.offset_table_offset || offset >= bytes.len() {
+        return .Err("binary plist object offset out of range")
+    }
+    let marker = bytes[offset]
+    let hi = marker >> 4u8
+    let lo = marker & 15u8
+    match hi {
+        0u8 => {
+            match lo {
+                0u8 => .Ok(.Null)
+                8u8 => .Ok(.Bool(false))
+                9u8 => .Ok(.Bool(true))
+                _ => .Err("unsupported binary plist simple marker")
+            }
+        }
+        1u8 => {
+            let width: u64 = 1u64 << lo.to_u64()
+            if lo > 4u8 {
+                return .Err("unsupported binary plist integer width")
+            }
+            if offset + 1u64 + width > bytes.len() {
+                return .Err("truncated binary plist integer")
+            }
+            if width == 16u64 {
+                let high = read_u64_be(bytes, offset + 1u64, 8u64)?
+                let low = read_u64_be(bytes, offset + 9u64, 8u64)?
+                if high == 0u64 {
+                    return .Ok(.Int(low.to_i64()))
+                }
+                if high == 0xFFFFFFFFFFFFFFFFu64 && (low >> 63u64) == 1u64 {
+                    return .Ok(.Int(low.to_i64()))
+                }
+                return .Err("binary plist integer out of i64 range")
+            }
+            let raw = read_u64_be(bytes, offset + 1u64, width)?
+            .Ok(.Int(raw.to_i64()))
+        }
+        2u8 => {
+            if lo == 2u8 {
+                let raw = read_u64_be(bytes, offset + 1u64, 4u64)?
+                let f = std.f32.from_bits(raw.to_u32()).to_f64()
+                .Ok(.Real(f))
+            } else if lo == 3u8 {
+                let raw = read_u64_be(bytes, offset + 1u64, 8u64)?
+                .Ok(.Real(std.f64.from_bits(raw)))
+            } else {
+                .Err("unsupported binary plist real width")
+            }
+        }
+        3u8 => {
+            if lo != 3u8 {
+                return .Err("unsupported binary plist date marker")
+            }
+            let raw = read_u64_be(bytes, offset + 1u64, 8u64)?
+            let secs = std.f64.from_bits(raw)
+            let unix = std.f64.round(secs).to_i64() + APPLE_EPOCH_UNIX
+            .Ok(.Date(format_iso_date(unix)))
+        }
+        4u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            if count > bytes.len() - pos {
+                return .Err("truncated binary plist data")
+            }
+            let out: Vec<u8> = bytes[pos..pos + count].to_vec()
+            .Ok(.Data(out))
+        }
+        5u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            if count > bytes.len() - pos {
+                return .Err("truncated binary plist ASCII string")
+            }
+            let s = text_from_utf8_slice(bytes[pos..pos + count])?
+            .Ok(.Str(s))
+        }
+        6u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let units = lr.0
+            let pos = lr.1
+            if units > (bytes.len() - pos) / 2u64 {
+                return .Err("truncated binary plist UTF-16 string")
+            }
+            let s = decode_utf16be(bytes, pos, units)?
+            .Ok(.Str(s))
+        }
+        7u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            if count > bytes.len() - pos {
+                return .Err("truncated binary plist UTF-8 string")
+            }
+            let s = text_from_utf8_slice(bytes[pos..pos + count])?
+            .Ok(.Str(s))
+        }
+        8u8 => {
+            let nbytes = lo.to_u64() + 1u64
+            if nbytes > 16u64 {
+                return .Err("unsupported binary plist UID width")
+            }
+            if offset + 1u64 + nbytes > bytes.len() {
+                return .Err("truncated binary plist UID")
+            }
+            if nbytes > 8u64 {
+                let extra = nbytes - 8u64
+                let j: u64 = 0
+                while j < extra {
+                    if bytes[offset + 1u64 + j] != 0u8 {
+                        return .Err("binary plist UID out of u64 range")
+                    }
+                    j += 1u64
+                }
+                let v = read_u64_be(bytes, offset + 1u64 + extra, 8u64)?
+                .Ok(.Uid(v))
+            } else {
+                let v = read_u64_be(bytes, offset + 1u64, nbytes)?
+                .Ok(.Uid(v))
+            }
+        }
+        10u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            let rs = ctx.object_ref_size
+            if pos > bytes.len() || count > (bytes.len() - pos) / rs {
+                return .Err("truncated binary plist array")
+            }
+            let items: Vec<PlistValue> = []
+            let i: u64 = 0
+            while i < count {
+                let child = read_u64_be(bytes, pos + i * rs, rs)?
+                items.push(read_bin_object(bytes, ctx, child, depth + 1u64)?)
+                i += 1u64
+            }
+            .Ok(.Array(items))
+        }
+        12u8 => {
+            // Binary set is decoded as an ordered array.
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            let rs = ctx.object_ref_size
+            if pos > bytes.len() || count > (bytes.len() - pos) / rs {
+                return .Err("truncated binary plist set")
+            }
+            let items: Vec<PlistValue> = []
+            let i: u64 = 0
+            while i < count {
+                let child = read_u64_be(bytes, pos + i * rs, rs)?
+                items.push(read_bin_object(bytes, ctx, child, depth + 1u64)?)
+                i += 1u64
+            }
+            .Ok(.Array(items))
+        }
+        13u8 => {
+            let lr = read_bin_length(bytes, lo.to_u64(), offset + 1u64)?
+            let count = lr.0
+            let pos = lr.1
+            let rs = ctx.object_ref_size
+            if count > 0x7FFFFFFFFFFFFFFFu64 {
+                return .Err("binary plist dictionary too large")
+            }
+            if pos > bytes.len() || count * 2u64 > (bytes.len() - pos) / rs {
+                return .Err("truncated binary plist dictionary")
+            }
+            let entries: Vec<PlistEntry> = []
+            let i: u64 = 0
+            while i < count {
+                let kref = read_u64_be(bytes, pos + i * rs, rs)?
+                let vref = read_u64_be(bytes, pos + (count + i) * rs, rs)?
+                let k = read_bin_object(bytes, ctx, kref, depth + 1u64)?
+                let key = match k {
+                    .Str(s) => s
+                    _ => return .Err("binary plist dictionary key is not a string")
+                }
+                let val = read_bin_object(bytes, ctx, vref, depth + 1u64)?
+                entries.push(PlistEntry { key: key, value: val })
+                i += 1u64
+            }
+            .Ok(.Dict(entries))
+        }
+        _ => .Err("unsupported binary plist object marker")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary plist (bplist00) encoder
+// ---------------------------------------------------------------------------
+
+struct EncState {
+    out: Vec<u8>
+    offsets: Vec<u64>
+    ref_size: u64
+}
+
+fn count_nodes(v: PlistValue) -> u64 {
+    match v {
+        .Array(items) => {
+            let total: u64 = 1u64
+            for it in items {
+                total += count_nodes(it)
+            }
+            total
+        }
+        .Dict(entries) => {
+            let total: u64 = 1u64
+            for e in entries {
+                total += 1u64 + count_nodes(e.value)
+            }
+            total
+        }
+        _ => 1u64
+    }
+}
+
+fn write_marker_len(mut out: Vec<u8>, kind: u64, len: u64) {
+    if len < 15u64 {
+        out.push(((kind << 4u64) | len).to_u8())
+    } else {
+        out.push(((kind << 4u64) | 15u64).to_u8())
+        write_inline_uint(mut out, len)
+    }
+}
+
+fn write_inline_uint(mut out: Vec<u8>, n: u64) {
+    if n <= 0xFFu64 {
+        out.push(0x10u8)
+        out.push(n.to_u8())
+    } else if n <= 0xFFFFu64 {
+        out.push(0x11u8)
+        push_uint_be(mut out, n, 2u64)
+    } else if n <= 0xFFFFFFFFu64 {
+        out.push(0x12u8)
+        push_uint_be(mut out, n, 4u64)
+    } else {
+        out.push(0x13u8)
+        push_uint_be(mut out, n, 8u64)
+    }
+}
+
+fn write_string_body(mut st: EncState, s: str) {
+    if is_ascii_str(s) {
+        write_marker_len(mut st.out, 5u64, s.len())
+        st.out.push_bytes(std.bytes.of_str(s))
+    } else {
+        let units = utf16_unit_count(s)
+        write_marker_len(mut st.out, 6u64, units)
+        push_utf16be(mut st.out, s)
+    }
+}
+
+fn encode_string_at(mut st: EncState, s: str, id: u64) -> Result<(), str> {
+    let pos = st.out.len()
+    st.offsets[id] = pos
+    write_string_body(mut st, s)
+    .Ok(())
+}
+
+fn encode_node(mut st: EncState, value: PlistValue, id: u64) -> Result<(), str> {
+    let pos = st.out.len()
+    st.offsets[id] = pos
+    let rs = st.ref_size
+    match value {
+        .Dict(entries) => {
+            let n = entries.len()
+            write_marker_len(mut st.out, 13u64, n)
+            let key_ids: Vec<u64> = []
+            let val_ids: Vec<u64> = []
+            let counts: Vec<u64> = []
+            let running: u64 = id + 1u64
+            for e in entries {
+                key_ids.push(running)
+                running += 1u64
+                val_ids.push(running)
+                let c = count_nodes(e.value)
+                counts.push(c)
+                running += c
+            }
+            for kid in key_ids {
+                push_uint_be(mut st.out, kid, rs)
+            }
+            for vid in val_ids {
+                push_uint_be(mut st.out, vid, rs)
+            }
+            let cid: u64 = id + 1u64
+            let idx: u64 = 0
+            for e in entries {
+                encode_string_at(mut st, e.key, cid)?
+                cid += 1u64
+                encode_node(mut st, e.value, cid)?
+                cid += counts[idx]
+                idx += 1u64
+            }
+            .Ok(())
+        }
+        .Array(items) => {
+            let n = items.len()
+            write_marker_len(mut st.out, 10u64, n)
+            let counts: Vec<u64> = []
+            let running: u64 = id + 1u64
+            for it in items {
+                push_uint_be(mut st.out, running, rs)
+                let c = count_nodes(it)
+                counts.push(c)
+                running += c
+            }
+            let cid: u64 = id + 1u64
+            let idx: u64 = 0
+            for it in items {
+                encode_node(mut st, it, cid)?
+                cid += counts[idx]
+                idx += 1u64
+            }
+            .Ok(())
+        }
+        .Str(s) => {
+            write_string_body(mut st, s)
+            .Ok(())
+        }
+        .Int(v) => {
+            if v >= 0 {
+                let u = v.to_u64()
+                if u <= 0xFFu64 {
+                    st.out.push(0x10u8)
+                    st.out.push(u.to_u8())
+                } else if u <= 0xFFFFu64 {
+                    st.out.push(0x11u8)
+                    push_uint_be(mut st.out, u, 2u64)
+                } else if u <= 0xFFFFFFFFu64 {
+                    st.out.push(0x12u8)
+                    push_uint_be(mut st.out, u, 4u64)
+                } else {
+                    st.out.push(0x13u8)
+                    push_uint_be(mut st.out, u, 8u64)
+                }
+            } else {
+                st.out.push(0x13u8)
+                push_uint_be(mut st.out, v.to_u64(), 8u64)
+            }
+            .Ok(())
+        }
+        .Real(f) => {
+            st.out.push(0x23u8)
+            push_uint_be(mut st.out, std.f64.to_bits(f), 8u64)
+            .Ok(())
+        }
+        .Bool(b) => {
+            if b {
+                st.out.push(0x09u8)
+            } else {
+                st.out.push(0x08u8)
+            }
+            .Ok(())
+        }
+        .Data(bytes) => {
+            write_marker_len(mut st.out, 4u64, bytes.len())
+            st.out.push_bytes(bytes)
+            .Ok(())
+        }
+        .Date(s) => {
+            let unix = parse_iso_date(s)?
+            let apple = (unix - APPLE_EPOCH_UNIX).to_f64()
+            st.out.push(0x33u8)
+            push_uint_be(mut st.out, std.f64.to_bits(apple), 8u64)
+            .Ok(())
+        }
+        .Uid(u) => {
+            if u <= 0xFFu64 {
+                st.out.push(0x80u8)
+                st.out.push(u.to_u8())
+            } else if u <= 0xFFFFu64 {
+                st.out.push(0x81u8)
+                push_uint_be(mut st.out, u, 2u64)
+            } else if u <= 0xFFFFFFFFu64 {
+                st.out.push(0x83u8)
+                push_uint_be(mut st.out, u, 4u64)
+            } else {
+                st.out.push(0x87u8)
+                push_uint_be(mut st.out, u, 8u64)
+            }
+            .Ok(())
+        }
+        .Null => {
+            st.out.push(0x00u8)
+            .Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML plist decoder
+// ---------------------------------------------------------------------------
+
+struct XmlParser {
+    src: str
+    pos: u64
+}
+
+fn is_xml_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+fn is_xml_name_char(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8
+        || b == 0x2Du8
+        || b == 0x2Eu8
+        || b == 0x3Au8
+}
+
+fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() {
+        return .None
+    }
+    let res = try s.find_from(needle, from)
+    match res {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None
+    }
+}
+
+fn XmlParser.skip_ws(mut p: XmlParser) {
+    while p.pos < p.src.len() {
+        if is_xml_ws(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn XmlParser.skip_bang_decl(mut p: XmlParser) -> Result<(), str> {
+    p.pos += 2u64
+    let bracket_depth: u64 = 0
+    let quote: u8 = 0u8
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+            p.pos += 1u64
+        } else if b == 0x22u8 || b == 0x27u8 {
+            quote = b
+            p.pos += 1u64
+        } else if b == 0x5Bu8 {
+            bracket_depth += 1u64
+            p.pos += 1u64
+        } else if b == 0x5Du8 {
+            if bracket_depth > 0u64 {
+                bracket_depth -= 1u64
+            }
+            p.pos += 1u64
+        } else if b == 0x3Eu8 && bracket_depth == 0u64 {
+            p.pos += 1u64
+            return .Ok(())
+        } else {
+            p.pos += 1u64
+        }
+    }
+    .Err("unterminated XML declaration")
+}
+
+fn XmlParser.skip_misc(mut p: XmlParser) -> Result<(), str> {
+    while true {
+        let before = p.pos
+        p.skip_ws()
+        if str_bytes_start_with(p.src, p.pos, "<!--") {
+            let close = find_from_opt(p.src, "-->", p.pos + 4u64)
+            match close {
+                .Some(idx) => p.pos = idx + 3u64
+                .None => return .Err("unterminated XML comment")
+            }
+        } else if str_bytes_start_with(p.src, p.pos, "<?") {
+            let close = find_from_opt(p.src, "?>", p.pos + 2u64)
+            match close {
+                .Some(idx) => p.pos = idx + 2u64
+                .None => return .Err("unterminated XML processing instruction")
+            }
+        } else if str_bytes_start_with(p.src, p.pos, "<!") {
+            p.skip_bang_decl()?
+        }
+        if p.pos == before {
+            break
+        }
+    }
+    .Ok(())
+}
+
+fn XmlParser.read_name(mut p: XmlParser) -> Result<str, str> {
+    let start = p.pos
+    while p.pos < p.src.len() {
+        if is_xml_name_char(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        return .Err("expected XML name")
+    }
+    .Ok(p.src[start..p.pos].clone())
+}
+
+fn XmlParser.read_start_tag(mut p: XmlParser) -> Result<(str, bool), str> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 0x3Cu8 {
+        return .Err("expected '<' at start of XML tag")
+    }
+    p.pos += 1u64
+    if p.pos >= p.src.len() {
+        return .Err("unterminated XML start tag")
+    }
+    let first = p.src.byte(p.pos)
+    if first == 0x2Fu8 || first == 0x21u8 || first == 0x3Fu8 {
+        return .Err("expected XML element start tag")
+    }
+    let name = p.read_name()?
+    let quote: u8 = 0u8
+    let last_non_ws: u8 = 0u8
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+            p.pos += 1u64
+        } else if b == 0x22u8 || b == 0x27u8 {
+            quote = b
+            p.pos += 1u64
+        } else if b == 0x3Eu8 {
+            p.pos += 1u64
+            return .Ok((name, last_non_ws == 0x2Fu8))
+        } else {
+            if !is_xml_ws(b) {
+                last_non_ws = b
+            }
+            p.pos += 1u64
+        }
+    }
+    .Err("unterminated XML start tag")
+}
+
+fn XmlParser.expect_close_tag(mut p: XmlParser, name: str) -> Result<(), str> {
+    p.skip_ws()
+    if !str_bytes_start_with(p.src, p.pos, "</") {
+        return .Err("expected XML closing tag")
+    }
+    p.pos += 2u64
+    let actual = p.read_name()?
+    if actual != name {
+        return .Err("mismatched XML closing tag")
+    }
+    p.skip_ws()
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 0x3Eu8 {
+        return .Err("unterminated XML closing tag")
+    }
+    p.pos += 1u64
+    .Ok(())
+}
+
+fn XmlParser.read_text_to_close(mut p: XmlParser, name: str) -> Result<str, str> {
+    let start = p.pos
+    let lt: u64 = p.src.len()
+    let found: bool = false
+    let i = p.pos
+    while i < p.src.len() {
+        if p.src.byte(i) == 0x3Cu8 {
+            lt = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return .Err("unterminated XML text element")
+    }
+    let raw = p.src[start..lt]
+    p.pos = lt
+    p.expect_close_tag(name)?
+    decode_entities(raw)
+}
+
+fn parse_entity_number(ent: str) -> Result<u64, str> {
+    // ent starts with '#'; either "#decimal" or "#xHEX".
+    if ent.len() < 2u64 {
+        return .Err("invalid numeric XML entity")
+    }
+    let idx: u64 = 1u64
+    let is_hex = ent.byte(1u64) == 0x78u8 || ent.byte(1u64) == 0x58u8
+    if is_hex {
+        idx = 2u64
+        if idx >= ent.len() {
+            return .Err("invalid numeric XML entity")
+        }
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while idx < ent.len() {
+        let b = ent.byte(idx)
+        let d: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            b.to_u64() - 48u64
+        } else if is_hex && b >= 0x61u8 && b <= 0x66u8 {
+            b.to_u64() - 87u64
+        } else if is_hex && b >= 0x41u8 && b <= 0x46u8 {
+            b.to_u64() - 55u64
+        } else {
+            return .Err("invalid digit in numeric XML entity")
+        }
+        let base: u64 = if is_hex { 16u64 } else { 10u64 }
+        if acc > (18446744073709551615u64 - d) / base {
+            return .Err("numeric XML entity out of range")
+        }
+        acc = acc * base + d
+        digits += 1u64
+        idx += 1u64
+    }
+    if digits == 0u64 {
+        return .Err("empty numeric XML entity")
+    }
+    .Ok(acc)
+}
+
+fn decode_entities(raw: str) -> Result<str, str> {
+    let out = ""
+    let i: u64 = 0
+    let chunk_start: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 0x26u8 {
+            if i > chunk_start {
+                out.push(raw[chunk_start..i])
+            }
+            let j = i + 1u64
+            let found: bool = false
+            while j < raw.len() && j < i + 16u64 {
+                if raw.byte(j) == 0x3Bu8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found {
+                return .Err("unterminated XML entity reference")
+            }
+            let ent = raw[i + 1u64..j]
+            if ent == "amp" {
+                out.push("&")
+            } else if ent == "lt" {
+                out.push("<")
+            } else if ent == "gt" {
+                out.push(">")
+            } else if ent == "quot" {
+                out.push("\"")
+            } else if ent == "apos" {
+                out.push("'")
+            } else if ent.len() >= 1u64 && ent.byte(0u64) == 0x23u8 {
+                let cp = parse_entity_number(ent)?
+                if cp > 0x10FFFFu64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) {
+                    return .Err("numeric XML entity is not a valid Unicode scalar value")
+                }
+                std.text.push_char(mut out, std.text.Char(cp.to_u32()))
+            } else {
+                return .Err("unknown XML entity reference")
+            }
+            i = j + 1u64
+            chunk_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if chunk_start < raw.len() {
+        out.push(raw[chunk_start..raw.len()])
+    }
+    .Ok(out)
+}
+
+fn parse_integer_text(s: str) -> Result<i64, str> {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        return .Err("empty <integer> value")
+    }
+    let idx: u64 = 0
+    let neg: bool = false
+    let first = t.byte(0u64)
+    if first == 0x2Du8 {
+        neg = true
+        idx = 1u64
+    } else if first == 0x2Bu8 {
+        idx = 1u64
+    }
+    if idx >= t.len() {
+        return .Err("invalid <integer> value")
+    }
+    let is_hex: bool = idx + 1u64 < t.len()
+        && t.byte(idx) == 0x30u8
+        && (t.byte(idx + 1u64) == 0x78u8 || t.byte(idx + 1u64) == 0x58u8)
+    if is_hex {
+        idx += 2u64
+        if idx >= t.len() {
+            return .Err("invalid hexadecimal <integer> value")
+        }
+    }
+    let base: u64 = if is_hex { 16u64 } else { 10u64 }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while idx < t.len() {
+        let b = t.byte(idx)
+        let d: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            b.to_u64() - 48u64
+        } else if is_hex && b >= 0x61u8 && b <= 0x66u8 {
+            b.to_u64() - 87u64
+        } else if is_hex && b >= 0x41u8 && b <= 0x46u8 {
+            b.to_u64() - 55u64
+        } else {
+            return .Err("invalid digit in <integer> value")
+        }
+        if acc > (18446744073709551615u64 - d) / base {
+            return .Err("<integer> value overflows u64")
+        }
+        acc = acc * base + d
+        digits += 1u64
+        idx += 1u64
+    }
+    if digits == 0u64 {
+        return .Err("empty <integer> value")
+    }
+    if neg {
+        if acc > 9223372036854775808u64 {
+            return .Err("<integer> value underflows i64")
+        }
+        if acc == 9223372036854775808u64 {
+            return .Ok((0x8000000000000000u64).to_i64())
+        }
+        return .Ok(-(acc.to_i64()))
+    }
+    if acc > 9223372036854775807u64 {
+        return .Err("<integer> value overflows i64")
+    }
+    .Ok(acc.to_i64())
+}
+
+fn parse_real_text(s: str) -> Result<f64, str> {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        return .Err("empty <real> value")
+    }
+    let low = std.text.ascii_lower_str(t)
+    if low == "nan" || low == "+nan" || low == "-nan" {
+        return .Ok(std.f64.NAN)
+    }
+    if low == "inf" || low == "+inf" || low == "infinity" || low == "+infinity" {
+        return .Ok(std.f64.INFINITY)
+    }
+    if low == "-inf" || low == "-infinity" {
+        return .Ok(std.f64.NEG_INFINITY)
+    }
+    let res = try std.num.parse_f64(t)
+    match res {
+        .Ok(f) => .Ok(f)
+        .Err(_) => .Err("invalid <real> value")
+    }
+}
+
+fn decode_base64_text(text: str) -> Result<Vec<u8>, str> {
+    let cleaned: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !is_xml_ws(b) {
+            cleaned.push(b)
+        }
+        i += 1u64
+    }
+    if cleaned.len() == 0u64 {
+        return .Ok([])
+    }
+    let first = try std.enc.base64_decode_vec(cleaned, .Standard)
+    match first {
+        .Ok(v) => .Ok(v)
+        .Err(_) => {
+            let second = try std.enc.base64_decode_vec(cleaned, .StandardNoPad)
+            match second {
+                .Ok(v) => .Ok(v)
+                .Err(_) => .Err("invalid base64 in <data> element")
+            }
+        }
+    }
+}
+
+fn XmlParser.parse_element(mut p: XmlParser, depth: u64) -> Result<PlistValue, str> {
+    if depth > 128u64 {
+        return .Err("XML plist nesting too deep")
+    }
+    p.skip_misc()?
+    let tag = p.read_start_tag()?
+    let name = tag.0
+    let self_closing = tag.1
+    if name == "dict" {
+        if self_closing {
+            return .Ok(.Dict([]))
+        }
+        let entries: Vec<PlistEntry> = []
+        while true {
+            p.skip_misc()?
+            if p.pos >= p.src.len() {
+                return .Err("unterminated <dict> element")
+            }
+            if str_bytes_start_with(p.src, p.pos, "</") {
+                p.expect_close_tag("dict")?
+                break
+            }
+            let ktag = p.read_start_tag()?
+            if ktag.0 != "key" {
+                return .Err("expected <key> inside <dict>")
+            }
+            let key = if ktag.1 {
+                ""
+            } else {
+                p.read_text_to_close("key")?
+            }
+            let val = p.parse_element(depth + 1u64)?
+            entries.push(PlistEntry { key: key, value: val })
+        }
+        // NSKeyedArchiver XML encodes UIDs as single-entry {"CF$UID": n} dicts.
+        if entries.len() == 1u64 && entries[0u64].key == "CF$$UID" {
+            let maybe_uid: Option<u64> = .None
+            match entries[0u64].value {
+                .Int(n) => {
+                    if n >= 0 {
+                        maybe_uid = .Some(n.to_u64())
+                    }
+                }
+                _ => {}
+            }
+            match maybe_uid {
+                .Some(u) => return .Ok(.Uid(u))
+                .None => {}
+            }
+        }
+        return .Ok(.Dict(entries))
+    } else if name == "array" {
+        if self_closing {
+            return .Ok(.Array([]))
+        }
+        let items: Vec<PlistValue> = []
+        while true {
+            p.skip_misc()?
+            if p.pos >= p.src.len() {
+                return .Err("unterminated <array> element")
+            }
+            if str_bytes_start_with(p.src, p.pos, "</") {
+                p.expect_close_tag("array")?
+                break
+            }
+            items.push(p.parse_element(depth + 1u64)?)
+        }
+        return .Ok(.Array(items))
+    } else if name == "string" {
+        if self_closing {
+            return .Ok(.Str(""))
+        }
+        let s = p.read_text_to_close("string")?
+        return .Ok(.Str(s))
+    } else if name == "integer" {
+        if self_closing {
+            return .Err("empty <integer/> element")
+        }
+        let text = p.read_text_to_close("integer")?
+        return .Ok(.Int(parse_integer_text(text)?))
+    } else if name == "real" {
+        if self_closing {
+            return .Err("empty <real/> element")
+        }
+        let text = p.read_text_to_close("real")?
+        return .Ok(.Real(parse_real_text(text)?))
+    } else if name == "true" {
+        if !self_closing {
+            p.expect_close_tag("true")?
+        }
+        return .Ok(.Bool(true))
+    } else if name == "false" {
+        if !self_closing {
+            p.expect_close_tag("false")?
+        }
+        return .Ok(.Bool(false))
+    } else if name == "data" {
+        if self_closing {
+            return .Ok(.Data([]))
+        }
+        let text = p.read_text_to_close("data")?
+        return .Ok(.Data(decode_base64_text(text)?))
+    } else if name == "date" {
+        if self_closing {
+            return .Err("empty <date/> element")
+        }
+        let text = p.read_text_to_close("date")?
+        let trimmed = text.trim()
+        let _unix = parse_iso_date(trimmed)?
+        return .Ok(.Date(trimmed.clone()))
+    } else if name == "key" {
+        return .Err("unexpected <key> outside <dict>")
+    } else if name == "uid" {
+        if self_closing {
+            return .Err("empty <uid/> element")
+        }
+        let text = p.read_text_to_close("uid")?
+        let n = parse_integer_text(text)?
+        if n < 0 {
+            return .Err("negative <uid> value")
+        }
+        return .Ok(.Uid(n.to_u64()))
+    }
+    .Err("unknown plist XML element")
+}
+
+fn decode_xml(bytes: [u8]) -> Result<PlistValue, str> {
+    let text = text_from_utf8_slice(bytes)?
+    let p = XmlParser { src: text, pos: 0u64 }
+    if p.src.len() >= 3u64
+        && p.src.byte(0u64) == 0xEFu8
+        && p.src.byte(1u64) == 0xBBu8
+        && p.src.byte(2u64) == 0xBFu8
+    {
+        p.pos = 3u64
+    }
+    p.skip_misc()?
+    if p.pos >= p.src.len() {
+        return .Err("empty XML plist")
+    }
+    if p.src.byte(p.pos) != 0x3Cu8 {
+        return .Err("expected XML element in plist")
+    }
+    let start_pos = p.pos
+    let tag = p.read_start_tag()?
+    if tag.0 == "plist" {
+        if tag.1 {
+            return .Err("empty <plist/> element")
+        }
+        let val = p.parse_element(0u64)?
+        p.skip_misc()?
+        p.expect_close_tag("plist")?
+        p.skip_misc()?
+        if p.pos < p.src.len() {
+            return .Err("trailing content after </plist>")
+        }
+        return .Ok(val)
+    }
+    // Allow a bare root value element without the <plist> wrapper.
+    p.pos = start_pos
+    let val = p.parse_element(0u64)?
+    p.skip_misc()?
+    if p.pos < p.src.len() {
+        return .Err("trailing content after root plist value")
+    }
+    .Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// XML plist encoder
+// ---------------------------------------------------------------------------
+
+fn push_indent(mut out: str, depth: u64) {
+    let i: u64 = 0
+    while i < depth {
+        out.push("\t")
+        i += 1u64
+    }
+}
+
+fn push_xml_escaped(mut out: str, s: str) {
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x26u8 || b == 0x3Cu8 || b == 0x3Eu8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == 0x26u8 {
+                out.push("&amp;")
+            } else if b == 0x3Cu8 {
+                out.push("&lt;")
+            } else {
+                out.push("&gt;")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+}
+
+fn write_xml_uid(mut out: str, u: u64, depth: u64) {
+    push_indent(mut out, depth)
+    out.push("<dict>\n")
+    push_indent(mut out, depth + 1u64)
+    out.push("<key>CF$$UID</key>\n")
+    push_indent(mut out, depth + 1u64)
+    out.push("<integer>")
+    std.text.push_u64(mut out, u)
+    out.push("</integer>\n")
+    push_indent(mut out, depth)
+    out.push("</dict>\n")
+}
+
+fn write_xml_value(mut out: str, v: PlistValue, depth: u64) {
+    match v {
+        .Dict(entries) => {
+            if entries.len() == 0u64 {
+                push_indent(mut out, depth)
+                out.push("<dict/>\n")
+            } else {
+                push_indent(mut out, depth)
+                out.push("<dict>\n")
+                for e in entries {
+                    push_indent(mut out, depth + 1u64)
+                    out.push("<key>")
+                    push_xml_escaped(mut out, e.key)
+                    out.push("</key>\n")
+                    write_xml_value(mut out, e.value, depth + 1u64)
+                }
+                push_indent(mut out, depth)
+                out.push("</dict>\n")
+            }
+        }
+        .Array(items) => {
+            if items.len() == 0u64 {
+                push_indent(mut out, depth)
+                out.push("<array/>\n")
+            } else {
+                push_indent(mut out, depth)
+                out.push("<array>\n")
+                for it in items {
+                    write_xml_value(mut out, it, depth + 1u64)
+                }
+                push_indent(mut out, depth)
+                out.push("</array>\n")
+            }
+        }
+        .Str(s) => {
+            push_indent(mut out, depth)
+            out.push("<string>")
+            push_xml_escaped(mut out, s)
+            out.push("</string>\n")
+        }
+        .Int(n) => {
+            push_indent(mut out, depth)
+            out.push("<integer>")
+            std.text.push_i64(mut out, n)
+            out.push("</integer>\n")
+        }
+        .Real(f) => {
+            push_indent(mut out, depth)
+            out.push("<real>")
+            out.push(std.text.show(f))
+            out.push("</real>\n")
+        }
+        .Bool(b) => {
+            push_indent(mut out, depth)
+            if b {
+                out.push("<true/>\n")
+            } else {
+                out.push("<false/>\n")
+            }
+        }
+        .Data(bytes) => {
+            push_indent(mut out, depth)
+            out.push("<data>")
+            out.push(std.enc.base64_str(bytes, .Standard))
+            out.push("</data>\n")
+        }
+        .Date(s) => {
+            push_indent(mut out, depth)
+            out.push("<date>")
+            push_xml_escaped(mut out, s)
+            out.push("</date>\n")
+        }
+        .Uid(u) => {
+            write_xml_uid(mut out, u, depth)
+        }
+        .Null => {
+            push_indent(mut out, depth)
+            out.push("<string></string>\n")
+        }
+    }
+}

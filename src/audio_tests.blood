@@ -1,0 +1,607 @@
+﻿namespace sreq.audio
+
+fn find_name_prefix(names: Vec<str>, prefix: str) -> Option<str> {
+    for n in names {
+        if std.text.ascii_lower_str(n).starts_with(prefix) {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+fn rms_of(xs: Vec<f32>, from: u64, to: u64) -> f64 {
+    if to <= from || to > xs.len() {
+        return 0.0
+    }
+    let sum = 0.0
+    for i in from..to {
+        let v = xs[i].to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / (to - from).to_f64())
+}
+
+test "output channel mode labels and all" {
+    assert OutputChannelMode.Both.label() == "L + R"
+    assert OutputChannelMode.Left.label() == "Left"
+    assert OutputChannelMode.Right.label() == "Right"
+    assert OutputChannelMode.Both.c_mode() == 0i32
+    assert OutputChannelMode.Left.c_mode() == 1i32
+    assert OutputChannelMode.Right.c_mode() == 2i32
+    let all = OutputChannelMode.all()
+    assert all.len() == 3u64
+    assert all[0] == OutputChannelMode.Both
+    assert all[1] == OutputChannelMode.Left
+    assert all[2] == OutputChannelMode.Right
+    assert OUTPUT_CHANNEL_ALL.len() == 3u64
+    assert OUTPUT_CHANNEL_ALL[1] == OutputChannelMode.Left
+}
+
+test "sinc resampler preserves high freq sine 48k to 44k1" {
+    let src_sr = 48000u32
+    let dst_sr = 44100u32
+    let freq = 16000.0
+    let n = 4800u64
+    let input: Vec<f32> = std.Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let v = std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / src_sr.to_f64())
+        input.push(v.to_f32())
+    }
+    let output = resample_sinc(input.view_of(), src_sr, dst_sr)
+    assert output.len() > 4000u64
+
+    let trim = 64u64
+    let in_sum = 0.0
+    for i in trim..input.len() - trim {
+        let v = input[i].to_f64()
+        in_sum += v * v
+    }
+    let in_rms = std.f64.sqrt(in_sum / (input.len() - 2u64 * trim).to_f64())
+
+    let out_sum = 0.0
+    for i in trim..output.len() - trim {
+        let v = output[i].to_f64()
+        out_sum += v * v
+    }
+    let out_rms = std.f64.sqrt(out_sum / (output.len() - 2u64 * trim).to_f64())
+    let diff_db = 20.0 * std.f64.log10(out_rms / in_rms)
+    assert std.f64.abs(diff_db) < 0.25
+
+    // Identity cases: same rate / too-short input return clones.
+    let ident = resample_sinc(input.view_of(), 48000u32, 48000u32)
+    assert ident.len() == input.len()
+    let tiny: Vec<f32> = [1.0_f32]
+    let tiny_out = resample_sinc(tiny.view_of(), 48000u32, 44100u32)
+    assert tiny_out.len() == 1u64
+    assert tiny_out[0] == 1.0_f32
+}
+
+test "list_audio_devices finds real input and output devices" {
+    provide { NativeAudio } {
+        let list = list_audio_devices()
+        let outputs = enumerate_devices(0)
+        let inputs = enumerate_devices(1)
+        assert outputs.len() >= 1u64
+        assert inputs.len() >= 1u64
+        assert list.outputs.len() >= 1u64
+        assert list.inputs.len() >= 1u64
+        // Every enumerated device has a name, id, rate and channel count.
+        let d0 = outputs[0]
+        assert !d0.name.is_empty()
+        assert !d0.id.is_empty()
+        assert d0.rate > 0u64
+        assert d0.channels > 0u64
+        // Recommendations must always point at an enumerated name.
+        assert list.recommended_output.is_some()
+        assert list.recommended_input.is_some()
+        if list.default_input is .Some(di) {
+            let found_in = false
+            for n in list.inputs {
+                if n == di { found_in = true }
+            }
+            assert found_in
+        }
+        if list.default_output is .Some(dou) {
+            let found_out = false
+            for n in list.outputs {
+                if n == dou { found_out = true }
+            }
+            assert found_out
+        }
+    }
+}
+
+test "session lifecycle: input-only capture start, drain, stop, close" {
+    provide { NativeAudio, std.sys.Host } {
+        let inputs = enumerate_devices(1)
+        if inputs.len() == 0u64 {
+            return
+        }
+        let mut_se = session_open_raw("", true, "", false)
+        let start_res = mut_se.start()
+        assert start_res.is_ok()
+        assert mut_se.h != 0u64
+        assert mut_se.in_sr > 0u32
+        assert mut_se.in_ch > 0u32
+        assert mut_se.out_sr == 0u32
+
+        std.time.sleep(std.time.millis(200))
+        let scratch = std.Vec.filled<f32>(4096u64, 0.0_f32)
+        let rec: Vec<f32> = []
+        let got = mut_se.drain(mut scratch, mut rec)
+        assert got >= 0i64
+        assert rec.len() > 0u64
+        assert mut_se.status_failed().is_none()
+
+        mut_se.set_playing(false)
+        mut_se.close()
+        assert mut_se.h == 0u64
+    }
+}
+
+test "live SPL meter starts, emits calibrated readings and resets" {
+    provide { NativeAudio, std.sys.Host } {
+        let list = list_audio_devices()
+        if list.inputs.len() == 0u64 {
+            return
+        }
+        let job = LiveMeterSession.new(LiveMeterConfig { input_device: .None, calibration: .None })
+        assert job.is_running()
+        let readings = 0u64
+        let failed_msg = ""
+        let t0 = std.sys.Clock.now()
+        for k in 1..=6u64 {
+            std.time.sleep(std.time.millis(130))
+            if k == 3u64 {
+                job.reset()
+            }
+            let evs = job.poll(t0 + k * 130_000_000u64)
+            for ev in move evs {
+                match move ev {
+                    .Reading(_) => { readings += 1u64 }
+                    .Failed(e) => { failed_msg = e }
+                }
+            }
+            assert failed_msg.is_empty()
+        }
+        assert readings >= 1u64
+        job.stop()
+        let evs2 = job.poll(std.sys.Clock.now())
+        assert evs2.len() == 0u64
+        assert !job.is_running()
+    }
+}
+
+fn test_outer_call(f: () -> ()) {
+    f()
+}
+
+fn test_input_count() -> u64 needs { sreq.audio.NativeAudio } {
+    list_audio_devices().inputs.len()
+}
+
+test "provided NativeAudio is callable from closures (ui.app timer callback pattern)" {
+    provide { NativeAudio } {
+        let count = 0u64
+        let done = false
+        test_outer_call() {
+            count = test_input_count()
+            done = true
+        }
+        assert done
+        assert count >= 1u64
+    }
+}
+
+test "audio engine aggregator: start, poll, cancel, stop, shutdown" {
+    provide { NativeAudio, std.sys.Host } {
+        let e = AudioEngine.new()
+        assert !e.has_active_job()
+
+        // Live meter job: start, reset, poll, then immediate stop (no event).
+        e.start_meter(LiveMeterConfig { input_device: .None, calibration: .None })
+        assert e.has_active_job()
+        e.reset_meter()
+        std.time.sleep(std.time.millis(140))
+        let mevs = e.poll_meter(std.sys.Clock.now())
+        let _mev_count = mevs.len()
+        assert e.has_active_job()
+        e.stop_meter()
+        assert !e.has_active_job()
+
+        // Sweep job: start, cancel -> next poll returns Failed("Measurement cancelled").
+        let now = std.sys.Clock.now()
+        e.start_sweep(SweepConfig {
+            input_device: .None,
+            output_device: .None,
+            duration_sec: 1.0,
+            level_dbfs: -18.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+            label: "engine-cancel",
+        }, now)
+        assert e.has_active_job()
+        e.cancel_sweep()
+        let sevs = e.poll_sweep(now + 10_000_000u64)
+        assert sevs.len() >= 1u64
+        assert !e.has_active_job()
+
+        // Level check job: start, stop during settle -> Finished on next poll.
+        let lnow = std.sys.Clock.now()
+        e.start_level(LevelCheckConfig {
+            input_device: .None,
+            output_device: .None,
+            max_duration_sec: 5.0,
+            level_dbfs: -18.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, lnow)
+        assert e.has_active_job()
+        e.stop_level()
+        let levs = e.poll_level(lnow + 10_000_000u64)
+        assert levs.len() == 1u64
+        assert !e.has_active_job()
+
+        // TruePlay job: start, cancel during settle -> no event, job dropped.
+        let tnow = std.sys.Clock.now()
+        e.start_trueplay(TruePlayConfig {
+            input_device: .None,
+            output_device: .None,
+            max_duration_sec: 3.0,
+            level_dbfs: -18.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, tnow)
+        assert e.has_active_job()
+        e.cancel_trueplay()
+        let tevs = e.poll_trueplay(tnow + 10_000_000u64)
+        assert tevs.len() == 0u64
+        assert !e.has_active_job()
+        e.shutdown()
+        assert !e.has_active_job()
+    }
+}
+
+test "session start failure reports a clean error" {
+    provide { NativeAudio } {
+        let mut_se = session_open_raw("this-endpoint-does-not-exist", true, "", false)
+        assert mut_se.h != 0u64
+        let res = mut_se.start()
+        assert res.is_err()
+        let msg = match res {
+            .Ok(_) => ""
+            .Err(e) => e
+        }
+        assert !msg.is_empty()
+        assert msg.len() > 5u64
+        mut_se.close()
+    }
+}
+
+// All loopback tests share the single VB-Audio Virtual Cable pair, so they run
+// sequentially inside one test (Blood executes separate tests in parallel).
+// Skipped gracefully when the virtual cable is not installed.
+@timeout(ms: 120000)
+test "hardware loopback suite: routing, sweep, level check, trueplay" {
+    provide { NativeAudio, std.sys.Host } {
+        let list = list_audio_devices()
+        let in_opt = find_name_prefix(list.inputs, "cable output")
+        let out_opt = find_name_prefix(list.outputs, "cable input")
+        if in_opt.is_none() || out_opt.is_none() {
+            return
+        }
+        let in_name = match in_opt { .Some(n) => n, .None => "" }
+        let out_name = match out_opt { .Some(n) => n, .None => "" }
+
+        // ------------------------------------------------------------------
+        // 1. OutputChannelMode routing: Left -> captured on ch0, Right -> ch1
+        // ------------------------------------------------------------------
+        let in_dev = match find_input_device(enumerate_devices(1), .Some(in_name.clone())) {
+            .Some(d) => d,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let out_dev = match find_output_device(enumerate_devices(0), .Some(out_name.clone())) {
+            .Some(d) => d,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let mut_se = session_open_raw(in_dev.id, true, out_dev.id, true)
+        let start_res = mut_se.start()
+        assert start_res.is_ok()
+        let out_sr = mut_se.out_sr
+        assert out_sr > 0u32
+        let n = (out_sr.to_f64() * 0.4).to_u64()
+        let sine: Vec<f32> = std.Vec.with_capacity<f32>(n)
+        for i in 0..n {
+            let ph = 2.0 * std.f64.PI * 1000.0 * i.to_f64() / out_sr.to_f64()
+            sine.push((0.1 * std.f64.sin(ph)).to_f32())
+        }
+        let scratch = std.Vec.filled<f32>(4096u64, 0.0_f32)
+        let rec_left: Vec<f32> = []
+        let rc_l = mut_se.set_playback(sine.view_of(), false, OutputChannelMode.Left)
+        assert rc_l == 0i32
+        std.time.sleep(std.time.millis(100))
+        mut_se.set_playing(true)
+        for k in 0..25u64 {
+            std.time.sleep(std.time.millis(20))
+            let g = mut_se.drain(mut scratch, mut rec_left)
+            assert g >= 0i64
+        }
+        mut_se.set_playing(false)
+        let l_len = rec_left.len()
+        assert l_len > 2000u64
+        let l_rms = rms_of(rec_left, l_len / 4u64, l_len - 100u64)
+        assert l_rms > 0.05
+
+        // Drain all leftover Left playback from the capture ring before Right.
+        let leftover: Vec<f32> = []
+        for k in 0..12u64 {
+            std.time.sleep(std.time.millis(20))
+            let g = mut_se.drain(mut scratch, mut leftover)
+            assert g >= 0i64
+        }
+        let rec_right: Vec<f32> = []
+        let rc_r = mut_se.set_playback(sine.view_of(), false, OutputChannelMode.Right)
+        assert rc_r == 0i32
+        std.time.sleep(std.time.millis(40))
+        mut_se.set_playing(true)
+        for k in 0..25u64 {
+            std.time.sleep(std.time.millis(20))
+            let g = mut_se.drain(mut scratch, mut rec_right)
+            assert g >= 0i64
+        }
+        mut_se.set_playing(false)
+        let r_len = rec_right.len()
+        assert r_len > 1000u64
+        let r_rms = rms_of(rec_right, 200u64, r_len)
+        // Right mode puts mono on channel 1; channel 0 (captured) stays silent.
+        std.test.assert_eq("Right mode channel-0 silence", r_rms < 0.002, true)
+        mut_se.close()
+        assert mut_se.h == 0u64
+        std.time.sleep(std.time.millis(60))
+
+        // ------------------------------------------------------------------
+        // 2. Full-duplex logarithmic sweep measurement + deconvolution
+        // ------------------------------------------------------------------
+        let sweep_cfg = SweepConfig {
+            input_device: .Some(in_name.clone()),
+            output_device: .Some(out_name.clone()),
+            duration_sec: 2.0,
+            level_dbfs: -12.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+            label: "Loopback",
+        }
+        let sweep = SweepSession.new(sweep_cfg, std.sys.Clock.now())
+        let completed: Option<sreq.dsp.MeasurementResult> = .None
+        let sweep_fail = ""
+        let running = true
+        let ticks = 0u64
+        let progress_seen = 0u64
+        while running && ticks < 300u64 {
+            std.time.sleep(std.time.millis(50))
+            let t = std.sys.Clock.now()
+            let evs = sweep.poll(t)
+            for ev in move evs {
+                match move ev {
+                    .Progress { .. } => { progress_seen += 1u64 }
+                    .Completed(r) => {
+                        completed = .Some(r)
+                        running = false
+                    }
+                    .Failed(e) => {
+                        sweep_fail = e
+                        running = false
+                    }
+                }
+            }
+            ticks += 1u64
+        }
+        assert sweep_fail.is_empty()
+        assert progress_seen >= 10u64
+        assert completed.is_some()
+        match completed {
+            .Some(res) => {
+                assert !res.is_simulated
+                assert res.sample_rate > 0u32
+                assert res.raw_response.freqs.len() == 240u64
+                let min_db = 999.0
+                let max_db = -999.0
+                for i in 0..res.raw_response.freqs.len() {
+                    let f = res.raw_response.freqs[i]
+                    if f >= 100.0 && f <= 8000.0 {
+                        let db = res.raw_response.spl_db[i]
+                        if db < min_db { min_db = db }
+                        if db > max_db { max_db = db }
+                    }
+                }
+                let span = max_db - min_db
+                std.test.assert_eq("loopback flatness span dB (< 6)", span < 6.0, true)
+                let mid = res.raw_response.mean_db_in_range(300.0, 2000.0)
+                std.test.assert_eq("sweep midrange normalized to 75 dB", std.f64.abs(mid - 75.0) < 0.5, true)
+            }
+            .None => { assert false }
+        }
+        std.time.sleep(std.time.millis(60))
+
+        // ------------------------------------------------------------------
+        // 3. Level check: pink noise loop, Level events, immediate stop
+        // ------------------------------------------------------------------
+        let t0 = std.sys.Clock.now()
+        let job = LevelCheckSession.new(LevelCheckConfig {
+            input_device: .Some(in_name.clone()),
+            output_device: .Some(out_name.clone()),
+            max_duration_sec: 5.0,
+            level_dbfs: -12.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, t0)
+        assert job.is_running()
+        let levels = 0u64
+        let finished = 0u64
+        let level_fail = ""
+        let last_rms = -999.0_f32
+        let k = 1u64
+        while k <= 16u64 && levels < 3u64 && level_fail.is_empty() && finished == 0u64 {
+            std.time.sleep(std.time.millis(80))
+            let evs = job.poll(t0 + k * 80_000_000u64)
+            for ev in move evs {
+                match move ev {
+                    .Level { reading: r, elapsed_sec: _, max_sec: _ } => {
+                        levels += 1u64
+                        last_rms = r.rms_dbfs
+                        assert r.rms_dbfs.is_finite()
+                    }
+                    .Finished => { finished += 1u64 }
+                    .Failed(e) => { level_fail = e }
+                }
+            }
+            k += 1u64
+        }
+        assert level_fail.is_empty()
+        assert finished == 0u64
+        assert levels >= 1u64
+        assert last_rms > -60.0_f32
+        let t_before = std.sys.Clock.now()
+        job.stop()
+        let t_after = std.sys.Clock.now()
+        assert t_after >= t_before
+        assert t_after - t_before < 1_000_000_000u64
+        assert job.is_running()
+        let evs2 = job.poll(t_after)
+        let fin2 = 0u64
+        for ev in move evs2 {
+            match move ev {
+                .Finished => { fin2 += 1u64 }
+                .Level { .. } => { assert false }
+                .Failed(_) => { assert false }
+            }
+        }
+        assert fin2 == 1u64
+        assert !job.is_running()
+        std.time.sleep(std.time.millis(60))
+
+        // Stop during the 250 ms settle window also yields exactly one Finished.
+        let t1 = std.sys.Clock.now()
+        let job2 = LevelCheckSession.new(LevelCheckConfig {
+            input_device: .Some(in_name.clone()),
+            output_device: .Some(out_name.clone()),
+            max_duration_sec: 5.0,
+            level_dbfs: -12.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, t1)
+        job2.stop()
+        let evs3 = job2.poll(t1 + 10_000_000u64)
+        assert evs3.len() == 1u64
+        let fin3 = 0u64
+        for ev in move evs3 {
+            match move ev {
+                .Finished => { fin3 += 1u64 }
+                .Failed(_) => { assert false }
+                .Level { .. } => { assert false }
+            }
+        }
+        assert fin3 == 1u64
+        assert !job2.is_running()
+        std.time.sleep(std.time.millis(60))
+
+        // ------------------------------------------------------------------
+        // 4. TruePlay spatial scan: frames, finish, Completed
+        // ------------------------------------------------------------------
+        let tp0 = std.sys.Clock.now()
+        let tp = TruePlaySession.new(TruePlayConfig {
+            input_device: .Some(in_name.clone()),
+            output_device: .Some(out_name.clone()),
+            max_duration_sec: 3.0,
+            level_dbfs: -12.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, tp0)
+        assert tp.is_running()
+        let frames = 0u64
+        let tp_completed: Option<sreq.dsp.MeasurementResult> = .None
+        let completed_frames = 0u64
+        let tp_fail = ""
+        let tp_done = false
+        let k2 = 1u64
+        let stopped_after_frames = false
+        while !tp_done && k2 <= 40u64 {
+            std.time.sleep(std.time.millis(180))
+            let evs = tp.poll(tp0 + k2 * 180_000_000u64)
+            for ev in move evs {
+                match move ev {
+                    .Frame { elapsed_sec: _, max_sec: _, frames_captured: fc, stability_pct: _, rms_dbfs: _r, live_response: _ } => {
+                        frames += 1u64
+                        assert fc >= 1u64
+                    }
+                    .Completed { result: r, frames_captured: fc } => {
+                        tp_completed = .Some(r)
+                        completed_frames = fc
+                        tp_done = true
+                    }
+                    .Failed(e) => {
+                        tp_fail = e
+                        tp_done = true
+                    }
+                }
+            }
+            if !tp_done && frames >= 4u64 && !stopped_after_frames {
+                tp.finish()
+                stopped_after_frames = true
+            }
+            k2 += 1u64
+        }
+        if !stopped_after_frames && !tp_done {
+            tp.cancel()
+            let evs = tp.poll(std.sys.Clock.now())
+            for ev in move evs {
+                match move ev {
+                    .Failed(e) => { tp_fail = e }
+                    .Completed { result: r, frames_captured: fc } => {
+                        tp_completed = .Some(r)
+                        completed_frames = fc
+                    }
+                    .Frame { .. } => {}
+                }
+            }
+        }
+        assert tp_fail.is_empty()
+        assert tp_completed.is_some()
+        assert completed_frames >= 3u64
+        assert frames >= 3u64
+        match tp_completed {
+            .Some(res) => {
+                assert !res.is_simulated
+                assert res.sample_rate > 0u32
+                assert res.raw_response.freqs.len() == 240u64
+                assert res.calibration_used.is_none()
+                let mid = res.raw_response.mean_db_in_range(300.0, 2000.0)
+                std.test.assert_eq("trueplay midrange normalized to 75 dB", std.f64.abs(mid - 75.0) < 0.5, true)
+            }
+            .None => { assert false }
+        }
+        std.time.sleep(std.time.millis(60))
+
+        // 5. TruePlay cancelled during the settle window finishes silently.
+        let tc0 = std.sys.Clock.now()
+        let tp2 = TruePlaySession.new(TruePlayConfig {
+            input_device: .Some(in_name.clone()),
+            output_device: .Some(out_name.clone()),
+            max_duration_sec: 3.0,
+            level_dbfs: -12.0,
+            channel_mode: OutputChannelMode.Both,
+            calibration: .None,
+        }, tc0)
+        assert tp2.is_running()
+        tp2.cancel()
+        let evs4 = tp2.poll(tc0 + 100_000_000u64)
+        assert evs4.len() == 0u64
+        assert !tp2.is_running()
+    }
+}

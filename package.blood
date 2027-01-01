@@ -1,0 +1,37 @@
+Package {
+    name: "silent_room_eq"
+    version: "0.1.0"
+    entry: "sreq.main"
+    src: "src"
+    toolchain: "0.0.30"
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "Silent Room EQ Optimizer"
+        description: "Native GPU-rendered Room EQ measurement & optimizer"
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "poraui.core", source: .Git { url: "https://github.com/Porabuild/PoraUI.git", tag: "v0.4.0", path: "bindings/blood/packages/core" } }
+        Dep { name: "poraui.theme", source: .Git { url: "https://github.com/Porabuild/PoraUI.git", tag: "v0.4.0", path: "bindings/blood/packages/theme" } }
+        Dep { name: "poraui", source: .Git { url: "https://github.com/Porabuild/PoraUI.git", tag: "v0.4.0", path: "bindings/blood/packages/components" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    test_caps: [.Fs, .Env, .Clock, .Process]
+    ffi: .Some { value: Ffi {
+        symbols: ["na_*", "blood_win_*"]
+        windows: Link {
+            c_sources: ["c/native_audio_win.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DCOBJMACROS", "-DUNICODE", "-D_UNICODE"]
+            libs: ["ole32", "uuid", "winmm", "avrt", "comdlg32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        macos: Link {
+            c_sources: ["c/native_audio_macos.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23"]
+            frameworks: ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+        }
+    } }
+}

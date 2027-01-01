@@ -1,0 +1,304 @@
+﻿namespace sreq.ui_view_review_tests
+
+// Headless FakeShell + ui.lint_layout tests for sreq.ui_view_review (Richtung A):
+// - Review Split-Workspace (dual aligned FR + EQ charts + Tuning & Filter inspector tabs)
+// - Review single-zone companion scan button
+// - Review empty state
+// - History master-detail studio archive (aligned FR + EQ charts + collapsible band table)
+// - History empty state
+
+priv fn path_join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+}
+
+priv fn review_draw(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        sreq.ui_view_review.build_review_screen(mut v, s, 1020.0_f32, v.vp().h)
+    })
+}
+
+priv fn history_draw(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_canvas()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        sreq.ui_view_review.build_history_screen(mut v, s, 992.0_f32)
+    })
+}
+
+priv fn count_rule(findings: [ui.LayoutFinding], rule: ui.LayoutRule) -> u64 {
+    let n = 0u64
+    for f in findings {
+        if f.rule == rule { n += 1u64 }
+    }
+    n
+}
+
+priv fn assert_clean<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if findings.len() > 0u64 {
+        let f = findings[0u64]
+        let msg = "${label}: ${findings.len()} layout finding(s); first: ${f.rule.slug()} — ${f.detail}"
+        std.r#test.fail_msg(msg)
+    }
+    assert count_rule(findings.view_of(), .CanvasOverflow) == 0u64
+}
+
+priv fn assert_no_canvas_overflow<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let canv = w.slab.v.decl.canvases
+    for i in 0..canv.len() {
+        if canv[i].dropped != 0u32 {
+            std.r#test.fail_msg("${label}: canvas ${i} dropped ${canv[i].dropped} primitives")
+        }
+    }
+}
+
+priv fn make_temp_state(rec: str, apo_dir: str) -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    remove_tree_quiet(rec)
+    remove_tree_quiet(apo_dir)
+    std.sys.Fs.make_dir_all(apo_dir)?
+    std.sys.write_text(path_join(apo_dir, "config.txt"), "Include: peace.txt\n")?
+    let eq = sreq.apo.EqManager.EqualizerApo(sreq.apo.ApoManager.new(apo_dir))
+    sreq.ui_state.AppState.new_with_backend(rec, move eq)
+}
+
+test "review_screen_demo_renders_dual_charts_and_both_inspector_tabs" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/review_demo_rec"
+        let apo_dir = "test_tmp/review_demo_apo"
+        let s = make_temp_state(rec, apo_dir)?
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.measurement.is_some()
+
+        let .Some(sol) = s.solution.clone() else { assert false; return }
+        let filters_total = sol.filters.len()
+        assert filters_total > 0u64
+
+        // Hover index roundtrip
+        assert sreq.ui_view_review.hover_to_idx(sreq.ui_view_review.idx_to_hover(.Some(120u64))) == .Some(120u64)
+        assert sreq.ui_view_review.idx_to_hover(.None) is .None
+
+        // Phase 1: Tuning tab (!show_filter_details) with both chart hovers active
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewFrHover(.Some(120u64)))
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewEqHover(.Some(60u64)))
+        let w1 = ui.Scene.open<sreq.ui_state.Msg>(16384u64, 1020.0_f32, 800.0_f32)
+        let sh1 = ui.FakeShell {}
+        let _ = w1.step_with(s.clone(), mut sh1, ui.OutlineText {}, review_draw)
+        assert_clean(w1, "review tuning tab")
+        assert_no_canvas_overflow(w1, "review tuning tab")
+
+        let ws = ui.key("root").child("review_workspace")
+        let content = ws.child("review_scroll").child("review_content")
+        assert w1.rect_of(content.child("review_actions").child("btn_confirm_permanent")) is .Some(_)
+        assert w1.rect_of(content.child("review_actions").child("btn_remeasure")) is .Some(_)
+
+        // Dual aligned oscilloscope charts: FR + EQ Transfer inside fr_card
+        let fr_chart = content.child("fr_card").child("fr_chart")
+        let fr_plot = fr_chart.child("content").child("body").child("plot")
+        assert w1.rect_of(fr_plot.child("s_0")) is .Some(_)
+        assert w1.rect_of(fr_plot.child("s_1")) is .Some(_)
+        assert w1.rect_of(fr_plot.child("s_2")) is .Some(_)
+        assert w1.rect_of(fr_plot.child("hover")) is .Some(_)
+        assert w1.rect_of(fr_chart.child("tooltip_pos").child("tooltip")) is .Some(_)
+
+        let eq_chart = content.child("fr_card").child("eq_curve_chart")
+        let eq_plot = eq_chart.child("content").child("body").child("plot")
+        assert w1.rect_of(eq_plot.child("s_0")) is .Some(_)
+        assert w1.rect_of(eq_plot.child("markers")) is .Some(_)
+        assert w1.rect_of(eq_plot.child("hover")) is .Some(_)
+        // Both plots share exact width for frequency-aligned comparison
+        let .Some(fr_r) = w1.rect_of(fr_plot) else { assert false; return }
+        let .Some(eq_r) = w1.rect_of(eq_plot) else { assert false; return }
+        assert std.f32.abs(fr_r.w - eq_r.w) < 0.5_f32
+
+        // Right Studio Inspector — Tuning tab controls
+        let insp = ws.child("studio_inspector").child("inspector_scroll").child("inspector_body")
+        assert w1.rect_of(insp.child("metrics_grid").child("metrics_row_1").child("metric_before")) is .Some(_)
+        assert w1.rect_of(insp.child("metrics_grid").child("metrics_row_1").child("metric_after")) is .Some(_)
+        assert w1.rect_of(insp.child("zone_source_bar").child("eq_source_seg")) is .Some(_)
+        assert w1.rect_of(insp.child("ctrl_target").child("review_target_seg")) is .Some(_)
+        assert w1.rect_of(insp.child("ctrl_range").child("review_range_seg")) is .Some(_)
+        assert w1.rect_of(insp.child("ctrl_smooth").child("review_smooth_seg")) is .Some(_)
+        assert w1.rect_of(insp.child("bands_slider")) is .Some(_)
+        assert w1.rect_of(insp.child("boost_slider")) is .Some(_)
+        assert w1.rect_of(insp.child("inspector_actions").child("btn_apply_apo")) is .Some(_)
+        assert w1.rect_of(insp.child("inspector_actions").child("btn_export_config")) is .Some(_)
+        assert w1.rect_of(insp.child("inspector_actions").child("btn_restore_previous")) is .Some(_)
+
+        // Phase 2: Switch to Filter tab -> parametric filter rows rendered alongside live charts
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilterDetails)
+        assert s.show_filter_details
+        let w2 = ui.Scene.open<sreq.ui_state.Msg>(16384u64, 1020.0_f32, 1800.0_f32)
+        let sh2 = ui.FakeShell {}
+        let _ = w2.step_with(s.clone(), mut sh2, ui.OutlineText {}, review_draw)
+        assert_clean(w2, "review filter tab")
+        assert_no_canvas_overflow(w2, "review filter tab")
+
+        let rows = insp.child("filter_rows")
+        let i = 0u64
+        while i < filters_total {
+            assert w2.rect_of(rows.index(i)) is .Some(_)
+            assert w2.rect_of(rows.index(i).child("top").child("toggle_col").child("toggle")) is .Some(_)
+            i += 1u64
+        }
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(apo_dir)
+    }
+}
+
+test "review_screen_single_zone_shows_companion_scan_bar" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/review_single_rec"
+        let apo_dir = "test_tmp/review_single_apo"
+        let s = make_temp_state(rec, apo_dir)?
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        s.room_measurement = .None
+        s.sync_active_measurement()
+        s.recompute_eq()
+        let w = ui.Scene.open<sreq.ui_state.Msg>(8192u64, 1020.0_f32, 900.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s.clone(), mut sh, ui.OutlineText {}, review_draw)
+        assert_clean(w, "review single zone")
+        let insp = ui.key("root").child("review_workspace").child("studio_inspector").child("inspector_scroll").child("inspector_body")
+        assert w.rect_of(insp.child("zone_source_bar").child("btn_add_room_scan")) is .Some(_)
+        assert w.rect_of(insp.child("zone_source_bar").child("eq_source_seg")) is .None
+
+        s.listening_measurement = .None
+        s.room_measurement = .Some(sreq.dsp.simulate_room_measurement(.None))
+        s.sync_active_measurement()
+        s.recompute_eq()
+        let w2 = ui.Scene.open<sreq.ui_state.Msg>(8192u64, 1020.0_f32, 900.0_f32)
+        let sh2 = ui.FakeShell {}
+        let _ = w2.step_with(s.clone(), mut sh2, ui.OutlineText {}, review_draw)
+        assert_clean(w2, "review room only")
+        assert w2.rect_of(insp.child("zone_source_bar").child("btn_add_listen_scan")) is .Some(_)
+        assert w2.rect_of(insp.child("zone_source_bar").child("eq_source_seg")) is .None
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(apo_dir)
+    }
+}
+
+test "review_screen_empty_state_shows_measure_and_demo_ctas" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/review_empty_rec"
+        let apo_dir = "test_tmp/review_empty_apo"
+        let s = make_temp_state(rec, apo_dir)?
+        assert s.measurement.is_none()
+        assert s.solution.is_none()
+
+        let w = ui.Scene.open<sreq.ui_state.Msg>(8192u64, 1020.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s.clone(), mut sh, ui.OutlineText {}, review_draw)
+        assert_clean(w, "review empty")
+        assert_no_canvas_overflow(w, "review empty")
+
+        let empty = ui.key("root").child("review_empty_host").child("review_empty")
+        assert w.rect_of(empty) is .Some(_)
+        assert w.rect_of(empty.child("empty_actions").child("btn_empty_measure")) is .Some(_)
+        assert w.rect_of(empty.child("empty_actions").child("btn_empty_demo")) is .Some(_)
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(apo_dir)
+    }
+}
+
+test "history_screen_with_entries_renders_list_detail_charts_and_expanded_filter_table" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/history_ui_rec"
+        let apo_dir = "test_tmp/history_ui_apo"
+        let s = make_temp_state(rec, apo_dir)?
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        s.save_last_measurement_csv("combined")
+        s.save_last_measurement_csv("combined")
+        assert s.history_entries.len() == 2u64
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavHistory)
+        assert s.step == sreq.ui_state.Screen.History
+        assert s.selected_history_entry() is .Some(_)
+        assert s.history_solution is .Some(_)
+
+        // Preview state -> "Aktivieren" button visible
+        let w1 = ui.Scene.open<sreq.ui_state.Msg>(16384u64, 1020.0_f32, 1200.0_f32)
+        let sh1 = ui.FakeShell {}
+        let _ = w1.step_with(s.clone(), mut sh1, ui.OutlineText {}, history_draw)
+        assert_clean(w1, "history preview")
+        assert_no_canvas_overflow(w1, "history preview")
+        let body1 = ui.key("root").child("history_root").child("history_body")
+        let detail1 = body1.child("history_detail").child("detail_inner")
+        assert w1.rect_of(detail1.child("history_entry_card").child("entry_header_row").child("header_actions").child("btn_history_apply")) is .Some(_)
+        assert w1.rect_of(detail1.child("history_entry_card").child("entry_header_row").child("header_actions").child("btn_history_delete")) is .Some(_)
+
+        // Activate + expand filter table + hover both charts
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ApplySelectedHistory)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleHistoryFilters)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryFrHover(.Some(80u64)))
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryEqHover(.Some(40u64)))
+
+        let .Some(sol) = s.history_solution.clone() else { assert false; return }
+        let filters_total = sol.filters.len()
+
+        let w = ui.Scene.open<sreq.ui_state.Msg>(16384u64, 1020.0_f32, 2200.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s.clone(), mut sh, ui.OutlineText {}, history_draw)
+        assert_clean(w, "history active expanded")
+        assert_no_canvas_overflow(w, "history active expanded")
+
+        let body = ui.key("root").child("history_root").child("history_body")
+        let list = body.child("history_list").child("list_inner")
+        assert w.rect_of(list.child("list_header").child("btn_refresh_history")) is .Some(_)
+        assert w.rect_of(list.index(0u64).child("title_row").child("active_pill")) is .Some(_)
+        assert w.rect_of(list.index(1u64).child("title_row").child("active_pill")) is .None
+
+        let detail = body.child("history_detail").child("detail_inner")
+        let entry_card = detail.child("history_entry_card")
+        assert w.rect_of(entry_card.child("entry_header_row").child("header_actions").child("btn_history_apply")) is .None
+        assert w.rect_of(entry_card.child("profile_row").child("history_target_seg")) is .Some(_)
+
+        let fr_plot = detail.child("history_fr_card").child("history_fr_chart").child("content").child("body").child("plot")
+        let eq_plot = detail.child("history_fr_card").child("history_eq_chart").child("content").child("body").child("plot")
+        assert w.rect_of(fr_plot.child("s_0")) is .Some(_)
+        assert w.rect_of(eq_plot.child("s_0")) is .Some(_)
+        assert w.rect_of(eq_plot.child("markers")) is .Some(_)
+
+        let rows = detail.child("history_filter_card").child("history_filter_rows")
+        let i = 0u64
+        while i < filters_total {
+            assert w.rect_of(rows.index(i).child("toggle_col").child("onoff_badge")) is .Some(_)
+            i += 1u64
+        }
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(apo_dir)
+    }
+}
+
+test "history_screen_empty_state_renders_placeholders" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/history_empty_rec"
+        let apo_dir = "test_tmp/history_empty_apo"
+        let s = make_temp_state(rec, apo_dir)?
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavHistory)
+        assert s.history_entries.len() == 0u64
+
+        let w = ui.Scene.open<sreq.ui_state.Msg>(8192u64, 1020.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s.clone(), mut sh, ui.OutlineText {}, history_draw)
+        assert_clean(w, "history empty")
+        assert_no_canvas_overflow(w, "history empty")
+
+        let body = ui.key("root").child("history_root").child("history_body")
+        assert w.rect_of(body.child("history_list").child("list_inner").child("history_empty_list")) is .Some(_)
+        assert w.rect_of(body.child("history_detail_empty_wrap").child("history_no_selection")) is .Some(_)
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(apo_dir)
+    }
+}

@@ -8,14 +8,14 @@ APP_DIR="${REPO_ROOT}/target/${APP_NAME}"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
-BIN_SRC="${REPO_ROOT}/target/release/${BIN_NAME}"
+BIN_SRC="${REPO_ROOT}/${BIN_NAME}"
 
 # Build & install native SilentRoomEQ.component AU for instant zero-dropout A/B in SoundSource
 "${REPO_ROOT}/scripts/build-macos-au.sh"
 
 if [[ ! -f "${BIN_SRC}" || "${1:-}" == "--rebuild" ]]; then
   echo "Building release binary..."
-  cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml"
+  (cd "${REPO_ROOT}" && blood build --release --opt 3 -o "${BIN_NAME}")
 fi
 
 rm -rf "${APP_DIR}"

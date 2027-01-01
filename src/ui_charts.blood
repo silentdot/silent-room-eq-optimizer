@@ -1,0 +1,995 @@
+/// Custom GPU interactive acoustic chart renderer for Silent Room EQ.
+///
+/// Renders precision studio frequency-response, live spatial-scan, and EQ
+/// transfer charts using `pkg/ui` `View.canvas` / `on_input_masked` with a
+/// split-canvas architecture:
+///   - grid canvas       (frame + log-frequency & dB gridlines + dashed 0 dB ref, <= 30 strokes)
+///   - optional fill canvases (Gouraud-shaded translucent gradient area fills, <= 120 tris each)
+///   - series canvases   (<= 240 segments per canvas, auto-chunked)
+///   - filter markers    (vertical stem from 0 dB + glowing node ring)
+///   - hover crosshair   (vertical cursor + glowing halo dots per series)
+///   - elevated squircle overlay tooltip (auto-flips near right edge)
+namespace sreq.ui_charts
+
+// ── Palette (Warm Matte Studio Oscilloscope) ────────────────────────────────
+
+pub fn bg_plot() -> ui.Color { sreq.ui_theme.chart_plot_bg() }
+pub fn bg_plot_top() -> ui.Color { sreq.ui_theme.chart_plot_bg() }
+pub fn bg_plot_bot() -> ui.Color { sreq.ui_theme.chart_plot_bg() }
+pub fn bg_elevated() -> ui.Color { sreq.ui_theme.bg_elevated() }
+pub fn border_subtle() -> ui.Color { sreq.ui_theme.border_subtle() }
+pub fn border_medium() -> ui.Color { sreq.ui_theme.border_medium() }
+pub fn grid_ink() -> ui.Color { ui.Color.from_rgb(0x91A7BDu32, 0.037_f32) }
+pub fn grid_major_ink() -> ui.Color { ui.Color.from_rgb(0x91A7BDu32, 0.075_f32) }
+pub fn ref_ink() -> ui.Color { ui.Color.from_rgb(0x91A7BDu32, 0.28_f32) }
+pub fn crosshair_ink() -> ui.Color { ui.Color.from_rgb(0x91A7BDu32, 0.36_f32) }
+
+pub fn ink_primary() -> ui.Color { sreq.ui_theme.ink_primary() }
+pub fn ink_body() -> ui.Color { sreq.ui_theme.ink_body() }
+pub fn ink_muted() -> ui.Color { sreq.ui_theme.ink_muted() }
+
+pub fn accent_amber() -> ui.Color { sreq.ui_theme.accent_amber() }
+pub fn accent_sky() -> ui.Color { sreq.ui_theme.accent_sky() }
+pub fn accent_mint() -> ui.Color { sreq.ui_theme.accent_mint() }
+pub fn accent_violet() -> ui.Color { sreq.ui_theme.accent_violet() }
+
+// ── Geometry constants ──────────────────────────────────────────────────────
+
+pub const CHART_Y_AXIS_W: f32 = 58.0_f32
+pub const CHART_LEGEND_H: f32 = 22.0_f32
+pub const CHART_X_AXIS_H: f32 = 20.0_f32
+pub const CHART_TIP_W: f32 = 182.0_f32
+pub const CHART_GRID_MAX_STROKES: u64 = 30u64
+pub const CHART_SERIES_SEG_CHUNK: u64 = 240u64
+priv const CHART_FILL_MAX_QUADS: u64 = 58u64
+
+priv const CHART_PLOT_RADIUS: f32 = 4.0_f32
+priv const CHART_LABEL_HALF: f32 = 7.0_f32
+priv const CHART_LABEL_BOX_H: f32 = 14.0_f32
+priv const CHART_X_LABEL_W: f32 = 28.0_f32
+priv const CHART_AXIS_FONT_PT: f32 = sreq.ui_theme.AXIS_PT
+priv const CHART_TIP_GAP: f32 = 10.0_f32
+priv const CHART_TIP_MARGIN: f32 = 2.0_f32
+priv const CHART_TIP_TOP: f32 = 8.0_f32
+priv const CHART_MAX_GRID_TICKS: u64 = 12u64
+priv const CHART_MAX_MARKERS: u64 = 120u64
+
+// ── Reusable data structures ────────────────────────────────────────────────
+
+/// Normalized hover position (`x_norm` in `[0, 1]` over the plot x range).
+@derive(Copy)
+pub struct ChartHover {
+    pub x_norm: f32 = 0.0_f32,
+    pub active: bool = false,
+}
+
+/// One plotted line: its own frequencies and values (aligned index-wise) + style.
+pub struct ChartSeries {
+    pub name: str,
+    pub freqs: Vec<f64>,
+    pub values: Vec<f64>,
+    pub color: ui.Color,
+    pub stroke_width: f32 = 2.0_f32,
+    pub dashed: bool = false,
+    pub fill_alpha: f32 = 0.0_f32,
+}
+
+/// Optional EQ band marker: a vertical stem + ring at the band's gain on the curve.
+pub struct FilterMarker {
+    pub freq_hz: f64,
+    pub gain_db: f64,
+    pub label: str,
+    pub color: ui.Color,
+}
+
+/// Plot configuration. `height` and `plot_width` are the plot area size in points;
+/// the left y-axis labels, top legend strip and bottom x-axis ticks are added around it.
+pub struct ChartConfig {
+    pub y_min: f64 = 52.0_f64,
+    pub y_max: f64 = 96.0_f64,
+    pub y_step: f64 = 5.0_f64,
+    pub y_unit: str = "dB",
+    pub height: f32 = 290.0_f32,
+    pub plot_width: f32 = 800.0_f32,
+    pub show_zero_line: bool = false,
+    pub show_legend: bool = true,
+    pub show_band_zones: bool = false,
+    pub log_x: bool = true,
+    pub x_min: f64 = 20.0_f64,
+    pub x_max: f64 = 20000.0_f64,
+}
+
+pub fn ChartSeries.new(move name: str, move freqs: Vec<f64>, move values: Vec<f64>, color: ui.Color) -> ChartSeries {
+    ChartSeries { name, freqs, values, color, stroke_width: 2.0_f32, dashed: false, fill_alpha: 0.0_f32 }
+}
+
+/// Builds a series from borrowed slices (clones them into owned Vecs).
+pub fn ChartSeries.from_slices(move name: str, freqs: [f64], values: [f64], color: ui.Color) -> ChartSeries {
+    let fs: Vec<f64> = []
+    for f in freqs { fs.push(f) }
+    let vs: Vec<f64> = []
+    for v in values { vs.push(v) }
+    ChartSeries { name, freqs: move fs, values: move vs, color, stroke_width: 2.0_f32, dashed: false, fill_alpha: 0.0_f32 }
+}
+
+/// Returns the series with a custom stroke width and optional dash pattern.
+pub fn ChartSeries.with_style(move s: ChartSeries, stroke_width: f32, dashed: bool) -> ChartSeries {
+    let w = if std.f32.is_finite(stroke_width) && stroke_width > 0.0_f32 { stroke_width } else { 2.0_f32 }
+    ChartSeries { stroke_width: w, dashed, ..s }
+}
+
+/// Returns the series with a translucent Gouraud vertical gradient fill under the curve.
+pub fn ChartSeries.with_fill(move s: ChartSeries, fill_alpha: f32) -> ChartSeries {
+    let a = if std.f32.is_finite(fill_alpha) { std.f32.clamp(fill_alpha, 0.0_f32, 0.5_f32) } else { 0.0_f32 }
+    ChartSeries { fill_alpha: a, ..s }
+}
+
+pub fn FilterMarker.new(freq_hz: f64, gain_db: f64, move label: str, color: ui.Color) -> FilterMarker {
+    FilterMarker { freq_hz, gain_db, label, color }
+}
+
+/// Frequency-response default config (52–96 dB, 5 dB grid, log X 20 Hz–20 kHz).
+pub fn ChartConfig.fr(plot_width: f32, height: f32) -> ChartConfig {
+    ChartConfig {
+        y_min: 52.0_f64,
+        y_max: 96.0_f64,
+        y_step: 5.0_f64,
+        y_unit: "dB",
+        height,
+        plot_width,
+        show_zero_line: false,
+        show_legend: true,
+        log_x: true,
+        x_min: 20.0_f64,
+        x_max: 20000.0_f64,
+    }
+}
+
+/// EQ-curve default config (−16–8 dB, dashed 0 dB reference, log X 20 Hz–20 kHz).
+pub fn ChartConfig.eq(plot_width: f32, height: f32) -> ChartConfig {
+    ChartConfig {
+        y_min: -16.0_f64,
+        y_max: 8.0_f64,
+        y_step: 6.0_f64,
+        y_unit: "dB",
+        height,
+        plot_width,
+        show_zero_line: true,
+        show_legend: true,
+        log_x: true,
+        x_min: 20.0_f64,
+        x_max: 20000.0_f64,
+    }
+}
+
+/// 240 log-spaced grid frequencies from 20 Hz to 20 kHz.
+pub fn make_log_freqs() -> Vec<f64> {
+    let freqs: Vec<f64> = []
+    let i = 0u64
+    while i < 240u64 {
+        if i + 1u64 == 240u64 {
+            freqs.push(20000.0_f64)
+        } else {
+            let t = i.to_f64() / 239.0_f64
+            freqs.push(20.0_f64 * std.f64.exp(std.f64.ln(1000.0_f64) * t))
+        }
+        i += 1u64
+    }
+    freqs
+}
+
+// ── Coordinate mapping ──────────────────────────────────────────────────────
+
+pub fn freq_to_x(freq: f64, config: ChartConfig) -> f32 {
+    if config.log_x {
+        if config.x_min > 0.0_f64 && config.x_max > config.x_min && std.f64.is_finite(freq) && freq > 0.0_f64 {
+            let r = std.f64.ln(freq / config.x_min) / std.f64.ln(config.x_max / config.x_min)
+            return std.f32.clamp(r.to_f32(), 0.0_f32, 1.0_f32)
+        }
+        0.0_f32
+    } else {
+        let span = config.x_max - config.x_min
+        if span > 0.0_f64 && std.f64.is_finite(freq) {
+            std.f32.clamp(((freq - config.x_min) / span).to_f32(), 0.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        }
+    }
+}
+
+pub fn x_to_freq(x_norm: f32, config: ChartConfig) -> f64 {
+    let t = std.f32.clamp(x_norm, 0.0_f32, 1.0_f32)
+    if config.log_x {
+        if config.x_min > 0.0_f64 && config.x_max > config.x_min {
+            if t <= 0.0_f32 { return config.x_min }
+            if t >= 1.0_f32 { return config.x_max }
+            let ratio = config.x_max / config.x_min
+            return config.x_min * std.f64.exp(std.f64.ln(ratio) * t.to_f64())
+        }
+        config.x_min
+    } else {
+        if t <= 0.0_f32 { return config.x_min }
+        if t >= 1.0_f32 { return config.x_max }
+        config.x_min + (config.x_max - config.x_min) * t.to_f64()
+    }
+}
+
+/// Normalized y (0 at the top = `y_max`, 1 at the bottom = `y_min`).
+pub fn value_to_y_norm(v: f64, config: ChartConfig) -> f32 {
+    let span = config.y_max - config.y_min
+    if !(span > 0.0_f64) || !std.f64.is_finite(span) || !std.f64.is_finite(v) {
+        return 1.0_f32
+    }
+    let r = std.f64.clamp((v - config.y_min) / span, 0.0_f64, 1.0_f64)
+    (1.0_f64 - r).to_f32()
+}
+
+/// Pixel y inside the plot (top = 0, bottom = `config.height`).
+pub fn value_to_y(v: f64, config: ChartConfig) -> f32 {
+    value_to_y_norm(v, config) * config.height
+}
+
+/// True when the y-axis crosses zero (uses signed `{:+.1}` formatting).
+pub fn axis_signed(config: ChartConfig) -> bool {
+    config.y_min < 0.0_f64 && config.y_max > 0.0_f64
+}
+
+pub fn series_x_norm(series: ChartSeries, i: u64, n: u64, config: ChartConfig) -> f32 {
+    if n <= 1u64 { return 0.0_f32 }
+    if series.freqs.len() == n {
+        freq_to_x(series.freqs[i], config)
+    } else {
+        i.to_f32() / (n - 1u64).to_f32()
+    }
+}
+
+/// Linear interpolation of a series' dB value at normalized x in `[0, 1]`.
+pub fn sample_value(series: ChartSeries, x_norm: f32, config: ChartConfig) -> f64 {
+    let n = series.values.len()
+    if n == 0u64 { return std.f64.NAN }
+    if n == 1u64 { return series.values[0u64] }
+    let x = std.f32.clamp(x_norm, 0.0_f32, 1.0_f32).to_f64()
+    let x_first = series_x_norm(series, 0u64, n, config).to_f64()
+    let x_last = series_x_norm(series, n - 1u64, n, config).to_f64()
+    if x <= x_first { return series.values[0u64] }
+    if x >= x_last { return series.values[n - 1u64] }
+    let i = 0u64
+    let out = std.f64.NAN
+    let done = false
+    while i + 1u64 < n && !done {
+        let xa = series_x_norm(series, i, n, config).to_f64()
+        let xb = series_x_norm(series, i + 1u64, n, config).to_f64()
+        if xb > xa && x >= xa && x <= xb {
+            let t = (x - xa) / (xb - xa)
+            let va = series.values[i]
+            let vb = series.values[i + 1u64]
+            let fa = std.f64.is_finite(va)
+            let fb = std.f64.is_finite(vb)
+            if fa && fb {
+                out = va + (vb - va) * t
+            } else if fa && t < 0.5_f64 {
+                out = va
+            } else if fb {
+                out = vb
+            }
+            done = true
+        } else {
+            i += 1u64
+        }
+    }
+    if done { out } else { series.values[n - 1u64] }
+}
+
+/// Computes clean y bounds around all finite series values in multiples of `step`.
+pub fn auto_y_bounds(series: [ChartSeries], step: f64) -> (f64, f64) {
+    let st = if std.f64.is_finite(step) && step > 0.0_f64 { step } else { 5.0_f64 }
+    let lo = std.f64.MAX
+    let hi = -std.f64.MAX
+    let any = false
+    for s in series {
+        for v in s.values {
+            if std.f64.is_finite(v) {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+                any = true
+            }
+        }
+    }
+    if !any { return (0.0_f64, st * 4.0_f64) }
+    let low = std.f64.floor(lo / st) * st
+    let high_raw = std.f64.ceil(hi / st) * st
+    let high = if high_raw <= low { low + st } else { high_raw }
+    (low, high)
+}
+
+/// Horizontal dB gridline ticks within `[y_min, y_max]` at multiples of `y_step`.
+pub fn y_ticks(config: ChartConfig) -> Vec<f64> {
+    let span = config.y_max - config.y_min
+    if !(span > 0.0_f64) || !std.f64.is_finite(span) { return [] }
+    let step = if std.f64.is_finite(config.y_step) && config.y_step > 0.0_f64 {
+        config.y_step
+    } else {
+        let s = span / 4.0_f64
+        if s > 0.0_f64 && std.f64.is_finite(s) { s } else { 1.0_f64 }
+    }
+    let raw: Vec<f64> = []
+    let k = std.f64.ceil(config.y_min / step - 1.0e-9_f64)
+    let guard = 0u64
+    while k * step <= config.y_max + step * 1.0e-9_f64 && guard < 128u64 {
+        let tv = k * step
+        if std.f64.abs(tv) < step * 1.0e-9_f64 {
+            raw.push(0.0_f64)
+        } else {
+            raw.push(tv)
+        }
+        k += 1.0_f64
+        guard += 1u64
+    }
+    if raw.len() > CHART_MAX_GRID_TICKS {
+        let stride = (raw.len() + CHART_MAX_GRID_TICKS - 1u64) / CHART_MAX_GRID_TICKS
+        let out: Vec<f64> = []
+        let idx = 0u64
+        while idx < raw.len() {
+            out.push(raw[idx])
+            idx += stride
+        }
+        return move out
+    }
+    move raw
+}
+
+/// Visible x-axis label frequencies (`20, 50, 100, 200, 500, 1k, 2k, 5k, 10k, 20k`).
+pub fn x_tick_freqs(config: ChartConfig) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if config.log_x {
+        let ticks: [f64; 10] = [20.0_f64, 50.0_f64, 100.0_f64, 200.0_f64, 500.0_f64, 1000.0_f64, 2000.0_f64, 5000.0_f64, 10000.0_f64, 20000.0_f64]
+        for f in ticks {
+            if f >= config.x_min && f <= config.x_max {
+                out.push(f)
+            }
+        }
+    } else {
+        for k in 0u64..5u64 {
+            out.push(config.x_min + (config.x_max - config.x_min) * k.to_f64() / 4.0_f64)
+        }
+    }
+    move out
+}
+
+priv fn grid_freqs(config: ChartConfig) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if config.log_x {
+        let ticks: [f64; 11] = [20.0_f64, 30.0_f64, 50.0_f64, 100.0_f64, 200.0_f64, 500.0_f64, 1000.0_f64, 2000.0_f64, 5000.0_f64, 10000.0_f64, 20000.0_f64]
+        for f in ticks {
+            if f >= config.x_min && f <= config.x_max {
+                out.push(f)
+            }
+        }
+    }
+    move out
+}
+
+// ── Formatting ──────────────────────────────────────────────────────────────
+
+pub fn fmt1(v: f32) -> str {
+    let neg = v < 0.0_f32
+    let av = if neg { -v } else { v }
+    let t = (av * 10.0_f32 + 0.5_f32).to_u64()
+    let body = "${t / 10u64}.${t % 10u64}"
+    if neg && t > 0u64 { "-${body}" } else { body }
+}
+
+pub fn fmt_signed1(v: f32) -> str {
+    let body = fmt1(v)
+    if body.starts_with("-") {
+        body
+    } else {
+        "+${body}"
+    }
+}
+
+priv fn trim_fixed(v: f64, digits: u64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    let neg = v < 0.0_f64
+    let av = if neg { -v } else { v }
+    let scale = if digits == 0u64 { 1u64 } else if digits == 1u64 { 10u64 } else { 100u64 }
+    let t = (av * scale.to_f64() + 0.5_f64).to_u64()
+    let int_part = t / scale
+    let frac = t % scale
+    let body = if digits == 0u64 || frac == 0u64 {
+        "${int_part}"
+    } else if digits == 1u64 {
+        "${int_part}.${frac}"
+    } else {
+        let f1 = frac / 10u64
+        let f2 = frac % 10u64
+        if f2 == 0u64 { "${int_part}.${f1}" } else { "${int_part}.${f1}${f2}" }
+    }
+    if neg && t > 0u64 { "-${body}" } else { body }
+}
+
+pub fn format_freq_label(hz: f64) -> str {
+    if hz >= 1000.0_f64 {
+        let khz = hz / 1000.0_f64
+        if std.f64.abs(khz - std.f64.round(khz)) < 0.08_f64 {
+            "${std.f64.round(khz).to_u64()}k"
+        } else {
+            "${trim_fixed(khz, 1u64)}k"
+        }
+    } else {
+        "${std.f64.round(hz).to_u64()}"
+    }
+}
+
+pub fn format_freq_exact(hz: f64) -> str {
+    if !std.f64.is_finite(hz) { return "–" }
+    if hz >= 1000.0_f64 {
+        "${trim_fixed(hz / 1000.0_f64, 2u64)} kHz"
+    } else {
+        "${trim_fixed(hz, 1u64)} Hz"
+    }
+}
+
+pub fn format_db_value(v: f64, signed: bool) -> str {
+    if !std.f64.is_finite(v) { return "–" }
+    let x = v.to_f32()
+    if signed {
+        "${fmt_signed1(x)} dB"
+    } else {
+        "${fmt1(x)} dB"
+    }
+}
+
+// ── Canvas painters (pure, allocation-free) ─────────────────────────────────
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { lo } else { std.f32.clamp(v, lo, hi) }
+}
+
+/// Grid canvas painter: subtle vertical octave gridlines (major decades emphasized),
+/// horizontal dB gridlines, and optional dashed 0 dB reference. Always <= 30 strokes.
+priv fn paint_grid(mut c: ui.canvas.Ctx, config: ChartConfig) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 0.0_f32) || !(h > 0.0_f32) { return }
+    let grid = ui.canvas.StrokeStyle { width: 1.0_f32, ink: grid_ink() }
+    let major = ui.canvas.StrokeStyle { width: 1.0_f32, ink: grid_major_ink() }
+    // Vertical log-frequency gridlines (up to 11 strokes)
+    if config.log_x {
+        for f in grid_freqs(config) {
+            let x = freq_to_x(f, config) * w
+            let is_decade = f == 100.0_f64 || f == 1000.0_f64 || f == 10000.0_f64
+            c.line(ui.canvas.Pt.new(x, 0.0_f32), ui.canvas.Pt.new(x, h), if is_decade { major } else { grid })
+        }
+    } else {
+        for k in 1u64..4u64 {
+            let x = w * k.to_f32() / 4.0_f32
+            c.line(ui.canvas.Pt.new(x, 0.0_f32), ui.canvas.Pt.new(x, h), grid)
+        }
+    }
+    // Horizontal dB gridlines (up to 12 strokes)
+    let zero_ref = config.show_zero_line && config.y_min < 0.0_f64 && config.y_max > 0.0_f64
+    for t in y_ticks(config) {
+        if zero_ref && t == 0.0_f64 { continue }
+        let y = value_to_y_norm(t, config) * h
+        c.line(ui.canvas.Pt.new(0.0_f32, y), ui.canvas.Pt.new(w, y), grid)
+    }
+    // Emphasized dashed 0 dB reference line (1 stroke)
+    if zero_ref {
+        let y0 = value_to_y_norm(0.0_f64, config) * h
+        let rst = ui.canvas.StrokeStyle {
+            width: 1.25_f32,
+            ink: ref_ink(),
+            caps: ui.CAP_DASH,
+            dash_period: 6.0_f32,
+            dash_duty: 0.5_f32,
+        }
+        c.line(ui.canvas.Pt.new(0.0_f32, y0), ui.canvas.Pt.new(w, y0), rst)
+    }
+}
+
+/// Gouraud-shaded translucent gradient area fill beneath a curve (anchored to `y0`
+/// when `show_zero_line` is enabled, or to the plot bottom otherwise). Uses at most
+/// 58 quads = 116 triangles (< CTX_TRIS 128), so it never overflows.
+priv fn paint_series_fill(mut c: ui.canvas.Ctx, series: ChartSeries, config: ChartConfig) {
+    let n = series.values.len()
+    if n < 2u64 || !(series.fill_alpha > 0.001_f32) { return }
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 0.0_f32) || !(h > 0.0_f32) { return }
+    let zero_ref = config.show_zero_line && config.y_min < 0.0_f64 && config.y_max > 0.0_f64
+    let base_y: f32 = if zero_ref { value_to_y_norm(0.0_f64, config) * h } else { h }
+    let top_col = series.color.with_alpha(series.fill_alpha)
+    let bot_col = series.color.with_alpha(0.0_f32)
+    let quads = std.num.min<u64>(n - 1u64, CHART_FILL_MAX_QUADS)
+    let q = 0u64
+    while q < quads {
+        let i0 = (q * (n - 1u64)) / quads
+        let i1 = ((q + 1u64) * (n - 1u64)) / quads
+        let va = series.values[i0]
+        let vb = series.values[i1]
+        if std.f64.is_finite(va) && std.f64.is_finite(vb) {
+            let xa = series_x_norm(series, i0, n, config) * w
+            let xb = series_x_norm(series, i1, n, config) * w
+            let ya = value_to_y_norm(va, config) * h
+            let yb = value_to_y_norm(vb, config) * h
+            let pa = ui.canvas.Pt.new(xa, ya)
+            let pb = ui.canvas.Pt.new(xb, yb)
+            let ba = ui.canvas.Pt.new(xa, base_y)
+            let bb = ui.canvas.Pt.new(xb, base_y)
+            c.tri(pa, pb, bb, top_col, top_col, bot_col, 0u32)
+            c.tri(pa, bb, ba, top_col, bot_col, bot_col, 0u32)
+        }
+        q += 1u64
+    }
+}
+
+/// Number of point-to-point segments in a series of `n` values.
+pub fn series_segment_count(n: u64) -> u64 {
+    if n <= 1u64 { 1u64 } else { n - 1u64 }
+}
+
+/// Number of canvases needed for a series of `n` values (1 typical; more only when > 240 segments).
+pub fn series_canvas_count(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let segs = series_segment_count(n)
+    (segs + CHART_SERIES_SEG_CHUNK - 1u64) / CHART_SERIES_SEG_CHUNK
+}
+
+/// Series canvas painter: draws segments `[seg_start, seg_end)` of one series.
+priv fn paint_series_chunk(mut c: ui.canvas.Ctx, series: ChartSeries, config: ChartConfig, seg_start: u64, seg_end: u64) {
+    let n = series.values.len()
+    if n == 0u64 { return }
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 0.0_f32) || !(h > 0.0_f32) { return }
+    let sw = if std.f32.is_finite(series.stroke_width) && series.stroke_width > 0.0_f32 { series.stroke_width } else { 2.0_f32 }
+    let st = ui.canvas.StrokeStyle { width: sw, ink: series.color, caps: ui.CAP_ROUND }
+    if n == 1u64 {
+        let v = series.values[0u64]
+        if std.f64.is_finite(v) {
+            let x = series_x_norm(series, 0u64, 1u64, config) * w
+            let y = value_to_y_norm(v, config) * h
+            let dot = ui.canvas.StrokeStyle { width: sw * 2.0_f32, ink: series.color, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01_f32, y), dot)
+        }
+        return
+    }
+    let seg = seg_start
+    while seg < seg_end && seg + 1u64 < n {
+        let draw_seg = if series.dashed && n >= 20u64 {
+            (seg % 4u64) < 2u64
+        } else {
+            true
+        }
+        if draw_seg {
+            let va = series.values[seg]
+            let vb = series.values[seg + 1u64]
+            if std.f64.is_finite(va) && std.f64.is_finite(vb) {
+                let xa = series_x_norm(series, seg, n, config) * w
+                let xb = series_x_norm(series, seg + 1u64, n, config) * w
+                let ya = value_to_y_norm(va, config) * h
+                let yb = value_to_y_norm(vb, config) * h
+                c.line(ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), st)
+            }
+        }
+        seg += 1u64
+    }
+}
+
+/// Filter marker painter: vertical stem from 0 dB line + crisp ring per band (2 strokes/marker).
+priv fn paint_markers(mut c: ui.canvas.Ctx, markers: [FilterMarker], config: ChartConfig) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 0.0_f32) || !(h > 0.0_f32) { return }
+    let zero_ref = config.show_zero_line && config.y_min < 0.0_f64 && config.y_max > 0.0_f64
+    let stem_base = if zero_ref { value_to_y_norm(0.0_f64, config) * h } else { h }
+    let count = std.num.min<u64>(markers.len(), CHART_MAX_MARKERS)
+    let i = 0u64
+    while i < count {
+        let m = markers[i]
+        if std.f64.is_finite(m.freq_hz) && std.f64.is_finite(m.gain_db) {
+            let x = freq_to_x(m.freq_hz, config) * w
+            let y = value_to_y_norm(m.gain_db, config) * h
+            let stem = ui.canvas.StrokeStyle { width: 1.0_f32, ink: ui.Color.with_alpha(m.color, 0.45_f32) }
+            c.line(ui.canvas.Pt.new(x, stem_base), ui.canvas.Pt.new(x, y), stem)
+            let ring = ui.canvas.StrokeStyle { width: 1.6_f32, ink: m.color, caps: ui.CAP_ROUND }
+            c.arc(ui.canvas.Pt.new(x, y), 3.6_f32, 0.0_f32, 6.2831853_f32, ring)
+        }
+        i += 1u64
+    }
+}
+
+/// Hover painter: crisp vertical crosshair + glowing halo ring + core dot per series.
+priv fn paint_hover(mut c: ui.canvas.Ctx, series: [ChartSeries], config: ChartConfig, x_norm: f32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if !(w > 0.0_f32) || !(h > 0.0_f32) { return }
+    let t = std.f32.clamp(x_norm, 0.0_f32, 1.0_f32)
+    let px = t * w
+    let cross = ui.canvas.StrokeStyle { width: 1.0_f32, ink: crosshair_ink() }
+    c.line(ui.canvas.Pt.new(px, 0.0_f32), ui.canvas.Pt.new(px, h), cross)
+    for i in 0u64..series.len() {
+        let s = series[i]
+        let v = sample_value(s, t, config)
+        if std.f64.is_finite(v) {
+            let y = value_to_y_norm(v, config) * h
+            let sw = if std.f32.is_finite(s.stroke_width) && s.stroke_width > 0.0_f32 { s.stroke_width } else { 2.0_f32 }
+            let dot_w = std.f32.max(sw * 3.2_f32, 6.5_f32)
+            let halo = ui.canvas.StrokeStyle { width: dot_w + 6.0_f32, ink: s.color.with_alpha(0.24_f32), caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(px, y), ui.canvas.Pt.new(px + 0.01_f32, y), halo)
+            let dot = ui.canvas.StrokeStyle { width: dot_w, ink: s.color, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(px, y), ui.canvas.Pt.new(px + 0.01_f32, y), dot)
+        }
+    }
+}
+
+// ── Tooltip placement ───────────────────────────────────────────────────────
+
+pub fn tooltip_left(px: f32, plot_w: f32, tip_w: f32) -> f32 {
+    let right = px + CHART_TIP_GAP
+    if right + tip_w <= plot_w - CHART_TIP_MARGIN {
+        return std.f32.max(right, CHART_TIP_MARGIN)
+    }
+    let left = px - CHART_TIP_GAP - tip_w
+    if left >= CHART_TIP_MARGIN {
+        return left
+    }
+    let max_left = std.f32.max(plot_w - tip_w - CHART_TIP_MARGIN, CHART_TIP_MARGIN)
+    clamp_f32(right, CHART_TIP_MARGIN, max_left)
+}
+
+// ── Core renderer ───────────────────────────────────────────────────────────
+
+/// Renders an interactive acoustic chart: sleek legend, y/x axes, split canvas
+/// plot layers with optional gradient area fills, pointer hover routing and an
+/// elevated squircle overlay tooltip.
+pub fn chart_view<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    config: ChartConfig,
+    series: [ChartSeries],
+    markers: [FilterMarker],
+    hover: Option<f32>,
+    on_hover: |Option<f32>| -> Msg,
+) {
+    let plot_w = std.f32.max(config.plot_width, 10.0_f32)
+    let plot_h = std.f32.max(config.height, 10.0_f32)
+    let total_w = CHART_Y_AXIS_W + plot_w
+    let legend_h = if config.show_legend { CHART_LEGEND_H } else { 0.0_f32 }
+    let total_h = legend_h + plot_h + CHART_X_AXIS_H
+    let plot_size = ui.Size { w: plot_w, h: plot_h }
+    let ticks = y_ticks(config)
+    let signed = axis_signed(config)
+    let hov: Option<f32> = match hover {
+        .Some(x) => .Some(std.f32.clamp(x, 0.0_f32, 1.0_f32)),
+        .None => .None,
+    }
+    let x_ticks = x_tick_freqs(config)
+
+    v.stack(key, ui.Box { w: .Fixed { pt: total_w }, h: .Fixed { pt: total_h } }) { mut v =>
+        v.col("content", ui.Box { w: .Fixed { pt: total_w }, h: .Fixed { pt: total_h }, gap: 0.0_f32 }) { mut v =>
+            if config.show_legend {
+                v.row("legend", ui.Box {
+                    w: .Fixed { pt: total_w },
+                    h: .Fixed { pt: CHART_LEGEND_H },
+                    gap: 14.0_f32,
+                    align: .Center,
+                    pad: ui.Insets { left: CHART_Y_AXIS_W, top: 0.0_f32, right: 0.0_f32, bottom: 2.0_f32 },
+                }) { mut v =>
+                    let name_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5_f32, ui.FACE_MEDIUM),
+                        color: .Some(ink_body()),
+                    })
+                    for si in 0u64..series.len() {
+                        let s = series[si]
+                        v.row_ix(si, ui.Box { w: .Hug, h: .Hug, gap: 6.0_f32, align: .Center }) { mut v =>
+                            let dot_st = v.style(ui.Style { bg: .Some(s.color), corners: .Capsule })
+                            v.rect("dot", ui.Box {
+                                w: .Fixed { pt: 11.0_f32 },
+                                h: .Fixed { pt: 3.0_f32 },
+                                style: dot_st,
+                            })
+                            v.text("name", s.name, name_st)
+                        }
+                    }
+                }
+            }
+            v.row("body", ui.Box {
+                w: .Fixed { pt: total_w },
+                h: .Fixed { pt: plot_h },
+                gap: 0.0_f32,
+            }) { mut v =>
+                // Left Y-axis numeric labels column
+                v.stack("yaxis", ui.Box { w: .Fixed { pt: CHART_Y_AXIS_W }, h: .Fixed { pt: plot_h } }) { mut v =>
+                    let lbl_st = v.style(ui.Style {
+                        font: ui.Font { tabular_digits: true, ..ui.Font.aligned(CHART_AXIS_FONT_PT, ui.FACE_REGULAR, .Right) },
+                        color: .Some(ink_muted()),
+                    })
+                    for ti in 0u64..ticks.len() {
+                        let tv = ticks[ti]
+                        let ypx = value_to_y_norm(tv, config) * plot_h
+                        let top = clamp_f32(ypx - CHART_LABEL_HALF, 0.0_f32, std.f32.max(plot_h - CHART_LABEL_BOX_H, 0.0_f32))
+                        let wrap_st = v.style(ui.Style {
+                            pad: ui.Insets { left: 0.0_f32, top, right: 7.0_f32, bottom: 0.0_f32 },
+                        })
+                        v.col_ix(ti, ui.Box {
+                            w: .Fixed { pt: CHART_Y_AXIS_W },
+                            h: .Fixed { pt: plot_h },
+                            style: wrap_st,
+                        }) { mut v =>
+                            v.text_box("t", format_db_value(tv, signed), .Fill, .Hug, lbl_st)
+                        }
+                    }
+                }
+                // Plot stack: grid → gradient fills → series strokes → markers → hover
+                let plot_grad = ui.Gradient {
+                    from: bg_plot_top(),
+                    to: bg_plot_bot(),
+                    vertical: true,
+                    rim_alpha: 0.04_f32,
+                }
+                v.stack("plot", ui.Box {
+                    w: .Fixed { pt: plot_w },
+                    h: .Fixed { pt: plot_h },
+                    style: v.style(ui.Style {
+                        bg: .Some(bg_plot()),
+                        gradient: .Some(plot_grad),
+                        border_w: 1.0_f32,
+                        border: .Some(border_subtle()),
+                        radius: CHART_PLOT_RADIUS,
+                        clip_children: true,
+                    }),
+                }) { mut v =>
+                    v.canvas_static("grid", plot_size, |mut c| { paint_grid(mut c, config) })
+                    for si in 0u64..series.len() {
+                        let s = series[si]
+                        if s.fill_alpha > 0.001_f32 && s.values.len() >= 2u64 {
+                            v.canvas_static("fill_${si}", plot_size, |mut c| {
+                                paint_series_fill(mut c, s, config)
+                            })
+                        }
+                    }
+                    for si in 0u64..series.len() {
+                        let s = series[si]
+                        let n = s.values.len()
+                        let chunks = series_canvas_count(n)
+                        if chunks > 0u64 {
+                            let total_segs = series_segment_count(n)
+                            let ci = 0u64
+                            while ci < chunks {
+                                let seg_start = ci * CHART_SERIES_SEG_CHUNK
+                                let seg_end = std.num.min<u64>(seg_start + CHART_SERIES_SEG_CHUNK, total_segs)
+                                let skey = if ci == 0u64 { "s_${si}" } else { "s_${si}_${ci}" }
+                                v.canvas_static(skey, plot_size, |mut c| {
+                                    paint_series_chunk(mut c, s, config, seg_start, seg_end)
+                                })
+                                ci += 1u64
+                            }
+                        }
+                    }
+                    if markers.len() > 0u64 {
+                        v.canvas_static("markers", plot_size, |mut c| { paint_markers(mut c, markers, config) })
+                    }
+                    if config.show_band_zones && config.log_x && plot_w >= 420.0_f32 {
+                        let zone_st = v.style(ui.Style {
+                            font: ui.Font.aligned(10.5_f32, ui.FACE_MEDIUM, .Center),
+                            color: .Some(ink_muted()),
+                        })
+                        let z_freqs: [f64; 5] = [34.0_f64, 122.0_f64, 700.0_f64, 3400.0_f64, 11000.0_f64]
+                        let z_names: [str; 5] = ["Sub", "Bass", "Mitten", "Präsenz", "Höhen"]
+                        for zi in 0u64..5u64 {
+                            let zx = freq_to_x(z_freqs[zi], config) * plot_w
+                            let zleft = clamp_f32(zx - 26.0_f32, 4.0_f32, std.f32.max(plot_w - 56.0_f32, 4.0_f32))
+                            let zw_st = v.style(ui.Style {
+                                pad: ui.Insets { left: zleft, top: 6.0_f32, right: 0.0_f32, bottom: 0.0_f32 },
+                            })
+                            v.col_ix(zi, ui.Box { w: .Fixed { pt: plot_w }, h: .Fixed { pt: 18.0_f32 }, style: zw_st }) { mut v =>
+                                v.decorative()
+                                v.text_box("z", z_names[zi], .Fixed { pt: 52.0_f32 }, .Hug, zone_st)
+                            }
+                        }
+                    }
+                    if hov is .Some(hx) {
+                        v.canvas_static("hover", plot_size, |mut c| { paint_hover(mut c, series, config, hx) })
+                    }
+                }
+                // Pointer hover routing
+                let mask = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+                v.on_input_masked(mask, |move ev| {
+                    match ev.kind {
+                        .Move | .Down { .. } => {
+                            if !(plot_w > 0.0_f32) { return .Pass }
+                            let xn = std.f32.clamp(ev.x / plot_w, 0.0_f32, 1.0_f32)
+                            .Send(on_hover(.Some(xn)))
+                        }
+                        .Leave => .Send(on_hover(.None)),
+                        _ => .Pass,
+                    }
+                })
+            }
+            // Bottom x-axis frequency tick labels
+            v.row("xaxis", ui.Box {
+                w: .Fixed { pt: total_w },
+                h: .Fixed { pt: CHART_X_AXIS_H },
+                pad: ui.Insets { left: CHART_Y_AXIS_W, top: 4.0_f32, right: 0.0_f32, bottom: 0.0_f32 },
+            }) { mut v =>
+                v.stack("xlabels", ui.Box {
+                    w: .Fixed { pt: plot_w },
+                    h: .Fixed { pt: CHART_X_AXIS_H - 4.0_f32 },
+                }) { mut v =>
+                    let last = x_ticks.len()
+                    for xi in 0u64..x_ticks.len() {
+                        let x = freq_to_x(x_ticks[xi], config) * plot_w
+                        let is_first = xi == 0u64
+                        let is_last = xi + 1u64 == last
+                        let align: ui.TextAlign = if is_first { .Left } else if is_last { .Right } else { .Center }
+                        let left = if is_first {
+                            0.0_f32
+                        } else if is_last {
+                            std.f32.max(plot_w - CHART_X_LABEL_W, 0.0_f32)
+                        } else {
+                            clamp_f32(x - CHART_X_LABEL_W * 0.5_f32, 0.0_f32, std.f32.max(plot_w - CHART_X_LABEL_W, 0.0_f32))
+                        }
+                        let wrap_st = v.style(ui.Style {
+                            pad: ui.Insets { left, top: 0.0_f32, right: 0.0_f32, bottom: 0.0_f32 },
+                        })
+                        let xl_st = v.style(ui.Style {
+                            font: ui.Font { tabular_digits: true, ..ui.Font.aligned(CHART_AXIS_FONT_PT, ui.FACE_REGULAR, align) },
+                            color: .Some(ink_muted()),
+                        })
+                        v.col_ix(xi, ui.Box {
+                            w: .Fixed { pt: plot_w },
+                            h: .Fixed { pt: CHART_X_AXIS_H - 4.0_f32 },
+                            style: wrap_st,
+                        }) { mut v =>
+                            v.text_box("t", format_freq_label(x_ticks[xi]), .Fixed { pt: CHART_X_LABEL_W }, .Hug, xl_st)
+                        }
+                    }
+                }
+            }
+        }
+        // Elevated floating tooltip overlay
+        if hov is .Some(hx) {
+            let px = hx * plot_w
+            let tip_w = std.f32.min(CHART_TIP_W, std.f32.max(plot_w - 4.0_f32, 80.0_f32))
+            let tip_left = tooltip_left(px, plot_w, tip_w)
+            let tip_top = legend_h + CHART_TIP_TOP
+            let pos_st = v.style(ui.Style {
+                pad: ui.Insets { left: CHART_Y_AXIS_W + tip_left, top: tip_top, right: 0.0_f32, bottom: 0.0_f32 },
+                overlay: true,
+                blocks_input: false,
+            })
+            v.col("tooltip_pos", ui.Box {
+                w: .Fixed { pt: total_w },
+                h: .Fixed { pt: total_h },
+                style: pos_st,
+            }) { mut v =>
+                let tip_st = v.style(ui.Style {
+                    bg: .Some(bg_elevated()),
+                    border_w: 1.0_f32,
+                    border: .Some(border_medium()),
+                    corners: .Squircle,
+                    radius: 10.0_f32,
+                    pad: ui.Insets.xy(10.0_f32, 8.0_f32),
+                    shadow_blur: 16.0_f32,
+                    shadow_dy: 5.0_f32,
+                    shadow_alpha: 0.45_f32,
+                    overlay: true,
+                    blocks_input: false,
+                })
+                v.col("tooltip", ui.Box {
+                    w: .Fixed { pt: tip_w },
+                    h: .Hug,
+                    gap: 4.0_f32,
+                    style: tip_st,
+                }) { mut v =>
+                    let freq_st = v.style(ui.Style {
+                        font: ui.Font { tabular_digits: true, ..ui.Font.sized(12.0_f32, ui.FACE_SEMIBOLD) },
+                        color: .Some(ink_primary()),
+                    })
+                    v.text("freq", format_freq_exact(x_to_freq(hx, config)), freq_st)
+                    let div_st = v.style(ui.Style { bg: .Some(border_subtle()) })
+                    v.rect("tip_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0_f32 }, style: div_st })
+                    for si in 0u64..series.len() {
+                        let s = series[si]
+                        let val = sample_value(s, hx, config)
+                        v.row_ix(si, ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32, align: .Center }) { mut v =>
+                            let dot_st = v.style(ui.Style { bg: .Some(s.color), corners: .Circle })
+                            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0_f32 }, h: .Fixed { pt: 7.0_f32 }, style: dot_st })
+                            let tname_st = v.style(ui.Style {
+                                font: ui.Font.sized(11.0_f32, ui.FACE_REGULAR),
+                                color: .Some(ink_muted()),
+                            })
+                            v.text("name", s.name, tname_st)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                            let tval_st = v.style(ui.Style {
+                                font: ui.Font { tabular_digits: true, ..ui.Font.aligned(11.0_f32, ui.FACE_MONO, .Right) },
+                                color: .Some(ink_primary()),
+                            })
+                            v.text_box("val", format_db_value(val, signed), .Hug, .Hug, tval_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Convenience builders ────────────────────────────────────────────────────
+
+pub fn frequency_response_chart<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    plot_width: f32,
+    height: f32,
+    series: [ChartSeries],
+    y_bounds: Option<(f64, f64)>,
+    hover: Option<f32>,
+    on_hover: |Option<f32>| -> Msg,
+) {
+    let (lo, hi) = match y_bounds {
+        .Some(b) => b,
+        .None => auto_y_bounds(series, 5.0_f64),
+    }
+    let config = ChartConfig {
+        y_min: lo,
+        y_max: hi,
+        y_step: 5.0_f64,
+        y_unit: "dB",
+        height,
+        plot_width,
+        show_zero_line: false,
+        show_legend: true,
+        show_band_zones: true,
+        log_x: true,
+        x_min: 20.0_f64,
+        x_max: 20000.0_f64,
+    }
+    let empty_markers: [FilterMarker] = []
+    chart_view(mut v, key, config, series, empty_markers, hover, on_hover)
+}
+
+pub fn eq_curve_chart<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    plot_width: f32,
+    height: f32,
+    series: [ChartSeries],
+    markers: [FilterMarker],
+    hover: Option<f32>,
+    on_hover: |Option<f32>| -> Msg,
+) {
+    let config = ChartConfig.eq(plot_width, height)
+    chart_view(mut v, key, config, series, markers, hover, on_hover)
+}
+
+/// Docked EQ transfer curve with legend omitted so it aligns tightly underneath
+/// the main Frequency Response analyzer (same log-X grid).
+pub fn eq_curve_chart_docked<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    plot_width: f32,
+    height: f32,
+    series: [ChartSeries],
+    markers: [FilterMarker],
+    hover: Option<f32>,
+    on_hover: |Option<f32>| -> Msg,
+) {
+    let config = ChartConfig { show_legend: false, ..ChartConfig.eq(plot_width, height) }
+    chart_view(mut v, key, config, series, markers, hover, on_hover)
+}
+
+pub fn live_preview_chart<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    plot_width: f32,
+    height: f32,
+    series: [ChartSeries],
+    hover: Option<f32>,
+    on_hover: |Option<f32>| -> Msg,
+) {
+    let config = ChartConfig { show_band_zones: true, ..ChartConfig.fr(plot_width, height) }
+    let empty_markers: [FilterMarker] = []
+    chart_view(mut v, key, config, series, empty_markers, hover, on_hover)
+}

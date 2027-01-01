@@ -1,0 +1,81 @@
+/// Keep the workspace geometry independent of the settings overlay.
+namespace sreq.ui_view
+
+pub const MIN_CONTENT_WIDTH: f32 = 460.0_f32
+
+pub fn bg_canvas() -> ui.Color {
+    sreq.ui_theme.bg_canvas()
+}
+
+/// Horizontal padding inside screens that draw their own outer margins.
+/// Review uses edge-to-edge split workspace (0 outer pad), History uses 28 pt,
+/// Prepare/Measuring use 40 pt.
+pub fn screen_padding(step: sreq.ui_state.Screen) -> f32 {
+    match step {
+        .Prepare | .Measuring => 40.0_f32,
+        .Review => 0.0_f32,
+        .History => 28.0_f32,
+    }
+}
+
+pub fn main_column_width(vp_w: f32) -> f32 {
+    std.f32.max(MIN_CONTENT_WIDTH, vp_w - sreq.ui_theme.SIDEBAR_W)
+}
+
+/// Content width handed to screen builders (after subtracting outer screen padding).
+pub fn content_width(vp_w: f32, step: sreq.ui_state.Screen) -> f32 {
+    let main_w = main_column_width(vp_w)
+    std.f32.max(MIN_CONTENT_WIDTH - screen_padding(step), main_w - screen_padding(step))
+}
+
+pub fn canvas_bg() -> ui.Color {
+    bg_canvas()
+}
+
+/// Root application view. Pure, allocation-free per-frame declaration.
+pub fn draw_app(
+    s: sreq.ui_state.AppState,
+    mut v: ui.View<sreq.ui_state.Msg>,
+    now_ns: u64,
+    is_macos: bool,
+) {
+    let vp = v.vp()
+    let main_w = main_column_width(vp.w)
+    let content_w = content_width(vp.w, s.step)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_canvas()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32, style: root_st }, |mut v| {
+        v.col("main_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+            sreq.ui_view_chrome.build_titlebar(mut v, s, is_macos)
+
+            v.row("workspace_row", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+                sreq.ui_view_chrome.build_console_sidebar(mut v, s)
+
+                v.stack("content_area", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+                    v.col("main_content", ui.Box {
+                        w: .Fixed { pt: main_w },
+                        h: .Fill,
+                        gap: 0.0_f32,
+                    }, |mut v| {
+                        let spl = v.spring("spl_open", if s.show_spl_iso_panel { 1.0_f32 } else { 0.0_f32 }, motion.SNAP)
+                        let dock_h = std.f32.round(ui.clamp01(spl) * sreq.ui_theme.SPL_DOCK_H)
+                        v.col("screen_host", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+                            match s.step {
+                                .Prepare => sreq.ui_view_chrome.build_prepare_screen(mut v, s, now_ns, content_w),
+                                .Measuring => sreq.ui_view_chrome.build_measuring_screen(mut v, s, now_ns, content_w),
+                                .Review => sreq.ui_view_review.build_review_screen(mut v, s, content_w, vp.h - sreq.ui_theme.TITLEBAR_H - dock_h),
+                                .History => sreq.ui_view_review.build_history_screen(mut v, s, content_w),
+                            }
+                        })
+
+                        if s.show_spl_iso_panel || dock_h > 0.0_f32 {
+                            sreq.ui_view_chrome.build_spl_club_panel(mut v, s, dock_h)
+                        }
+                    })
+
+                    sreq.ui_view_chrome.build_settings_drawer(mut v, s)
+                })
+            })
+        })
+    })
+}

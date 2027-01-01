@@ -1,0 +1,2522 @@
+// Comprehensive unit tests for the pure `sreq.ui_state` port of `src/ui.rs`.
+// All temp files live under `test_tmp/` inside work-ui-state so the suite is hermetic.
+namespace sreq.ui_state_tests
+
+@derive(Copy, Eq)
+pub enum Nothing {
+    Empty
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+}
+
+priv fn fake_eq_manager(apo_dir: str) -> sreq.apo.EqManager {
+    sreq.apo.EqManager.EqualizerApo(sreq.apo.ApoManager.new(apo_dir))
+}
+
+priv fn make_cal(name: str, is_90: bool) -> sreq.calibration.CalibrationFile {
+    sreq.calibration.CalibrationFile {
+        path: "cal.txt"
+        display_name: name.clone()
+        serial_number: .Some("123".clone())
+        sens_factor_db: 0.0
+        is_90deg: is_90
+        points: Vec.new()
+    }
+}
+
+priv fn make_cals() -> Vec<sreq.calibration.CalibrationFile> {
+    let v: Vec<sreq.calibration.CalibrationFile> = Vec.new()
+    v.push(make_cal("UMIK-1 #123 (90° Room) — cal.txt", true))
+    v.push(make_cal("UMIK-1 #456 (0° On-Axis) — cal2.txt", false))
+    v
+}
+
+priv fn make_devices() -> sreq.ui_state.AudioDeviceList {
+    sreq.ui_state.AudioDeviceList {
+        inputs: ["UMIK-1".clone(), "Mic USB".clone()]
+        outputs: ["Speakers".clone(), "DAC".clone()]
+        recommended_input: .Some("UMIK-1".clone())
+        recommended_output: .Some("Speakers".clone())
+    }
+}
+
+priv fn make_small_devices() -> sreq.ui_state.AudioDeviceList {
+    sreq.ui_state.AudioDeviceList {
+        inputs: ["New Mic".clone(), "Other Mic".clone()]
+        outputs: ["New Out".clone()]
+        recommended_input: .Some("New Mic".clone())
+        recommended_output: .Some("New Out".clone())
+    }
+}
+
+priv fn make_live_reading(rms: f32, peak: f32, elapsed: u32) -> sreq.dsp.LiveSplReading {
+    sreq.dsp.LiveSplReading {
+        rms_dbfs: rms
+        peak_dbfs: peak
+        dba_fast: 70.0
+        dbb_fast: 72.0
+        dbc_fast: 74.0
+        dba_slow: 69.0
+        dbb_slow: 71.0
+        dbc_slow: 73.0
+        laeq_short: 70.5
+        lbeq_short: 72.5
+        lceq_short: 74.5
+        laeq_long: 70.0
+        lbeq_long: 72.0
+        lceq_long: 74.0
+        lc_peak: 80.0
+        elapsed_sec: elapsed
+    }
+}
+
+priv fn sim_result(label: str, snr: f64) -> sreq.dsp.MeasurementResult {
+    let meas = sreq.dsp.simulate_room_measurement(.None)
+    meas.raw_response.label = label.clone()
+    meas.peak_snr_db = snr
+    meas
+}
+
+priv fn fmt1(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 1u8)
+    out
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_str_is(a: Option<str>, want: str) -> bool {
+    match a {
+        .Some(x) => x == want,
+        .None => false,
+    }
+}
+
+priv fn cal_display(o: Option<sreq.calibration.CalibrationFile>) -> Option<str> {
+    match o {
+        .Some(c) => .Some(c.display_name.clone()),
+        .None => .None,
+    }
+}
+
+priv fn notice_kind_of(s: sreq.ui_state.AppState) -> sreq.ui_state.NoticeKind {
+    match s.notice {
+        .Some(n) => n.kind,
+        .None => sreq.ui_state.NoticeKind.Info,
+    }
+}
+
+priv fn notice_msg_of(s: sreq.ui_state.AppState) -> str {
+    match s.notice {
+        .Some(n) => n.message.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn has_notice(s: sreq.ui_state.AppState) -> bool {
+    s.notice.is_some()
+}
+
+priv fn assert_notice(s: sreq.ui_state.AppState, kind: sreq.ui_state.NoticeKind, expected: str) {
+    assert has_notice(s)
+    assert notice_kind_of(s) == kind
+    assert notice_msg_of(s) == expected
+}
+
+priv fn assert_no_notice(s: sreq.ui_state.AppState) {
+    assert !has_notice(s)
+}
+
+priv fn assert_start_live_meter(actions: Vec<sreq.ui_state.AudioAction>, input: Option<str>, cal_name: Option<str>) {
+    assert actions.len() == 1u64
+    let a0 = actions[0].clone()
+    match a0 {
+        .StartLiveMeter { input_device, calibration } => {
+            assert opt_str_eq(input_device, input)
+            assert opt_str_eq(cal_display(calibration), cal_name)
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn is_route(m: sreq.ui_state.AudioEvent) -> Nothing {
+    let _x = m
+    Nothing.Empty
+}
+
+// ---------------------------------------------------------------------------
+// 1. Initial defaults
+// ---------------------------------------------------------------------------
+
+test "initial_defaults_match_ui_rs" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_defaults_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_defaults_missing_apo"
+        remove_tree_quiet(missing_apo)
+
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        // Wizard UI state
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert s.selected_scan_zone == sreq.ui_state.MeasurementZone.Combined
+        assert s.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert !s.pending_room_phase
+        assert !s.show_settings
+        assert !s.show_filter_details
+        assert !s.confirmed_permanent
+
+        // Hardware & calibration
+        assert s.devices.inputs.len() == 0u64
+        assert s.devices.outputs.len() == 0u64
+        match s.devices.recommended_input {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.devices.recommended_output {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.selected_input {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.selected_output {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.open_dropdown {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.calibrations.len() == 0u64
+        match s.selected_cal_idx {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+
+        // Sweep settings
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+        assert s.duration_idx == 1u64
+        assert s.level_idx == 1u64
+
+        // Worker/worker flags
+        assert s.measure_phase is .Idle
+        assert !s.init_pending
+        assert !s.level_check_running
+        assert !s.level_check_has_result
+        assert s.level_check_rms == -60.0
+        assert s.level_check_peak == -60.0
+        match s.level_check_reading {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.level_check_elapsed == 0.0
+        assert s.level_check_max == 60.0
+        assert !s.level_check_restore_apo
+        assert !s.live_meter_active
+        assert !s.show_spl_iso_panel
+        match s.live_spl {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        // `new()` runs sync_history_with_apo() -> recompute_history_solution bump + sync bump = 2.
+        assert s.content_rev == 2u64
+
+        // Measurements & EQ
+        match s.listening_measurement {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.room_measurement {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+        match s.measurement {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.smoothing == sreq.dsp.SmoothingMode.Var
+        assert s.target_curve == sreq.eq.TargetCurve.HarmanRoom
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+        assert s.profile.max_bands == 20u64
+        assert s.profile.max_boost_db == 3.0
+        assert s.profile.min_freq_hz == 24.0
+        assert s.profile.max_freq_hz == 18_000.0
+        assert s.profile.max_cut_db == -15.0
+        assert s.profile.min_q == 0.5
+        assert s.profile.max_q == 12.0
+        assert s.profile.name == "Equalizer APO (Windows)"
+        match s.solution {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.cached_review_smoothed {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.cached_history_smoothed {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+
+        // Hovers
+        match s.fr_hover {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.eq_hover {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.history_fr_hover {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.history_eq_hover {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+
+        // History
+        match s.current_measurement_id {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.history_entries.len() == 0u64
+        match s.selected_history_id {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        match s.active_history_id {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert s.active_history_target == sreq.eq.TargetCurve.HarmanRoom
+        assert s.history_target_curve == sreq.eq.TargetCurve.HarmanRoom
+        match s.history_solution {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+        assert !s.show_history_filters
+
+        // Backend
+        assert s.auto_gain_match
+        assert s.apo_status.mode == sreq.apo.ApoMode.NotInstalled
+        assert !s.apo_status.installed
+        assert !s.apo_status.writable
+        assert s.apo_status.backend_name == "Equalizer APO"
+        assert s.apo_status.short_name == "APO"
+        assert_no_notice(s)
+
+        // Constants / helper enums
+        assert sreq.ui_state.FreqRangePreset.FullRange.max_hz() == 18_000.0
+        assert sreq.ui_state.FreqRangePreset.BassSchroeder.max_hz() == 500.0
+        assert sreq.ui_state.DURATIONS[0u64] == 3.0
+        assert sreq.ui_state.DURATIONS[1u64] == 5.0
+        assert sreq.ui_state.DURATIONS[2u64] == 8.0
+        assert sreq.ui_state.DURATION_LABELS[0u64] == "3s"
+        assert sreq.ui_state.DURATION_LABELS[2u64] == "8s"
+        assert sreq.ui_state.LEVELS[0u64] == -18.0
+        assert sreq.ui_state.LEVELS[1u64] == -12.0
+        assert sreq.ui_state.LEVELS[2u64] == -6.0
+        assert sreq.ui_state.LEVEL_LABELS[0u64] == "-18 dB"
+        assert sreq.ui_state.LEVEL_LABELS[2u64] == "-6 dB"
+        assert sreq.ui_state.OutputChannelMode.ALL[0u64].label() == "L + R"
+        assert sreq.ui_state.OutputChannelMode.ALL[1u64].label() == "Left"
+        assert sreq.ui_state.OutputChannelMode.ALL[2u64].label() == "Right"
+        assert sreq.ui_state.MeasurementZone.ALL.len() == 3u64
+        assert sreq.ui_state.NoticeKind.Info != sreq.ui_state.NoticeKind.Error
+
+        let n1 = sreq.ui_state.Notice.info("i")
+        assert n1.kind == sreq.ui_state.NoticeKind.Info
+        assert n1.message == "i"
+        let n2 = sreq.ui_state.Notice.success("s")
+        assert n2.kind == sreq.ui_state.NoticeKind.Success
+        let n3 = sreq.ui_state.Notice.warning("w")
+        assert n3.kind == sreq.ui_state.NoticeKind.Warning
+        let n4 = sreq.ui_state.Notice.error("e")
+        assert n4.kind == sreq.ui_state.NoticeKind.Error
+        let n5 = sreq.ui_state.Notice.new(sreq.ui_state.NoticeKind.Warning, "x")
+        assert n5.kind == sreq.ui_state.NoticeKind.Warning
+        assert n5.message == "x"
+
+        // Default constructor smoke test (reads real host state; assert environment-independent defaults)
+        let s_new = sreq.ui_state.AppState.new()
+        assert s_new.step == sreq.ui_state.Screen.Prepare
+        assert s_new.selected_scan_zone == sreq.ui_state.MeasurementZone.Combined
+        assert s_new.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert s_new.smoothing == sreq.dsp.SmoothingMode.Var
+        assert s_new.target_curve == sreq.eq.TargetCurve.HarmanRoom
+        assert s_new.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+        assert s_new.auto_gain_match
+        assert s_new.duration_idx == 1u64
+        assert s_new.level_idx == 1u64
+        assert s_new.channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+        assert !s_new.show_settings
+        assert !s_new.show_filter_details
+        assert !s_new.confirmed_permanent
+        assert !s_new.show_spl_iso_panel
+        assert s_new.content_rev == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Demo / scene loaders
+// ---------------------------------------------------------------------------
+
+test "demo_scene_loaders_step1_step2_step3_demo" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_scene_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_scene_missing_apo"
+        remove_tree_quiet(missing_apo)
+
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        // CLI name parser
+        match sreq.ui_state.DemoScene.from_cli_name("step1") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Step1 }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("step2") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Step2 }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("step3") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Step3 }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("demo") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Demo }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("prepare") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Step1 }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("measuring") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.Step2 }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("level_check") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.LevelCheck }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("demo_settings") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.DemoSettings }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("history") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.History }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("iso_spl") {
+            .Some(v) => { assert v == sreq.ui_state.DemoScene.IsoSpl }
+            .None => { assert false }
+        }
+        match sreq.ui_state.DemoScene.from_cli_name("bogus") {
+            .Some(_) => { assert false }
+            .None => {}
+        }
+
+        // Step 1: Prepare
+        let rev0 = s.content_rev
+        let actions = sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.Step1))
+        assert actions.len() == 0u64
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert !s.show_settings
+        assert s.content_rev > rev0
+
+        // Step 2: demo measuring scene
+        let rev1 = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.Step2))
+        assert s.step == sreq.ui_state.Screen.Measuring
+        assert s.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert s.selected_scan_zone == sreq.ui_state.MeasurementZone.Combined
+        assert !s.pending_room_phase
+        assert !s.show_settings
+        assert s.is_measuring()
+        match s.measure_phase {
+            .TruePlayRunning { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs } => {
+                assert elapsed_sec == 11.4
+                assert max_sec == 15.0
+                assert frames_captured == 38u64
+                assert stability_pct == 92.0
+                assert rms_dbfs == -24.5
+            }
+            _ => { assert false }
+        }
+        assert has_notice(s)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Info
+        assert notice_msg_of(s) == "Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf."
+        assert s.measurement.is_some()
+        assert s.solution.is_some()
+        assert s.cached_review_smoothed.is_some()
+        assert s.content_rev > rev1
+
+        // Step 3: Review with demo room (run_simulated_measurement)
+        let rev2 = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.Step3))
+        assert s.step == sreq.ui_state.Screen.Review
+        assert !s.pending_room_phase
+        assert !s.confirmed_permanent
+        assert !s.show_settings
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Demo geladen. Equalizer APO bleibt unverändert.")
+        assert s.content_rev > rev2
+
+        // Two-zone measurements exist and are combined
+        let .Some(listen) = s.listening_measurement.clone() else { assert false; return }
+        let .Some(room) = s.room_measurement.clone() else { assert false; return }
+        assert listen.raw_response.label == "Simulated Listening Position"
+        assert room.raw_response.label == "Simulierter Raum-Scan"
+        assert room.raw_response.freqs.len() == 240u64
+        assert listen.raw_response.freqs.len() == 240u64
+        // room = listen + delta(f)
+        let f0 = room.raw_response.freqs[0u64]
+        let expected0 = -0.4 * std.f64.cos(std.f64.ln(f0) * 5.0)
+        let actual0 = room.raw_response.spl_db[0u64] - listen.raw_response.spl_db[0u64]
+        assert std.f64.abs(actual0 - expected0) < 1e-9
+        let hi_idx = 130u64
+        let f_hi = room.raw_response.freqs[hi_idx]
+        assert f_hi > 400.0
+        let expected_hi = -0.8 * std.f64.sin(std.f64.ln(f_hi) * 9.0)
+        let actual_hi = room.raw_response.spl_db[hi_idx] - listen.raw_response.spl_db[hi_idx]
+        assert std.f64.abs(actual_hi - expected_hi) < 1e-9
+
+        let .Some(meas) = s.measurement.clone() else { assert false; return }
+        assert meas.raw_response.label == "Kombiniert (Hörposition + Raum-EQ)"
+        assert s.solution.is_some()
+        assert s.cached_review_smoothed.is_some()
+
+        // Hard-coded live SPL reading for demo scene
+        let .Some(spl) = s.live_spl else { assert false; return }
+        assert spl.rms_dbfs == -43.2
+        assert spl.peak_dbfs == -36.8
+        assert spl.dba_fast == 71.8
+        assert spl.dbb_fast == 74.1
+        assert spl.dbc_fast == 76.4
+        assert spl.dba_slow == 71.2
+        assert spl.dbb_slow == 73.6
+        assert spl.dbc_slow == 75.9
+        assert spl.laeq_short == 71.5
+        assert spl.lbeq_short == 73.9
+        assert spl.lceq_short == 76.1
+        assert spl.laeq_long == 70.9
+        assert spl.lbeq_long == 73.2
+        assert spl.lceq_long == 75.5
+        assert spl.lc_peak == 83.4
+        assert spl.elapsed_sec == 142u32
+
+        // Demo alias + demo_settings + iso_spl + history + level_check scenes
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.Demo))
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution.is_some()
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.DemoSettings))
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.show_settings
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.IsoSpl))
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.live_meter_active
+        assert s.show_spl_iso_panel
+        assert !s.show_settings
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.History))
+        assert s.step == sreq.ui_state.Screen.History
+        assert !s.show_settings
+
+        // Demo level check scene
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.LevelCheck))
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert s.selected_scan_zone == sreq.ui_state.MeasurementZone.Combined
+        assert s.level_check_running
+        assert s.level_check_has_result
+        assert s.level_check_rms == -41.4
+        assert s.level_check_peak == -31.2
+        assert s.level_check_elapsed == 8.4
+        assert s.level_check_max == 60.0
+        assert !s.show_settings
+        assert_no_notice(s)
+        let .Some(lcr) = s.level_check_reading else { assert false; return }
+        assert lcr.rms_dbfs == -41.4
+        assert lcr.peak_dbfs == -31.2
+        assert lcr.dba_fast == 73.8
+        assert lcr.dbb_fast == 76.2
+        assert lcr.dbc_fast == 78.6
+        assert lcr.dba_slow == 73.5
+        assert lcr.dbb_slow == 75.9
+        assert lcr.dbc_slow == 78.4
+        assert lcr.laeq_short == 73.6
+        assert lcr.lbeq_short == 76.0
+        assert lcr.lceq_short == 78.5
+        assert lcr.laeq_long == 73.5
+        assert lcr.lbeq_long == 75.9
+        assert lcr.lceq_long == 78.4
+        assert lcr.lc_peak == 86.2
+        assert lcr.elapsed_sec == 8u32
+        let .Some(lspl) = s.live_spl else { assert false; return }
+        assert lspl.rms_dbfs == -41.4
+        assert lspl.lc_peak == 86.2
+
+        // load_demo_scene_by_name + unknown name no-op
+        let step_before = s.step
+        let a_none = s.load_demo_scene_by_name("does_not_exist")
+        assert a_none.len() == 0u64
+        assert s.step == step_before
+        let a_demo = s.load_demo_scene_by_name("step3")
+        assert a_demo.len() == 0u64
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Optimizer setting changes recompute EqSolution cleanly
+// ---------------------------------------------------------------------------
+
+test "optimizer_settings_recompute_solution_cleanly" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_settings_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_settings_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        assert s.target_curve == sreq.eq.TargetCurve.HarmanRoom
+        assert s.smoothing == sreq.dsp.SmoothingMode.Var
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+
+        let .Some(sol0) = s.solution.clone() else { assert false; return }
+        assert sol0.filters.len() > 0u64
+        assert sol0.filters.len() <= 20u64
+        assert sol0.eq_curve_db.len() == 240u64
+        assert sol0.predicted_db.len() == 240u64
+        assert sol0.target_curve_db.len() == 240u64
+        assert sol0.before_rms_db > 0.0
+        assert sol0.after_rms_db < sol0.before_rms_db
+        assert sol0.preamp_db == sol0.auto_gain.eq_preamp_db
+        assert sol0.preamp_db <= 0.0
+        assert s.cached_review_smoothed.is_some()
+
+        // --- Target curve: Studio House ---
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewTargetPick(1u64))
+        assert s.target_curve == sreq.eq.TargetCurve.StudioHouse
+        let .Some(sol_studio) = s.solution.clone() else { assert false; return }
+        assert sol_studio.filters.len() > 0u64
+        let target_diffs = 0u64
+        for i in 0..240u64 {
+            if sol_studio.target_curve_db[i] != sol0.target_curve_db[i] {
+                target_diffs += 1u64
+            }
+        }
+        assert target_diffs > 0u64
+        assert s.step == sreq.ui_state.Screen.Review
+
+        // --- Target curve: Flat (0 dB): target curve is constant target_level_db ---
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewTargetPick(2u64))
+        assert s.target_curve == sreq.eq.TargetCurve.Flat
+        let .Some(sol_flat) = s.solution.clone() else { assert false; return }
+        for i in 0..240u64 {
+            assert std.f64.abs(sol_flat.target_curve_db[i] - sol_flat.target_level_db) < 1e-9
+        }
+
+        // Out-of-range target pick is ignored (no rev bump)
+        let rev_before_bad = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewTargetPick(3u64))
+        assert s.target_curve == sreq.eq.TargetCurve.Flat
+        assert s.content_rev == rev_before_bad
+
+        // Back to Harman
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewTargetPick(0u64))
+        assert s.target_curve == sreq.eq.TargetCurve.HarmanRoom
+
+        // --- Smoothing mode changes recompute cached response + solution ---
+        let .Some(cached_var) = s.review_smoothed_cached() else { assert false; return }
+        assert cached_var.label.contains("VAR (REW)")
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(1u64)) // 1/12 oct
+        assert s.smoothing == sreq.dsp.SmoothingMode.Oct1_12
+        let .Some(cached_12) = s.review_smoothed_cached() else { assert false; return }
+        assert cached_12.label.contains("1/12 Oct")
+        assert s.solution.is_some()
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(2u64)) // 1/6 oct
+        assert s.smoothing == sreq.dsp.SmoothingMode.Oct1_6
+        let .Some(cached_6) = s.review_smoothed_cached() else { assert false; return }
+        assert cached_6.label.contains("1/6 Oct")
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(3u64)) // 1/3 oct
+        assert s.smoothing == sreq.dsp.SmoothingMode.Oct1_3
+        let .Some(cached_3) = s.review_smoothed_cached() else { assert false; return }
+        assert cached_3.label.contains("1/3 Oct")
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(4u64)) // Raw
+        assert s.smoothing == sreq.dsp.SmoothingMode.None
+        let .Some(cached_raw) = s.review_smoothed_cached() else { assert false; return }
+        // SmoothingMode.None returns the measurement response unchanged (no mode suffix label)
+        assert cached_raw.label == "Kombiniert (Hörposition + Raum-EQ)"
+        assert s.solution.is_some()
+        let raw_diffs = 0u64
+        for i in 0..240u64 {
+            if std.f64.abs(cached_raw.spl_db[i] - cached_var.spl_db[i]) > 1e-9 {
+                raw_diffs += 1u64
+            }
+        }
+        assert raw_diffs > 0u64
+
+        // Out-of-range smoothing index ignored
+        let rev_before = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(5u64))
+        assert s.smoothing == sreq.dsp.SmoothingMode.None
+        assert s.content_rev == rev_before
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(0u64)) // back to VAR
+        assert s.smoothing == sreq.dsp.SmoothingMode.Var
+
+        // --- Frequency range preset (exact Hz caps) ---
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RangePick(0u64)) // BassSchroeder
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.BassSchroeder
+        assert s.profile.max_freq_hz == 500.0
+        let .Some(sol_bass) = s.solution.clone() else { assert false; return }
+        assert sol_bass.filters.len() > 0u64
+        for i in 0..sol_bass.filters.len() {
+            assert sol_bass.filters[i].freq_hz <= 500.0
+        }
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RangePick(1u64)) // FullRange
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+        assert s.profile.max_freq_hz == 18_000.0
+        assert s.solution.is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RangePick(9u64)) // anything != 0 -> FullRange
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+
+        // --- Max bands slider (clamp 4..20, no-op without rev bump) ---
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(4u64))
+        assert s.profile.max_bands == 4u64
+        let .Some(sol_4) = s.solution.clone() else { assert false; return }
+        assert sol_4.filters.len() <= 4u64
+        assert sol_4.filters.len() > 0u64
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(2u64))
+        assert s.profile.max_bands == 4u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(99u64))
+        assert s.profile.max_bands == 20u64
+        let .Some(sol_20) = s.solution.clone() else { assert false; return }
+        assert sol_20.filters.len() > 4u64
+        assert sol_20.filters.len() <= 20u64
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(10u64))
+        assert s.profile.max_bands == 10u64
+        let rev_same = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(10u64))
+        assert s.content_rev == rev_same
+
+        // --- Max boost slider (snap 0.5, clamp 0..6) ---
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBoost(2.26))
+        assert std.f64.abs(s.profile.max_boost_db - 2.5) < 1e-9
+        assert s.solution.is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBoost(10.0))
+        assert s.profile.max_boost_db == 6.0
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBoost(-1.0))
+        assert s.profile.max_boost_db == 0.0
+        let rev_same_boost = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBoost(0.0))
+        assert s.content_rev == rev_same_boost
+
+        // --- Auto-gain switch ---
+        assert s.auto_gain_match
+        assert s.matched_bypass_preamp().is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert !s.auto_gain_match
+        assert s.matched_bypass_preamp().is_none()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert s.auto_gain_match
+        assert s.matched_bypass_preamp().is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full simulated TruePlay measurement flow -> temp history -> Review
+// ---------------------------------------------------------------------------
+
+test "full_measurement_flow_saves_history_and_switches_to_review" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_flow_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_flow_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        // Startup discovery request
+        let a_disc = s.start_background_init()
+        assert a_disc.len() == 1u64
+        assert a_disc[0] is .DiscoverHardware
+        assert s.init_pending
+
+        // Hardware discovered -> selected recommended input/output/cal, live meter starts
+        let ev_disc = sreq.ui_state.AudioEvent.HardwareDiscovered {
+            devices: make_devices()
+            calibrations: make_cals()
+        }
+        let rev_before = s.content_rev
+        let actions = s.apply_audio_event(move ev_disc)
+        assert !s.init_pending
+        assert s.devices.inputs.len() == 2u64
+        assert s.devices.outputs.len() == 2u64
+        assert opt_str_is(s.selected_input, "UMIK-1")
+        assert opt_str_is(s.selected_output, "Speakers")
+        assert s.calibrations.len() == 2u64
+        match s.selected_cal_idx {
+            .Some(i) => { assert i == 0u64 }
+            .None => { assert false }
+        }
+        assert s.live_meter_active
+        assert s.content_rev == rev_before + 2u64
+        assert_start_live_meter(actions, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+
+        // Live meter reading: updates live_spl, no content_rev bump, no actions
+        let reading = make_live_reading(-40.0, -30.0, 12u32)
+        let ev_read = sreq.ui_state.AudioEvent.LiveMeterReading(reading)
+        let rev_read = s.content_rev
+        let actions_read = s.apply_audio_event(move ev_read)
+        assert actions_read.len() == 0u64
+        assert s.content_rev == rev_read
+        let .Some(ls) = s.live_spl else { assert false; return }
+        assert ls.rms_dbfs == -40.0
+        assert ls.elapsed_sec == 12u32
+
+        // Live meter failure stops meter, sets Error notice, bumps rev
+        let ev_fail = sreq.ui_state.AudioEvent.LiveMeterFailed("Kein Mikrofon (UMIK-1) für Live-Meter gefunden".clone())
+        let rev_fail = s.content_rev
+        let actions_fail = s.apply_audio_event(move ev_fail)
+        assert actions_fail.len() == 1u64
+        assert actions_fail[0] is .StopLiveMeter
+        assert !s.live_meter_active
+        assert s.content_rev > rev_fail
+        assert_notice(s, sreq.ui_state.NoticeKind.Error, "Kein Mikrofon (UMIK-1) für Live-Meter gefunden")
+
+        // Start selected measurement (Combined -> ListeningPosition phase 1, 15 s)
+        let actions_start = sreq.ui_state.update(mut s, sreq.ui_state.Msg.StartSelectedMeasurement)
+        assert actions_start.len() == 1u64
+        let a_start = actions_start[0].clone()
+        match a_start {
+            .StartTruePlay { input_device, output_device, max_duration_sec, level_dbfs, channel_mode, calibration } => {
+                assert opt_str_is(input_device, "UMIK-1")
+                assert opt_str_is(output_device, "Speakers")
+                assert max_duration_sec == 15.0
+                assert level_dbfs == -12.0
+                assert channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+                assert opt_str_eq(cal_display(calibration), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+            }
+            _ => { assert false }
+        }
+        assert s.step == sreq.ui_state.Screen.Measuring
+        assert s.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert !s.pending_room_phase
+        assert !s.live_meter_active
+        match s.measure_phase {
+            .TruePlayRunning { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs } => {
+                assert elapsed_sec == 0.0
+                assert max_sec == 15.0
+                assert frames_captured == 0u64
+                assert stability_pct == 0.0
+                assert rms_dbfs == -90.0
+            }
+            _ => { assert false }
+        }
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf.")
+
+        // Live TruePlay frame
+        let tmp_meas = sim_result("Live TruePlay", 40.0)
+        let live_resp = tmp_meas.raw_response.clone()
+        let ev_frame = sreq.ui_state.AudioEvent.TruePlayFrame {
+            elapsed_sec: 5.0
+            max_sec: 15.0
+            frames_captured: 12u64
+            stability_pct: 80.0
+            rms_dbfs: -30.0
+            live_response: live_resp
+        }
+        let rev_frame = s.content_rev
+        let actions_frame = s.apply_audio_event(move ev_frame)
+        assert actions_frame.len() == 0u64
+        assert s.content_rev > rev_frame
+        match s.measure_phase {
+            .TruePlayRunning { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs } => {
+                assert elapsed_sec == 5.0
+                assert max_sec == 15.0
+                assert frames_captured == 12u64
+                assert stability_pct == 80.0
+                assert rms_dbfs == -30.0
+            }
+            _ => { assert false }
+        }
+        let .Some(live_meas) = s.measurement.clone() else { assert false; return }
+        assert live_meas.raw_response.label == "Live TruePlay"
+        assert live_meas.sample_rate == 48000u32
+        assert live_meas.latency_ms == 0.0
+        assert live_meas.peak_snr_db == 40.0
+        assert opt_str_eq(live_meas.calibration_used, .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert !live_meas.is_simulated
+        assert s.solution.is_none()
+        assert s.cached_review_smoothed.is_some()
+
+        // Phase 1 completed -> pending room phase interstitial (no history save yet)
+        let listen_result = sim_result("Hörposition Result", 57.2)
+        let ev_p1 = sreq.ui_state.AudioEvent.TruePlayCompleted {
+            result: listen_result
+            frames_captured: 18u64
+        }
+        let rev_p1 = s.content_rev
+        let actions_p1 = s.apply_audio_event(move ev_p1)
+        assert actions_p1.len() == 0u64
+        assert !s.live_meter_active
+        assert s.measure_phase is .Idle
+        assert s.pending_room_phase
+        assert s.step == sreq.ui_state.Screen.Measuring
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.ListeningPosition
+        assert s.room_measurement.is_none()
+        let .Some(lm) = s.listening_measurement.clone() else { assert false; return }
+        assert lm.raw_response.label == "Hörposition Result"
+        let .Some(cm) = s.measurement.clone() else { assert false; return }
+        assert cm.raw_response.label == "Hörposition Result"
+        assert s.solution.is_some()
+        assert s.cached_review_smoothed.is_some()
+        assert s.history_entries.len() == 0u64
+        assert s.current_measurement_id.is_none()
+        assert s.content_rev > rev_p1
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, "18 Messwerte für die Hörposition erfasst.")
+
+        // Phase 2 start -> RoomScan, 20 s
+        let actions_p2 = sreq.ui_state.update(mut s, sreq.ui_state.Msg.StartPhase2)
+        assert actions_p2.len() == 1u64
+        let a_p2 = actions_p2[0].clone()
+        match a_p2 {
+            .StartTruePlay { max_duration_sec, level_dbfs, channel_mode, .. } => {
+                assert max_duration_sec == 20.0
+                assert level_dbfs == -12.0
+                assert channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+            }
+            _ => { assert false }
+        }
+        assert s.current_scan_zone == sreq.ui_state.MeasurementZone.RoomScan
+        assert !s.pending_room_phase
+        assert s.step == sreq.ui_state.Screen.Measuring
+        match s.measure_phase {
+            .TruePlayRunning { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs } => {
+                assert elapsed_sec == 0.0
+                assert max_sec == 20.0
+                assert frames_captured == 0u64
+                assert stability_pct == 0.0
+                assert rms_dbfs == -90.0
+            }
+            _ => { assert false }
+        }
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Bewege das Mikrofon langsam durch den gesamten Sitzbereich.")
+
+        // Phase 2 completed -> blend, extract, save to history, go to Review, restart live meter
+        let room_result = sim_result("Raum Result", 61.3)
+        let ev_p2 = sreq.ui_state.AudioEvent.TruePlayCompleted {
+            result: room_result
+            frames_captured: 25u64
+        }
+        let rev_p2 = s.content_rev
+        let actions_p2c = s.apply_audio_event(move ev_p2)
+        assert_start_live_meter(actions_p2c, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert s.live_meter_active
+        assert s.measure_phase is .Idle
+        assert s.step == sreq.ui_state.Screen.Review
+        assert !s.pending_room_phase
+        assert !s.confirmed_permanent
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+        assert s.content_rev > rev_p2
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, "Raum-EQ abgeschlossen (25 Frames) — neuer EQ wurde direkt zum Probehören aktiviert!")
+
+        let .Some(rm) = s.room_measurement.clone() else { assert false; return }
+        assert rm.raw_response.label == "Raum Result"
+        let .Some(blend) = s.measurement.clone() else { assert false; return }
+        assert blend.raw_response.label == "Kombiniert (Hörposition + Raum-EQ)"
+        assert blend.sample_rate == 48000u32
+        assert blend.latency_ms == 14.2
+        assert blend.peak_snr_db == 61.3
+        assert blend.is_simulated
+        assert s.solution.is_some()
+        let .Some(review_cached) = s.review_smoothed_cached() else { assert false; return }
+        assert review_cached.label.contains("Kombiniert (Hörposition + Raum-EQ)")
+
+        // History saved via temp recordings dir
+        assert s.history_entries.len() == 1u64
+        let entry = s.history_entries[0u64].clone()
+        assert entry.mode_tag == "combined"
+        assert entry.name == "Kombi-Messung"
+        assert entry.raw_response.freqs.len() == 240u64
+        assert s.current_measurement_id.is_some()
+        let .Some(sel_id) = s.selected_history_id.clone() else { assert false; return }
+        assert sel_id == entry.id
+        assert opt_str_is(s.current_measurement_id, entry.id)
+        assert s.cached_history_smoothed.is_some()
+        assert s.history_solution.is_none()
+        assert std.sys.Fs.exists(entry.file_path)?
+        let csv_text: str = std.sys.Fs.read_text(entry.file_path)?
+        assert csv_text.contains("# Measurement ID: ${entry.id}")
+        assert csv_text.contains("# Mode: combined")
+        assert csv_text.contains("freq_hz,raw_db,measured_db,target_db,predicted_db,eq_db")
+        let last_csv = path_join(rec, "last_measurement.csv")
+        assert std.sys.Fs.exists(last_csv)?
+
+        // A/B bypass / apply / confirm / restore errors when APO is not installed
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewAbPick(0u64))
+        assert s.apo_status.mode == sreq.apo.ApoMode.NotInstalled
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+        assert notice_msg_of(s).contains("Equalizer APO config folder not found")
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ConfirmPermanent)
+        assert !s.confirmed_permanent
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewAbPick(1u64))
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+        assert s.apo_status.mode == sreq.apo.ApoMode.NotInstalled
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.BypassApo)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAb)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RestorePrevious)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Error
+
+        remove_tree_quiet(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Sweep flow, cancel & failure
+// ---------------------------------------------------------------------------
+
+test "sweep_flow_cancel_and_failure" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_sweep_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_sweep_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        s.apply_discovered_hardware(move make_devices(), move make_cals())
+
+        // Settings drawer picks feed the sweep config
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.DurationPick(2u64)) // 8s
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LevelPick(0u64))    // -18 dB
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChannelPick(1u64))  // Left
+        assert s.duration_idx == 2u64
+        assert s.level_idx == 0u64
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Left
+
+        // Start idle live meter so StartQuickSweep must stop it first
+        let a_live = s.start_live_meter()
+        assert a_live.len() == 1u64
+        assert s.live_meter_active
+
+        let actions = sreq.ui_state.update(mut s, sreq.ui_state.Msg.StartQuickSweep)
+        assert actions.len() == 2u64
+        assert actions[0] is .StopLiveMeter
+        let a_sweep = actions[1].clone()
+        match a_sweep {
+            .StartSweep { input_device, output_device, duration_sec, level_dbfs, channel_mode, calibration, label } => {
+                assert opt_str_is(input_device, "UMIK-1")
+                assert opt_str_is(output_device, "Speakers")
+                assert duration_sec == 8.0
+                assert level_dbfs == -18.0
+                assert channel_mode == sreq.ui_state.OutputChannelMode.Left
+                assert opt_str_eq(cal_display(calibration), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+                assert label == "Hörposition Sweep (Left)"
+            }
+            _ => { assert false }
+        }
+        assert !s.live_meter_active
+        assert s.step == sreq.ui_state.Screen.Measuring
+        assert s.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert !s.pending_room_phase
+        match s.measure_phase {
+            .Running { fraction, rms_dbfs, stage } => {
+                assert fraction == 0.01
+                assert rms_dbfs == -90.0
+                assert stage == "Audio-Streams werden geöffnet…"
+            }
+            _ => { assert false }
+        }
+        assert_no_notice(s)
+
+        // Progress event
+        let rev_prog = s.content_rev
+        let ev_prog = sreq.ui_state.AudioEvent.SweepProgress {
+            fraction: 0.5
+            rms_dbfs: -33.0
+            stage: "Sweeping 20 Hz → 20 kHz (4.0s)…".clone()
+        }
+        let actions_prog = s.apply_audio_event(move ev_prog)
+        assert actions_prog.len() == 0u64
+        assert s.content_rev == rev_prog + 1u64
+        match s.measure_phase {
+            .Running { fraction, rms_dbfs, stage } => {
+                assert fraction == 0.5
+                assert rms_dbfs == -33.0
+                assert stage == "Sweeping 20 Hz → 20 kHz (4.0s)…"
+            }
+            _ => { assert false }
+        }
+
+        // Completed sweep -> Review, history saved, live meter restarted, no notice overwrite
+        let srr = sim_result("Sweep Result", 58.4)
+        let ev_done = sreq.ui_state.AudioEvent.SweepCompleted(srr)
+        let rev_done = s.content_rev
+        let actions_done = s.apply_audio_event(move ev_done)
+        assert_start_live_meter(actions_done, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert s.live_meter_active
+        assert s.measure_phase is .Idle
+        assert s.step == sreq.ui_state.Screen.Review
+        assert !s.confirmed_permanent
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.ListeningPosition
+        assert s.room_measurement.is_none()
+        assert s.content_rev > rev_done
+        let .Some(sw_meas) = s.measurement.clone() else { assert false; return }
+        assert sw_meas.raw_response.label == "Sweep Result"
+        assert s.solution.is_some()
+        assert s.history_entries.len() == 1u64
+        assert s.history_entries[0u64].mode_tag == "sweep"
+        assert s.history_entries[0u64].name == "5s Sweep"
+        assert s.current_measurement_id.is_some()
+        assert s.selected_history_id.is_some()
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, "Sweep abgeschlossen (SNR 58.4 dB) — EQ wurde berechnet!")
+
+        // ---- Sweep failure path + stale-event guards ----
+        let rec2 = "test_tmp/ui_sweep_rec2"
+        remove_tree_quiet(rec2)
+        let eq2 = fake_eq_manager(missing_apo)
+        let s2 = sreq.ui_state.AppState.new_with_backend(rec2, move eq2)
+        s2.apply_discovered_hardware(move make_devices(), move make_cals())
+        let a_start2 = sreq.ui_state.update(mut s2, sreq.ui_state.Msg.StartQuickSweep)
+        assert a_start2.len() == 1u64
+        assert a_start2[0] is .StartSweep
+        let ev_fail = sreq.ui_state.AudioEvent.SweepFailed("Measurement cancelled".clone())
+        let actions_fail = s2.apply_audio_event(move ev_fail)
+        assert_start_live_meter(actions_fail, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert s2.live_meter_active
+        assert s2.measure_phase is .Idle
+        assert s2.step == sreq.ui_state.Screen.Prepare
+        assert s2.listening_measurement.is_none()
+        assert_notice(s2, sreq.ui_state.NoticeKind.Error, "Measurement cancelled")
+
+        // Stale progress / completed when Idle are ignored
+        let rev_stale = s2.content_rev
+        let ev_stale_prog = sreq.ui_state.AudioEvent.SweepProgress {
+            fraction: 0.9
+            rms_dbfs: -20.0
+            stage: "late".clone()
+        }
+        let act_sp = s2.apply_audio_event(move ev_stale_prog)
+        assert act_sp.len() == 0u64
+        assert s2.measure_phase is .Idle
+        assert s2.content_rev == rev_stale
+        let late_res = sim_result("Late", 40.0)
+        let ev_stale_done = sreq.ui_state.AudioEvent.SweepCompleted(late_res)
+        let act_sd = s2.apply_audio_event(move ev_stale_done)
+        assert act_sd.len() == 0u64
+        assert s2.listening_measurement.is_none()
+        assert s2.step == sreq.ui_state.Screen.Prepare
+        assert s2.content_rev == rev_stale
+
+        // ---- Cancel during sweep ----
+        let rec3 = "test_tmp/ui_sweep_rec3"
+        remove_tree_quiet(rec3)
+        let eq3 = fake_eq_manager(missing_apo)
+        let s3 = sreq.ui_state.AppState.new_with_backend(rec3, move eq3)
+        s3.apply_discovered_hardware(move make_devices(), move make_cals())
+        let a_sw = sreq.ui_state.update(mut s3, sreq.ui_state.Msg.StartQuickSweep)
+        assert a_sw.len() == 1u64
+        let actions_cancel = sreq.ui_state.update(mut s3, sreq.ui_state.Msg.CancelMeasurement)
+        assert actions_cancel.len() == 2u64
+        assert actions_cancel[0] is .CancelMeasurement
+        assert actions_cancel[1] is .StartLiveMeter
+        assert s3.live_meter_active
+        assert s3.measure_phase is .Idle
+        assert s3.step == sreq.ui_state.Screen.Prepare
+        assert !s3.pending_room_phase
+        assert_notice(s3, sreq.ui_state.NoticeKind.Info, "Messung abgebrochen.")
+
+        // Late Completed after cancel is ignored
+        let late2 = sim_result("Late 2", 41.0)
+        let ev_late2 = sreq.ui_state.AudioEvent.SweepCompleted(late2)
+        let act_late2 = s3.apply_audio_event(move ev_late2)
+        assert act_late2.len() == 0u64
+        assert s3.listening_measurement.is_none()
+        assert s3.step == sreq.ui_state.Screen.Prepare
+        assert_notice(s3, sreq.ui_state.NoticeKind.Info, "Messung abgebrochen.")
+
+        // ---- TruePlay failure path ----
+        let rec4 = "test_tmp/ui_sweep_rec4"
+        remove_tree_quiet(rec4)
+        let eq4 = fake_eq_manager(missing_apo)
+        let s4 = sreq.ui_state.AppState.new_with_backend(rec4, move eq4)
+        s4.apply_discovered_hardware(move make_devices(), move make_cals())
+        let a_tp = sreq.ui_state.update(mut s4, sreq.ui_state.Msg.StartSelectedMeasurement)
+        assert a_tp.len() == 1u64
+        assert a_tp[0] is .StartTruePlay
+        let ev_tpf = sreq.ui_state.AudioEvent.TruePlayFailed("Too few valid TruePlay frames captured (2) — check UMIK-1 level and try again.".clone())
+        let act_tpf = s4.apply_audio_event(move ev_tpf)
+        assert_start_live_meter(act_tpf, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert s4.live_meter_active
+        assert s4.measure_phase is .Idle
+        assert s4.step == sreq.ui_state.Screen.Prepare
+        assert_notice(s4, sreq.ui_state.NoticeKind.Error, "Too few valid TruePlay frames captured (2) — check UMIK-1 level and try again.")
+
+        // Cancel during TruePlay
+        let rec5 = "test_tmp/ui_sweep_rec5"
+        remove_tree_quiet(rec5)
+        let eq5 = fake_eq_manager(missing_apo)
+        let s5 = sreq.ui_state.AppState.new_with_backend(rec5, move eq5)
+        s5.apply_discovered_hardware(move make_devices(), move make_cals())
+        let a_tp5 = sreq.ui_state.update(mut s5, sreq.ui_state.Msg.StartSelectedMeasurement)
+        assert a_tp5.len() == 1u64
+        let rev_tp5 = s5.content_rev
+        let act_c5 = sreq.ui_state.update(mut s5, sreq.ui_state.Msg.CancelMeasurement)
+        assert act_c5.len() == 2u64
+        assert act_c5[0] is .CancelMeasurement
+        assert act_c5[1] is .StartLiveMeter
+        assert s5.measure_phase is .Idle
+        assert s5.live_meter_active
+        assert s5.content_rev > rev_tp5
+        assert_notice(s5, sreq.ui_state.NoticeKind.Info, "Messung abgebrochen.")
+
+        // TruePlayFrame / Completed ignored when not in TruePlayRunning
+        let stale_frame_resp = sim_result("Stale Frame", 40.0).raw_response
+        let ev_sf = sreq.ui_state.AudioEvent.TruePlayFrame {
+            elapsed_sec: 9.0
+            max_sec: 15.0
+            frames_captured: 5u64
+            stability_pct: 50.0
+            rms_dbfs: -35.0
+            live_response: stale_frame_resp
+        }
+        let act_sf = s5.apply_audio_event(move ev_sf)
+        assert act_sf.len() == 0u64
+        assert s5.measurement.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Level check flow (flat config + restore APO)
+// ---------------------------------------------------------------------------
+
+test "level_check_flow_flat_and_restore_apo" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_level_rec"
+        remove_tree_quiet(rec)
+        let apo_dir = "test_tmp/ui_level_apo"
+        remove_tree_quiet(apo_dir)
+        std.sys.Fs.make_dir_all(apo_dir)?
+        let orig_cfg = "Include: rune_room_eq.txt\n"
+        std.sys.write_text(path_join(apo_dir, "config.txt"), orig_cfg)?
+        let rune_cfg = "# Generated by Silent Room EQ Optimizer (Rune)\n# Device Profile: Equalizer APO (Windows)\n# Target Curve:   Harman Room\nDevice: all\nChannel: all\nPreamp: -1.0 dB\nFilter 1: ON PK Fc 1000.0 Hz Gain 0.0 dB Q 1.00\n"
+        std.sys.write_text(path_join(apo_dir, "rune_room_eq.txt"), rune_cfg)?
+
+        let eq = fake_eq_manager(apo_dir)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        s.apply_discovered_hardware(move make_devices(), move make_cals())
+        assert s.apo_status.installed
+        assert s.apo_status.writable
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+
+        // Start idle live meter
+        let a_live = s.start_live_meter()
+        assert a_live.len() == 1u64
+        assert s.live_meter_active
+
+        // start_level_check via toggle: stops meter, flattens APO, sets restore flag, starts level check
+        let actions = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleLevelCheck)
+        assert actions.len() == 2u64
+        assert actions[0] is .StopLiveMeter
+        let a_lc = actions[1].clone()
+        match a_lc {
+            .StartLevelCheck { input_device, output_device, max_duration_sec, level_dbfs, channel_mode, calibration } => {
+                assert opt_str_is(input_device, "UMIK-1")
+                assert opt_str_is(output_device, "Speakers")
+                assert max_duration_sec == 60.0
+                assert level_dbfs == -12.0
+                assert channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+                assert opt_str_eq(cal_display(calibration), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+            }
+            _ => { assert false }
+        }
+        assert !s.live_meter_active
+        assert s.level_check_running
+        assert s.level_check_has_result
+        assert s.level_check_restore_apo
+        assert s.level_check_rms == -60.0
+        assert s.level_check_peak == -60.0
+        assert s.level_check_elapsed == 0.0
+        assert s.level_check_max == 60.0
+        assert s.level_check_reading.is_none()
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Equalizer APO temporär auf Flat (0 dB) gesetzt für saubere Rohmessung…")
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        let flat_cfg: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert flat_cfg.contains("# Bypassed (Temporary Flat 0 dB EQ for clean measurement)")
+        let backup_path = path_join(apo_dir, "config.backup.before_rune.txt")
+        assert std.sys.Fs.exists(backup_path)?
+        let backup_txt: str = std.sys.Fs.read_text(backup_path)?
+        assert backup_txt == orig_cfg
+
+        // Level event
+        let lc_reading = make_live_reading(-41.4, -31.2, 10u32)
+        let ev_level = sreq.ui_state.AudioEvent.LevelCheckLevel {
+            reading: lc_reading
+            elapsed_sec: 10.5
+            max_sec: 60.0
+        }
+        let rev_lvl = s.content_rev
+        let act_lvl = s.apply_audio_event(move ev_level)
+        assert act_lvl.len() == 0u64
+        assert s.content_rev > rev_lvl
+        assert s.level_check_rms == -41.4
+        assert s.level_check_peak == -31.2
+        assert s.level_check_elapsed == 10.5
+        assert s.level_check_max == 60.0
+        assert s.level_check_has_result
+        let .Some(lr) = s.level_check_reading else { assert false; return }
+        assert lr.rms_dbfs == -41.4
+        assert lr.peak_dbfs == -31.2
+        let .Some(ls) = s.live_spl else { assert false; return }
+        assert ls.rms_dbfs == -41.4
+        assert ls.elapsed_sec == 10u32
+
+        // Finished -> restore APO, sync history, restart live meter
+        let ev_fin = sreq.ui_state.AudioEvent.LevelCheckFinished
+        let act_fin = s.apply_audio_event(move ev_fin)
+        assert_start_live_meter(act_fin, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert s.live_meter_active
+        assert !s.level_check_running
+        assert s.level_check_has_result
+        assert !s.level_check_restore_apo
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        let restored: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert restored == orig_cfg
+
+        // Toggle start again: stops live meter, flattens APO
+        let acts_start2 = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleLevelCheck)
+        assert acts_start2.len() == 2u64
+        assert acts_start2[0] is .StopLiveMeter
+        assert acts_start2[1] is .StartLevelCheck
+        assert s.level_check_running
+        assert s.level_check_restore_apo
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+
+        // Toggle stop: stop action + live meter restart + APO restore + has_result false
+        let acts_stop = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleLevelCheck)
+        assert acts_stop.len() == 2u64
+        assert acts_stop[0] is .StopLevelCheck
+        assert acts_stop[1] is .StartLiveMeter
+        assert !s.level_check_running
+        assert !s.level_check_has_result
+        assert !s.level_check_restore_apo
+        assert s.live_meter_active
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        let restored2: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert restored2 == orig_cfg
+
+        // Failure path while running
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleLevelCheck)
+        assert s.level_check_running
+        let ev_lcf = sreq.ui_state.AudioEvent.LevelCheckFailed("Kein Mikrofon (UMIK-1) gefunden".clone())
+        let act_lcf = s.apply_audio_event(move ev_lcf)
+        assert_start_live_meter(act_lcf, .Some("UMIK-1".clone()), .Some("UMIK-1 #123 (90° Room) — cal.txt".clone()))
+        assert !s.level_check_running
+        assert !s.level_check_restore_apo
+        assert s.live_meter_active
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert_notice(s, sreq.ui_state.NoticeKind.Error, "Kein Mikrofon (UMIK-1) gefunden")
+        assert s.level_check_rms == -60.0
+
+        // Late level events ignored while not running
+        let late_reading = make_live_reading(-20.0, -10.0, 3u32)
+        let ev_late = sreq.ui_state.AudioEvent.LevelCheckLevel {
+            reading: late_reading
+            elapsed_sec: 1.0
+            max_sec: 60.0
+        }
+        let act_late = s.apply_audio_event(move ev_late)
+        assert act_late.len() == 0u64
+        assert s.level_check_rms == -60.0
+        let ev_latef = sreq.ui_state.AudioEvent.LevelCheckFinished
+        let act_latef = s.apply_audio_event(move ev_latef)
+        assert act_latef.len() == 0u64
+
+        remove_tree_quiet(apo_dir)
+        remove_tree_quiet(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. APO apply / bypass / restore / A-B toggle / master EQ switch
+// ---------------------------------------------------------------------------
+
+test "apo_apply_bypass_restore_and_master_eq_transitions" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_apo_rec"
+        remove_tree_quiet(rec)
+        let apo_dir = "test_tmp/ui_apo_dir"
+        remove_tree_quiet(apo_dir)
+        std.sys.Fs.make_dir_all(apo_dir)?
+        let orig_cfg = "Include: peace.txt\n"
+        std.sys.write_text(path_join(apo_dir, "config.txt"), orig_cfg)?
+
+        let eq = fake_eq_manager(apo_dir)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        assert s.apo_status.installed
+        assert s.apo_status.writable
+        assert s.apo_status.mode == sreq.apo.ApoMode.PeaceEq
+        assert s.active_eq_summary_label() == "Peace EQ Active"
+
+        // Provide a solution via demo (does not touch APO or history)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        assert s.step == sreq.ui_state.Screen.Review
+        let .Some(sol) = s.solution.clone() else { assert false; return }
+        let filter_count = sol.filters.len()
+        let expected_apply_msg = "Aktiviert: Kombi-Messung · Harman Room ("
+        expected_apply_msg.push_u64(filter_count)
+        expected_apply_msg.push(" Filter in Equalizer APO)")
+
+        // ApplyToApo writes rune config + backup + sets RuneEq
+        let rev_before = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ApplyToApo)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert s.content_rev > rev_before
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, expected_apply_msg)
+        assert s.active_eq_summary_label() == "Kombi-Messung · Harman Room"
+        let cfg_after: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert cfg_after == "Include: rune_room_eq.txt\n"
+        let rune_text: str = std.sys.Fs.read_text(path_join(apo_dir, "rune_room_eq.txt"))?
+        assert rune_text.contains("# Name:           Kombi-Messung · Harman Room")
+        assert rune_text.contains("# Source Mode:    Kombi-Messung")
+        assert rune_text.contains("# Device Profile: Equalizer APO (Windows)")
+        assert rune_text.contains("# Target Curve:   Harman Room")
+        assert rune_text.contains("Device: all")
+        assert rune_text.contains("Channel: all")
+        assert rune_text.contains("Preamp: ")
+        assert rune_text.contains("Filter 1:")
+        let backup_path = path_join(apo_dir, "config.backup.before_rune.txt")
+        let btxt: str = std.sys.Fs.read_text(backup_path)?
+        assert btxt == orig_cfg
+
+        // Confirm permanent
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ConfirmPermanent)
+        assert s.confirmed_permanent
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, "Equalizer dauerhaft in Equalizer APO übernommen!")
+
+        // A/B pick 0 (Bypass) with auto-gain matched preamp
+        let .Some(preamp_opt) = s.matched_bypass_preamp() else { assert false; return }
+        let preamp = preamp_opt
+        let bypass_msg = if preamp < -0.05 {
+            "Bypassed (Auto-Gain matched at ${fmt1(preamp)} dB)"
+        } else {
+            "Equalizer APO bypassed (all filters off, 0.0 dB)".clone()
+        }
+        let bypass_body = if preamp < -0.05 {
+            let b = "# Bypassed (Auto-Gain Loudness Matched) by Silent Room EQ Optimizer\nDevice: all\nChannel: all\nPreamp: "
+            b.push_f64_ties_even(preamp, 1u8)
+            b.push(" dB\n")
+            b
+        } else {
+            "# Bypassed by Silent Room EQ Optimizer (for A/B test or raw measurement)\n".clone()
+        }
+        // meta: preamp >= -15 (max cut) and auto gain <= 0, so branch is auto-gain matched
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewAbPick(0u64))
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert s.confirmed_permanent
+        assert s.active_eq_summary_label() == "Bypass (EQ Aus)"
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, bypass_msg)
+        let bypass_cfg: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert bypass_cfg == bypass_body
+
+        // Toggle auto-gain while in Bypass (Review) -> re-bypass with preamp None
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert !s.auto_gain_match
+        assert s.matched_bypass_preamp().is_none()
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Equalizer APO bypassed (all filters off, 0.0 dB)")
+        let bypass_cfg2: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert bypass_cfg2 == "# Bypassed by Silent Room EQ Optimizer (for A/B test or raw measurement)\n"
+
+        // Toggle auto-gain back on -> re-bypass with matched preamp
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert s.auto_gain_match
+        assert s.matched_bypass_preamp().is_some()
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, bypass_msg)
+        let bypass_cfg3: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert bypass_cfg3 == bypass_body
+
+        // A/B pick 1 (EQ Aktiv) -> re-apply
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewAbPick(1u64))
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert_notice(s, sreq.ui_state.NoticeKind.Success, expected_apply_msg)
+
+        // Restore previous -> original Peace EQ config restored, confirmed_permanent cleared
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RestorePrevious)
+        assert s.apo_status.mode == sreq.apo.ApoMode.PeaceEq
+        assert !s.confirmed_permanent
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Restored original config.txt (Peace EQ)")
+        let restored_cfg: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert restored_cfg == orig_cfg
+        assert s.active_eq_summary_label() == "Peace EQ Active"
+
+        // toggle_ab (Rust dead_code helper): PeaceEq -> apply; RuneEq -> bypass
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAb)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAb)
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert s.active_eq_summary_label() == "Bypass (EQ Aus)"
+
+        // toggle_master_eq: Bypass -> no history entries, solution Some -> apply
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleMasterEq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        // toggle_master_eq while RuneEq -> bypass_from_history (history_solution None -> uses solution matched preamp)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleMasterEq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Info
+        // again -> apply (still no history entries)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleMasterEq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+
+        remove_tree_quiet(apo_dir)
+        remove_tree_quiet(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. History management, active-APO matching, timestamp fallback, delete
+// ---------------------------------------------------------------------------
+
+test "history_management_active_apo_matching_and_delete" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_hist_rec"
+        remove_tree_quiet(rec)
+        let apo_dir = "test_tmp/ui_hist_apo"
+        remove_tree_quiet(apo_dir)
+        std.sys.Fs.make_dir_all(apo_dir)?
+        std.sys.write_text(path_join(apo_dir, "config.txt"), "Include: peace.txt\n")?
+
+        let eq = fake_eq_manager(apo_dir)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.PeaceEq
+
+        // Save two measurements into the temp history through the public save path
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        s.save_last_measurement_csv("combined")
+        let .Some(id_a) = s.current_measurement_id.clone() else { assert false; return }
+        s.save_last_measurement_csv("combined")
+        let .Some(id_b) = s.current_measurement_id.clone() else { assert false; return }
+        assert id_a != id_b
+        assert s.history_entries.len() == 2u64
+        assert opt_str_is(s.selected_history_id, id_b.clone())
+
+        // Open history: sync + compute selected history solution
+        let actions = sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavHistory)
+        assert actions.len() == 0u64
+        assert s.step == sreq.ui_state.Screen.History
+        assert s.history_entries.len() == 2u64
+        assert s.selected_history_id.is_some()
+        assert opt_str_is(s.selected_history_id, id_b.clone())
+        assert s.history_solution.is_some()
+        assert s.cached_history_smoothed.is_some()
+        assert s.active_history_id.is_none()
+        assert s.active_history_target == sreq.eq.TargetCurve.HarmanRoom
+        assert s.history_target_curve == sreq.eq.TargetCurve.HarmanRoom
+
+        // Switch history target curve -> Studio House, applies selected entry with metadata
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryTargetPick(1u64))
+        assert s.history_target_curve == sreq.eq.TargetCurve.StudioHouse
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert opt_str_is(s.active_history_id, id_b.clone())
+        assert s.active_history_target == sreq.eq.TargetCurve.StudioHouse
+        assert s.active_eq_summary_label() == "Kombi-Messung · Studio House"
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Success
+        assert notice_msg_of(s).contains("Aktiviert: Kombi-Messung · Studio House (")
+        assert notice_msg_of(s).contains(" Filter in Equalizer APO)")
+        let rune_text: str = std.sys.Fs.read_text(path_join(apo_dir, "rune_room_eq.txt"))?
+        assert rune_text.contains("# History ID:     ${id_b}")
+        assert rune_text.contains("# Name:           Kombi-Messung · Studio House")
+        assert rune_text.contains("# Source Mode:    Kombi-Messung")
+        assert rune_text.contains("# Target Curve:   Studio House")
+        let .Some(active_entry) = s.active_history_entry() else { assert false; return }
+        assert active_entry.id == id_b
+
+        // Select entry A: applies with current target curve (Studio House), active switches to A
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SelectHistoryEntry(id_a.clone()))
+        assert opt_str_is(s.selected_history_id, id_a.clone())
+        assert opt_str_is(s.active_history_id, id_a.clone())
+        assert s.history_target_curve == sreq.eq.TargetCurve.StudioHouse
+        assert s.active_history_target == sreq.eq.TargetCurve.StudioHouse
+        assert s.active_eq_summary_label() == "Kombi-Messung · Studio House"
+        assert s.history_solution.is_some()
+
+        // Switch target to Flat
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryTargetPick(2u64))
+        assert s.history_target_curve == sreq.eq.TargetCurve.Flat
+        assert s.active_history_target == sreq.eq.TargetCurve.Flat
+        assert opt_str_is(s.active_history_id, id_a.clone())
+        assert s.active_eq_summary_label() == "Kombi-Messung · Flat (0 dB)"
+        let rune_flat: str = std.sys.Fs.read_text(path_join(apo_dir, "rune_room_eq.txt"))?
+        assert rune_flat.contains("# Target Curve:   Flat (0 dB)")
+        assert rune_flat.contains("# History ID:     ${id_a}")
+
+        // History A/B pick 0 (Bypass): uses history_solution auto-gain matched preamp
+        let .Some(hsol) = s.history_solution.clone() else { assert false; return }
+        let hpreamp = hsol.auto_gain.matched_bypass_preamp_db
+        let expected_bypass = if hpreamp < -0.05 {
+            "Bypassed (Auto-Gain matched at ${fmt1(hpreamp)} dB)"
+        } else {
+            "Equalizer APO bypassed (all filters off, 0.0 dB)".clone()
+        }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryAbPick(0u64))
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert s.active_history_id.is_none()
+        assert s.active_eq_summary_label() == "Bypass (EQ Aus)"
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, expected_bypass)
+        assert opt_str_is(s.selected_history_id, id_a.clone())
+        assert s.history_target_curve == sreq.eq.TargetCurve.Flat
+
+        // History A/B pick 1 (EQ Aktiv): selects selected entry and re-applies
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryAbPick(1u64))
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert opt_str_is(s.active_history_id, id_a.clone())
+        assert s.active_history_target == sreq.eq.TargetCurve.Flat
+        assert s.active_eq_summary_label() == "Kombi-Messung · Flat (0 dB)"
+
+        // Explicit "Aktivieren" button re-applies the selected history entry
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ApplySelectedHistory)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert opt_str_is(s.active_history_id, id_a.clone())
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Success
+        assert notice_msg_of(s).contains("Aktiviert: Kombi-Messung · Flat (0 dB) (")
+
+        // Auto-gain toggle in RuneEq mode only flips flag (no bypass branch)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert !s.auto_gain_match
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert s.matched_bypass_preamp().is_none()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleAutoGainMatch)
+        assert s.auto_gain_match
+
+        // toggle_master_eq (History step): RuneEq -> bypass_from_history -> then applies selected history
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleMasterEq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleMasterEq)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert opt_str_is(s.active_history_id, id_a.clone())
+        assert s.active_history_target == sreq.eq.TargetCurve.Flat
+
+        // toggle filter UI flags + hover states (no rev bump for hovers)
+        let rev_h = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleHistoryFilters)
+        assert s.show_history_filters
+        assert s.content_rev == rev_h + 1u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleHistoryFilters)
+        assert !s.show_history_filters
+        let rev_h2 = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryFrHover(.Some(11u64)))
+        assert s.history_fr_hover.is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryEqHover(.Some(12u64)))
+        assert s.history_eq_hover.is_some()
+        assert s.content_rev == rev_h2
+        match s.history_fr_hover {
+            .Some(v) => { assert v == 11u64 }
+            .None => { assert false }
+        }
+        match s.history_eq_hover {
+            .Some(v) => { assert v == 12u64 }
+            .None => { assert false }
+        }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryFrHover(.None))
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.HistoryEqHover(.None))
+        assert s.history_fr_hover.is_none()
+        assert s.history_eq_hover.is_none()
+
+        // Delete active entry A -> file removed, active cleared, fallback to remaining entry B
+        let entry_a = s.selected_history_entry()
+        let .Some(entry_a_val) = entry_a else { assert false; return }
+        assert entry_a_val.id == id_a
+        let file_a = entry_a_val.file_path.clone()
+        assert std.sys.Fs.exists(file_a)?
+        let rev_del = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.DeleteHistoryEntry(id_a.clone()))
+        assert s.content_rev > rev_del
+        assert !std.sys.Fs.exists(file_a)?
+        assert s.history_entries.len() == 1u64
+        assert s.history_entries[0u64].id == id_b
+        assert opt_str_is(s.selected_history_id, id_b.clone())
+        assert s.active_history_id.is_none()
+        assert s.history_solution.is_some()
+        assert s.history_target_curve == sreq.eq.TargetCurve.Flat
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Messung aus Verlauf gelöscht: Kombi-Messung")
+
+        // room_eq_<unix>_... fallback matching in sync_history_with_apo
+        let entry_b = s.history_entries[0u64].clone()
+        let ts = entry_b.created_unix
+        let .Some(sol_flat) = s.history_solution.clone() else { assert false; return }
+        let hid = "room_eq_"
+        hid.push_u64(ts)
+        hid.push("_0")
+        let rune_text2 = sreq.apo.ApoManager.format_apo_config_with_meta(
+            sol_flat,
+            s.profile.name,
+            "Studio House",
+            .Some(hid.clone()),
+            .Some("Restored".clone()),
+            .Some("Kombi-Messung".clone()),
+        )
+        std.sys.write_text(path_join(apo_dir, "rune_room_eq.txt"), rune_text2)?
+        std.sys.write_text(path_join(apo_dir, "config.txt"), "Include: rune_room_eq.txt\n")?
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RefreshHistory)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert opt_str_is(s.active_history_id, id_b.clone())
+        assert s.active_history_target == sreq.eq.TargetCurve.StudioHouse
+        assert opt_str_is(s.selected_history_id, id_b.clone())
+        // selected entry still exists -> history_target_curve unchanged
+        assert s.history_target_curve == sreq.eq.TargetCurve.Flat
+        assert s.active_eq_summary_label() == "Kombi-Messung · Studio House"
+        let .Some(act_b) = s.active_history_entry() else { assert false; return }
+        assert act_b.id == id_b
+
+        // Sync when selected id no longer exists -> selects active or first and adopts active target
+        std.sys.Fs.remove(entry_b.file_path)?
+        // Remove the selected file externally; reload must drop it
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RefreshHistory)
+        assert s.history_entries.len() == 0u64
+        assert s.selected_history_id.is_none()
+        assert s.active_history_id.is_none()
+        assert s.history_solution.is_none()
+        assert s.cached_history_smoothed.is_none()
+
+        remove_tree_quiet(apo_dir)
+        remove_tree_quiet(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. EQ source switching, filter toggles, hover/remeasure/details
+// ---------------------------------------------------------------------------
+
+test "source_switching_and_filter_toggle" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_src_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_src_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+
+        // Source switching recomputes measurement & solution
+        let rev0 = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(0u64))
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.ListeningPosition
+        assert s.content_rev > rev0
+        let .Some(m_listen) = s.measurement.clone() else { assert false; return }
+        assert m_listen.raw_response.label == "Simulated Listening Position"
+        assert s.solution.is_some()
+        let .Some(c_listen) = s.review_smoothed_cached() else { assert false; return }
+        assert c_listen.label.contains("Simulated Listening Position")
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(1u64))
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.RoomScan
+        let .Some(m_room) = s.measurement.clone() else { assert false; return }
+        assert m_room.raw_response.label == "Simulierter Raum-Scan"
+        assert s.solution.is_some()
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(2u64))
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+        let .Some(m_comb) = s.measurement.clone() else { assert false; return }
+        assert m_comb.raw_response.label == "Kombiniert (Hörposition + Raum-EQ)"
+
+        // Any non-0/1 pick falls through to Combined
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(9u64))
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+
+        // current_source_label variants
+        assert s.current_source_label() == "Kombi-Messung"
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(0u64))
+        assert s.current_source_label() == "Hörposition"
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(1u64))
+        assert s.current_source_label() == "Raum-EQ"
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.EqSourcePick(2u64))
+
+        // Details/filters toggles + review hovers
+        let rev = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilterDetails)
+        assert s.show_filter_details
+        assert s.content_rev == rev + 1u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilterDetails)
+        assert !s.show_filter_details
+
+        let rev_h = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewFrHover(.Some(42u64)))
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewEqHover(.Some(7u64)))
+        match s.fr_hover {
+            .Some(v) => { assert v == 42u64 }
+            .None => { assert false }
+        }
+        match s.eq_hover {
+            .Some(v) => { assert v == 7u64 }
+            .None => { assert false }
+        }
+        assert s.content_rev == rev_h
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewFrHover(.None))
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewEqHover(.None))
+        assert s.fr_hover.is_none()
+        assert s.eq_hover.is_none()
+
+        // Toggle filter 0 recomputes eq curve, auto gain, predicted, after RMS
+        let .Some(sol0) = s.solution.clone() else { assert false; return }
+        assert sol0.filters.len() > 0u64
+        let f0 = sol0.filters[0u64]
+        assert f0.enabled
+        let .Some(smoothed) = s.smoothed_response() else { assert false; return }
+        let sr = 48000.0
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilter(0u64))
+        let .Some(sol1) = s.solution.clone() else { assert false; return }
+        assert !sol1.filters[0u64].enabled
+        // eq_curve_db matches evaluate_filter_bank on filtered bank
+        let expected_curve = sreq.eq.evaluate_filter_bank(sol1.filters, smoothed.freqs, sr)
+        for i in 0..240u64 {
+            assert std.f64.abs(sol1.eq_curve_db[i] - expected_curve[i]) < 1e-9
+        }
+        // predicted_db = smoothed.spl_db + eq_curve_db
+        for i in 0..240u64 {
+            assert std.f64.abs(sol1.predicted_db[i] - (smoothed.spl_db[i] + sol1.eq_curve_db[i])) < 1e-9
+        }
+        // preamp_db == auto_gain.eq_preamp_db and auto gain recomputed consistently
+        assert sol1.preamp_db == sol1.auto_gain.eq_preamp_db
+        let max_boost = 0.0
+        for i in 0..240u64 {
+            if sol1.eq_curve_db[i] > max_boost {
+                max_boost = sol1.eq_curve_db[i]
+            }
+        }
+        let raw_preamp = if max_boost > 0.05 {
+            -(((max_boost + 0.5) * 10.0).ceil() / 10.0)
+        } else {
+            -0.5
+        }
+        let expected_ag = sreq.eq.compute_auto_gain_match(smoothed.freqs, sol1.eq_curve_db, raw_preamp)
+        assert sol1.auto_gain.eq_loudness_delta_db == expected_ag.eq_loudness_delta_db
+        assert sol1.auto_gain.matched_bypass_preamp_db == expected_ag.matched_bypass_preamp_db
+        assert sol1.auto_gain.eq_preamp_db == expected_ag.eq_preamp_db
+        // after_rms_db = plain RMS of predicted-target in [effective_min_freq_hz, profile.max_freq_hz]
+        let sq = 0.0
+        let cnt = 0u64
+        for i in 0..240u64 {
+            let hz = smoothed.freqs[i]
+            if hz >= sol1.effective_min_freq_hz && hz <= s.profile.max_freq_hz {
+                let e = sol1.predicted_db[i] - sol1.target_curve_db[i]
+                sq += e * e
+                cnt += 1u64
+            }
+        }
+        assert cnt > 0u64
+        let expected_rms = std.f64.sqrt(sq / cnt.to_f64())
+        assert std.f64.abs(sol1.after_rms_db - expected_rms) < 1e-9
+
+        // Toggle back restores the curve
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilter(0u64))
+        let .Some(sol2) = s.solution.clone() else { assert false; return }
+        assert sol2.filters[0u64].enabled
+        for i in 0..240u64 {
+            assert std.f64.abs(sol2.eq_curve_db[i] - sol0.eq_curve_db[i]) < 1e-9
+        }
+
+        // Out-of-range filter index still bumps content_rev and leaves filters untouched
+        let rev_bad = s.content_rev
+        let count_before = sol2.filters.len()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilter(999u64))
+        assert s.content_rev == rev_bad + 1u64
+        let .Some(sol3) = s.solution.clone() else { assert false; return }
+        assert sol3.filters.len() == count_before
+
+        // Remeasure returns to Prepare
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.Remeasure)
+        assert s.step == sreq.ui_state.Screen.Prepare
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Dropdowns, settings drawer, SPL dock, refresh devices, tick
+// ---------------------------------------------------------------------------
+
+test "dropdowns_settings_and_spl_dock" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_ui_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_ui_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        s.apply_discovered_hardware(move make_devices(), move make_cals())
+        assert opt_str_is(s.selected_input, "UMIK-1")
+        assert opt_str_is(s.selected_output, "Speakers")
+        match s.selected_cal_idx {
+            .Some(i) => { assert i == 0u64 }
+            .None => { assert false }
+        }
+
+        // Tick is a pure no-op
+        let rev_tick = s.content_rev
+        let a_tick = sreq.ui_state.update(mut s, sreq.ui_state.Msg.Tick)
+        assert a_tick.len() == 0u64
+        assert s.content_rev == rev_tick
+
+        // Settings drawer toggle
+        assert !s.show_settings
+        let rev_set = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleSettings)
+        assert s.show_settings
+        assert s.content_rev == rev_set + 1u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleSettings)
+        assert !s.show_settings
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.OpenSettings)
+        assert s.show_settings
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.CloseSettings)
+        assert !s.show_settings
+
+        // Dropdowns: only one open at a time; toggle same closes
+        assert s.open_dropdown.is_none()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Calibration))
+        match s.open_dropdown {
+            .Some(id) => { assert id == sreq.ui_state.DropdownId.Calibration }
+            .None => { assert false }
+        }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Input))
+        match s.open_dropdown {
+            .Some(id) => { assert id == sreq.ui_state.DropdownId.Input }
+            .None => { assert false }
+        }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Input))
+        assert s.open_dropdown.is_none()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Output))
+        match s.open_dropdown {
+            .Some(id) => { assert id == sreq.ui_state.DropdownId.Output }
+            .None => { assert false }
+        }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.CloseDropdown)
+        assert s.open_dropdown.is_none()
+
+        // Choose calibration: closes dropdown, restarts live meter when idle
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Calibration))
+        let actions_cal = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChooseCalibration(1u64))
+        match s.selected_cal_idx {
+            .Some(i) => { assert i == 1u64 }
+            .None => { assert false }
+        }
+        assert s.live_meter_active
+        assert s.open_dropdown.is_none()
+        assert_start_live_meter(actions_cal, .Some("UMIK-1".clone()), .Some("UMIK-1 #456 (0° On-Axis) — cal2.txt".clone()))
+
+        // Choosing calibration while live meter active: stop + start
+        let actions_cal2 = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChooseCalibration(1u64))
+        assert actions_cal2.len() == 2u64
+        assert actions_cal2[0] is .StopLiveMeter
+        assert actions_cal2[1] is .StartLiveMeter
+        assert s.live_meter_active
+
+        // Invalid calibration index: no state change, dropdown closed, bump only
+        let rev_bad_cal = s.content_rev
+        let actions_cal_bad = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChooseCalibration(9u64))
+        assert actions_cal_bad.len() == 0u64
+        match s.selected_cal_idx {
+            .Some(i) => { assert i == 1u64 }
+            .None => { assert false }
+        }
+        assert s.content_rev == rev_bad_cal + 1u64
+
+        // Choose input: restarts live meter; Choose output: no live meter restart
+        let actions_in = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChooseInput("Mic USB".clone()))
+        assert opt_str_is(s.selected_input, "Mic USB")
+        assert actions_in.len() == 2u64
+        assert actions_in[0] is .StopLiveMeter
+        assert actions_in[1] is .StartLiveMeter
+        assert s.live_meter_active
+
+        let rev_out = s.content_rev
+        let actions_out = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChooseOutput("DAC".clone()))
+        assert opt_str_is(s.selected_output, "DAC")
+        assert actions_out.len() == 0u64
+        assert s.live_meter_active
+        assert s.content_rev == rev_out + 1u64
+
+        // Channel / duration / level picks
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Stereo
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChannelPick(1u64))
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Left
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChannelPick(2u64))
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Right
+        let rev_bad_ch = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ChannelPick(3u64))
+        assert s.channel_mode == sreq.ui_state.OutputChannelMode.Right
+        assert s.content_rev == rev_bad_ch
+
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.DurationPick(0u64))
+        assert s.duration_idx == 0u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.DurationPick(9u64))
+        assert s.duration_idx == 2u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LevelPick(0u64))
+        assert s.level_idx == 0u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LevelPick(7u64))
+        assert s.level_idx == 2u64
+
+        // SPL dock: ISO panel toggle
+        assert !s.show_spl_iso_panel
+        let rev_iso = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleSplIsoPanel)
+        assert s.show_spl_iso_panel
+        assert s.content_rev == rev_iso + 1u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleSplIsoPanel)
+        assert !s.show_spl_iso_panel
+
+        // Reset SPL integrator only when live meter is active
+        assert s.live_meter_active
+        let acts_reset = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ResetSplIntegrator)
+        assert acts_reset.len() == 1u64
+        assert acts_reset[0] is .ResetSplIntegrator
+        let stop_acts = s.stop_live_meter()
+        assert stop_acts.len() == 1u64
+        assert !s.live_meter_active
+        let acts_reset2 = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ResetSplIntegrator)
+        assert acts_reset2.len() == 0u64
+
+        // Refresh devices: action, then DevicesRefreshed event applies devices/notice/apo status
+        let acts_ref = sreq.ui_state.update(mut s, sreq.ui_state.Msg.RefreshDevices)
+        assert acts_ref.len() == 1u64
+        assert acts_ref[0] is .RefreshDevices
+        let ev_ref = sreq.ui_state.AudioEvent.DevicesRefreshed {
+            devices: make_small_devices()
+        }
+        let rev_ref = s.content_rev
+        let act_ref_ev = s.apply_audio_event(move ev_ref)
+        assert act_ref_ev.len() == 0u64
+        assert s.devices.inputs.len() == 2u64
+        assert s.devices.outputs.len() == 1u64
+        // selected input/output already Some -> not overwritten by recommended values
+        assert opt_str_is(s.selected_input, "Mic USB")
+        assert opt_str_is(s.selected_output, "DAC")
+        assert s.content_rev == rev_ref + 1u64
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Aktualisiert: 2 Eingänge, 1 Ausgänge erkannt.")
+
+        // Dismiss notice
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.DismissNotice)
+        assert_no_notice(s)
+
+        // DevicesRefreshed on a fresh state fills recommended input/output
+        let rec2 = "test_tmp/ui_ui_rec2"
+        remove_tree_quiet(rec2)
+        let eq2 = fake_eq_manager(missing_apo)
+        let s2 = sreq.ui_state.AppState.new_with_backend(rec2, move eq2)
+        let ev_ref2 = sreq.ui_state.AudioEvent.DevicesRefreshed {
+            devices: make_small_devices()
+        }
+        s2.apply_audio_event(move ev_ref2)
+        assert opt_str_is(s2.selected_input, "New Mic")
+        assert opt_str_is(s2.selected_output, "New Out")
+        assert_notice(s2, sreq.ui_state.NoticeKind.Info, "Aktualisiert: 2 Eingänge, 1 Ausgänge erkannt.")
+
+        // Background init returns DiscoverHardware once pending; repeating starts live meter
+        let s3 = sreq.ui_state.AppState.new_with_recordings_dir(rec2)
+        assert s3.devices.is_empty()
+        assert s3.needs_hardware_discovery()
+        let a_init = s3.start_background_init()
+        assert a_init.len() == 1u64
+        assert a_init[0] is .DiscoverHardware
+        assert s3.init_pending
+        let a_init2 = s3.start_background_init()
+        assert a_init2.len() == 1u64
+        assert a_init2[0] is .StartLiveMeter
+        assert s3.live_meter_active
+
+        // ensure_devices_loaded_sync applies snapshot only when device lists are empty
+        let rec4 = "test_tmp/ui_ui_rec4"
+        remove_tree_quiet(rec4)
+        let s4 = sreq.ui_state.AppState.new_with_recordings_dir(rec4)
+        s4.ensure_devices_loaded_sync(move make_small_devices(), move make_cals())
+        assert !s4.devices.is_empty()
+        assert opt_str_is(s4.selected_input, "New Mic")
+        assert opt_str_is(s4.selected_output, "New Out")
+        match s4.selected_cal_idx {
+            .Some(i) => { assert i == 0u64 }
+            .None => { assert false }
+        }
+        // Second call is a no-op (already loaded)
+        let rev_e = s4.content_rev
+        s4.ensure_devices_loaded_sync(move make_devices(), move make_cals())
+        assert s4.content_rev == rev_e
+        assert s4.devices.inputs.len() == 2u64
+        assert s4.devices.inputs[0u64] == "New Mic"
+        remove_tree_quiet(rec4)
+        remove_tree_quiet(rec2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. active_eq_summary_label variants per backend mode
+// ---------------------------------------------------------------------------
+
+test "active_eq_summary_label_and_backend_modes" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_label_rec"
+        remove_tree_quiet(rec)
+
+        // NotInstalled
+        let missing = "test_tmp/ui_label_missing"
+        remove_tree_quiet(missing)
+        let eq1 = fake_eq_manager(missing)
+        let s1 = sreq.ui_state.AppState.new_with_backend(rec, move eq1)
+        assert s1.apo_status.mode == sreq.apo.ApoMode.NotInstalled
+        assert s1.active_eq_summary_label() == "Equalizer APO Not Found"
+
+        // PeaceEq
+        let d2 = "test_tmp/ui_label_peace"
+        remove_tree_quiet(d2)
+        std.sys.Fs.make_dir_all(d2)?
+        std.sys.write_text(path_join(d2, "config.txt"), "Include: peace.txt\n")?
+        let eq2 = fake_eq_manager(d2)
+        let s2 = sreq.ui_state.AppState.new_with_backend(rec, move eq2)
+        assert s2.apo_status.mode == sreq.apo.ApoMode.PeaceEq
+        assert s2.active_eq_summary_label() == "Peace EQ Active"
+
+        // Custom
+        let d3 = "test_tmp/ui_label_custom"
+        remove_tree_quiet(d3)
+        std.sys.Fs.make_dir_all(d3)?
+        std.sys.write_text(path_join(d3, "config.txt"), "Device: all\n")?
+        let eq3 = fake_eq_manager(d3)
+        let s3 = sreq.ui_state.AppState.new_with_backend(rec, move eq3)
+        assert s3.apo_status.mode == sreq.apo.ApoMode.Custom
+        assert s3.active_eq_summary_label() == "Custom APO Config"
+
+        // Bypass
+        let d4 = "test_tmp/ui_label_bypass"
+        remove_tree_quiet(d4)
+        std.sys.Fs.make_dir_all(d4)?
+        std.sys.write_text(path_join(d4, "config.txt"), "# bypassed\n")?
+        let eq4 = fake_eq_manager(d4)
+        let s4 = sreq.ui_state.AppState.new_with_backend(rec, move eq4)
+        assert s4.apo_status.mode == sreq.apo.ApoMode.Bypass
+        assert s4.active_eq_summary_label() == "Bypass (EQ Aus)"
+
+        // RuneEq with active_rune_eq info.name
+        let d5 = "test_tmp/ui_label_rune"
+        remove_tree_quiet(d5)
+        std.sys.Fs.make_dir_all(d5)?
+        std.sys.write_text(path_join(d5, "config.txt"), "Include: rune_room_eq.txt\n")?
+        std.sys.write_text(path_join(d5, "rune_room_eq.txt"), "# Name:           My Room EQ\nPreamp: -2.0 dB\n")?
+        let eq5 = fake_eq_manager(d5)
+        let s5 = sreq.ui_state.AppState.new_with_backend(rec, move eq5)
+        assert s5.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert s5.apo_status.active_rune_eq.is_some()
+        assert s5.active_history_id.is_none()
+        assert s5.active_eq_summary_label() == "My Room EQ"
+
+        // RuneEq with include but missing rune file -> active_rune_eq None -> fallback
+        let d6 = "test_tmp/ui_label_rune_missing"
+        remove_tree_quiet(d6)
+        std.sys.Fs.make_dir_all(d6)?
+        std.sys.write_text(path_join(d6, "config.txt"), "Include: rune_room_eq.txt\n")?
+        let eq6 = fake_eq_manager(d6)
+        let s6 = sreq.ui_state.AppState.new_with_backend(rec, move eq6)
+        assert s6.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        assert s6.apo_status.active_rune_eq.is_none()
+        assert s6.active_eq_summary_label() == "Silent Room EQ"
+
+        // current_source_label via EqSourcePick
+        sreq.ui_state.update(mut s6, sreq.ui_state.Msg.EqSourcePick(0u64))
+        assert s6.current_source_label() == "Hörposition"
+        sreq.ui_state.update(mut s6, sreq.ui_state.Msg.EqSourcePick(1u64))
+        assert s6.current_source_label() == "Raum-EQ"
+        sreq.ui_state.update(mut s6, sreq.ui_state.Msg.EqSourcePick(2u64))
+        assert s6.current_source_label() == "Kombi-Messung"
+
+        remove_tree_quiet(d2)
+        remove_tree_quiet(d3)
+        remove_tree_quiet(d4)
+        remove_tree_quiet(d5)
+        remove_tree_quiet(d6)
+        remove_tree_quiet(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Export config + reset_all
+// ---------------------------------------------------------------------------
+
+test "export_config_and_reset_all" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_reset_rec"
+        remove_tree_quiet(rec)
+        let apo_dir = "test_tmp/ui_reset_apo"
+        remove_tree_quiet(apo_dir)
+        std.sys.Fs.make_dir_all(apo_dir)?
+        std.sys.write_text(path_join(apo_dir, "config.txt"), "Include: peace.txt\n")?
+        std.sys.write_text(path_join(apo_dir, "config.backup.before_rune.txt"), "ORIGINAL CONFIG\n")?
+
+        let eq = fake_eq_manager(apo_dir)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+        assert s.apo_status.installed
+        assert s.apo_status.writable
+        assert s.apo_status.has_backup
+        assert s.apo_status.mode == sreq.apo.ApoMode.PeaceEq
+
+        // Export without solution -> Error notice
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ExportConfig)
+        assert_notice(s, sreq.ui_state.NoticeKind.Error, "Bitte zuerst messen oder Demo testen.")
+
+        // Prepare demo -> export current solution
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        let .Some(sol_demo) = s.solution.clone() else { assert false; return }
+        let n_filters = sol_demo.filters.len()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ExportConfig)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Success
+        let export_msg = notice_msg_of(s)
+        let prefix = "Konfiguration exportiert: "
+        assert export_msg.starts_with(prefix)
+        assert export_msg.contains("exports")
+        let export_path: str = export_msg[26u64..export_msg.len()].clone()
+        assert std.sys.Fs.exists(export_path)?
+        let export_text: str = std.sys.Fs.read_text(export_path)?
+        assert export_text.contains("# Name:           Kombi-Messung · Harman Room")
+        assert export_text.contains("# Device Profile: Equalizer APO (Windows)")
+        assert export_text.contains("# Target Curve:   Harman Room")
+        assert export_text.contains("Preamp: ")
+        assert export_text.contains("Filter 1:")
+        let filter_marker = "Filter "
+        filter_marker.push_u64(n_filters)
+        filter_marker.push(":")
+        assert export_text.contains(filter_marker)
+        std.sys.Fs.remove(export_path)?
+
+        // History export uses selected history entry metadata
+        s.save_last_measurement_csv("combined")
+        let .Some(entry_id) = s.current_measurement_id.clone() else { assert false; return }
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavHistory)
+        assert s.step == sreq.ui_state.Screen.History
+        assert s.history_solution.is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ExportConfig)
+        assert notice_kind_of(s) == sreq.ui_state.NoticeKind.Success
+        let export_msg_h = notice_msg_of(s)
+        assert export_msg_h.starts_with(prefix)
+        let export_path_h: str = export_msg_h[26u64..export_msg_h.len()].clone()
+        let export_text_h: str = std.sys.Fs.read_text(export_path_h)?
+        assert export_text_h.contains("# History ID:     ${entry_id}")
+        assert export_text_h.contains("# Name:           Kombi-Messung · Harman Room")
+        assert export_text_h.contains("# Source Mode:    Kombi-Messung")
+        std.sys.Fs.remove(export_path_h)?
+
+        // Mutate state, then ResetAll restores defaults + original backup config
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        s.save_last_measurement_csv("combined")
+        assert s.current_measurement_id.is_some()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SetMaxBands(7u64))
+        assert s.profile.max_bands == 7u64
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RangePick(0u64))
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.BassSchroeder
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.SmoothingPick(2u64))
+        assert s.smoothing == sreq.dsp.SmoothingMode.Oct1_6
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ReviewTargetPick(1u64))
+        assert s.target_curve == sreq.eq.TargetCurve.StudioHouse
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleFilterDetails)
+        assert s.show_filter_details
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ApplyToApo)
+        assert s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.ConfirmPermanent)
+        assert s.confirmed_permanent
+        // Put state into level-check demo scene as well
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.LevelCheck))
+        assert s.level_check_running
+        assert s.level_check_has_result
+
+        let actions_reset = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ResetAll)
+        let saw_stop_lc = false
+        let saw_start_live = false
+        for a in actions_reset {
+            if a is .StopLevelCheck { saw_stop_lc = true }
+            if a is .StartLiveMeter { saw_start_live = true }
+        }
+        assert saw_stop_lc
+        assert saw_start_live
+
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert s.listening_measurement.is_none()
+        assert s.room_measurement.is_none()
+        assert s.measurement.is_none()
+        assert s.solution.is_none()
+        assert s.active_eq_source == sreq.ui_state.ActiveEqSource.Combined
+        assert s.selected_scan_zone == sreq.ui_state.MeasurementZone.Combined
+        assert s.profile.max_bands == 20u64
+        assert s.profile.max_boost_db == 3.0
+        assert s.profile.max_freq_hz == 18_000.0
+        assert s.freq_preset == sreq.ui_state.FreqRangePreset.FullRange
+        assert s.target_curve == sreq.eq.TargetCurve.HarmanRoom
+        assert s.smoothing == sreq.dsp.SmoothingMode.Var
+        assert s.auto_gain_match
+        assert !s.show_filter_details
+        assert !s.confirmed_permanent
+        assert !s.level_check_has_result
+        assert !s.level_check_running
+        assert s.level_check_rms == -60.0
+        assert s.level_check_peak == -60.0
+        assert s.level_check_reading.is_none()
+        assert s.level_check_elapsed == 0.0
+        assert s.current_measurement_id.is_none()
+        assert s.live_meter_active
+        assert_notice(s, sreq.ui_state.NoticeKind.Info, "Alles zurückgesetzt — ursprüngliche Equalizer APO-Einstellung wiederhergestellt.")
+        let cfg_restored: str = std.sys.Fs.read_text(path_join(apo_dir, "config.txt"))?
+        assert cfg_restored == "ORIGINAL CONFIG\n"
+
+        // Reset with NotInstalled backend also works
+        let rec2 = "test_tmp/ui_reset_rec2"
+        remove_tree_quiet(rec2)
+        let missing = "test_tmp/ui_reset_missing"
+        remove_tree_quiet(missing)
+        let eq2 = fake_eq_manager(missing)
+        let s2 = sreq.ui_state.AppState.new_with_backend(rec2, move eq2)
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.RunDemo)
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.ResetAll)
+        assert s2.step == sreq.ui_state.Screen.Prepare
+        assert s2.solution.is_none()
+        assert s2.measurement.is_none()
+        assert s2.live_meter_active
+        assert_notice(s2, sreq.ui_state.NoticeKind.Info, "Alles zurückgesetzt — ursprüngliche Equalizer APO-Einstellung wiederhergestellt.")
+
+        remove_tree_quiet(apo_dir)
+        remove_tree_quiet(rec)
+        remove_tree_quiet(rec2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Tab navigation, skip phase 2, add-zone actions, titlebar pill
+// ---------------------------------------------------------------------------
+
+test "tab_navigation_skip_phase_and_add_zone_actions" {
+    provide { std.sys.Host } {
+        let rec = "test_tmp/ui_nav_rec"
+        remove_tree_quiet(rec)
+        let missing_apo = "test_tmp/ui_nav_missing_apo"
+        remove_tree_quiet(missing_apo)
+        let eq = fake_eq_manager(missing_apo)
+        let s = sreq.ui_state.AppState.new_with_backend(rec, move eq)
+
+        // NavReview with no solution: disabled callback does not change step or rev
+        let rev0 = s.content_rev
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavReview)
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert s.content_rev == rev0
+
+        // NavMeasure from Prepare (not measuring) -> Prepare, bump
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert s.content_rev == rev0 + 1u64
+
+        // NavHistory -> History, OpenHistory -> History, NavMeasure -> Prepare
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavHistory)
+        assert s.step == sreq.ui_state.Screen.History
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+        assert s.step == sreq.ui_state.Screen.Prepare
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.OpenHistory)
+        assert s.step == sreq.ui_state.Screen.History
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+
+        // NavReview once a solution exists switches to Review
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.RunDemo)
+        assert s.step == sreq.ui_state.Screen.Review
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+        assert s.step == sreq.ui_state.Screen.Prepare
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavReview)
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution.is_some()
+
+        // NavMeasure while measuring stays Measuring; titlebar pill does not open history while measuring
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.LoadScene(sreq.ui_state.DemoScene.Step2))
+        assert s.step == sreq.ui_state.Screen.Measuring
+        assert s.is_measuring()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.NavMeasure)
+        assert s.step == sreq.ui_state.Screen.Measuring
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.TitlebarActiveEqClick)
+        assert s.step == sreq.ui_state.Screen.Measuring
+
+        // Cancel ends measuring; titlebar pill then opens history
+        let acts_cancel = sreq.ui_state.update(mut s, sreq.ui_state.Msg.CancelMeasurement)
+        assert acts_cancel.len() == 2u64
+        assert s.step == sreq.ui_state.Screen.Prepare
+        assert !s.is_measuring()
+        sreq.ui_state.update(mut s, sreq.ui_state.Msg.TitlebarActiveEqClick)
+        assert s.step == sreq.ui_state.Screen.History
+
+        // ---- Skip phase 2 (Phase 1 -> pending interstitial -> "Direkt zum Ergebnis") ----
+        let rec2 = "test_tmp/ui_nav_rec2"
+        remove_tree_quiet(rec2)
+        let eq2 = fake_eq_manager(missing_apo)
+        let s2 = sreq.ui_state.AppState.new_with_backend(rec2, move eq2)
+        s2.apply_discovered_hardware(move make_devices(), move make_cals())
+        let acts_s = sreq.ui_state.update(mut s2, sreq.ui_state.Msg.StartSelectedMeasurement)
+        assert acts_s.len() == 1u64
+        assert acts_s[0] is .StartTruePlay
+        let listen_res = sim_result("Hörposition Skip Result", 55.0)
+        let ev_p1 = sreq.ui_state.AudioEvent.TruePlayCompleted {
+            result: listen_res
+            frames_captured: 16u64
+        }
+        s2.apply_audio_event(move ev_p1)
+        assert s2.pending_room_phase
+        assert s2.step == sreq.ui_state.Screen.Measuring
+        assert s2.history_entries.len() == 0u64
+
+        let acts_skip = sreq.ui_state.update(mut s2, sreq.ui_state.Msg.SkipPhase2)
+        assert acts_skip.len() == 1u64
+        assert acts_skip[0] is .StartLiveMeter
+        assert !s2.pending_room_phase
+        assert s2.step == sreq.ui_state.Screen.Review
+        assert s2.active_eq_source == sreq.ui_state.ActiveEqSource.ListeningPosition
+        assert s2.live_meter_active
+        assert s2.measure_phase is .Idle
+        assert s2.solution.is_some()
+        assert s2.room_measurement.is_none()
+        assert s2.listening_measurement.is_some()
+        assert s2.history_entries.len() == 1u64
+        assert s2.history_entries[0u64].mode_tag == "listening"
+        assert s2.history_entries[0u64].name == "Hörposition"
+        assert s2.current_measurement_id.is_some()
+        assert_notice(s2, sreq.ui_state.NoticeKind.Success, "Hörposition übernommen — neuer EQ aktiviert!")
+        let .Some(mix) = s2.measurement.clone() else { assert false; return }
+        assert mix.raw_response.label == "Hörposition Skip Result"
+
+        // ---- AddRoomScan / AddListenScan actions from Review ----
+        let rec3 = "test_tmp/ui_nav_rec3"
+        remove_tree_quiet(rec3)
+        let eq3 = fake_eq_manager(missing_apo)
+        let s3 = sreq.ui_state.AppState.new_with_backend(rec3, move eq3)
+        s3.apply_discovered_hardware(move make_devices(), move make_cals())
+        s3.run_simulated_measurement()
+        assert s3.step == sreq.ui_state.Screen.Review
+        let acts_room = sreq.ui_state.update(mut s3, sreq.ui_state.Msg.AddRoomScan)
+        assert acts_room.len() == 1u64
+        let ar = acts_room[0].clone()
+        match ar {
+            .StartTruePlay { max_duration_sec, .. } => { assert max_duration_sec == 20.0 }
+            _ => { assert false }
+        }
+        assert s3.current_scan_zone == sreq.ui_state.MeasurementZone.RoomScan
+        assert s3.step == sreq.ui_state.Screen.Measuring
+        assert s3.pending_room_phase == false
+        assert_notice(s3, sreq.ui_state.NoticeKind.Info, "Bewege das Mikrofon langsam durch den gesamten Sitzbereich.")
+        // Cancel to return idle, then AddListenScan
+        sreq.ui_state.update(mut s3, sreq.ui_state.Msg.CancelMeasurement)
+        s3.run_simulated_measurement()
+        let acts_listen = sreq.ui_state.update(mut s3, sreq.ui_state.Msg.AddListenScan)
+        assert acts_listen.len() == 2u64
+        // live meter was active after cancel -> stopped, then Hörposition TruePlay (15 s) starts
+        assert acts_listen[0] is .StopLiveMeter
+        let al = acts_listen[1].clone()
+        match al {
+            .StartTruePlay { max_duration_sec, .. } => { assert max_duration_sec == 15.0 }
+            _ => { assert false }
+        }
+        assert s3.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition
+        assert s3.step == sreq.ui_state.Screen.Measuring
+        assert_notice(s3, sreq.ui_state.NoticeKind.Info, "Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf.")
+
+        remove_tree_quiet(rec)
+        remove_tree_quiet(rec2)
+        remove_tree_quiet(rec3)
+    }
+}
+
+test "export_and_import_measurement_with_target_curves" {
+    provide { std.sys.Host } {
+        let rec_src = "test_tmp/ui_exp_src"
+        let rec_dst = "test_tmp/ui_exp_dst"
+        let export_file = "test_tmp/exported_room_measurement.csv"
+        remove_tree_quiet(rec_src)
+        remove_tree_quiet(rec_dst)
+        let _ = try std.sys.Fs.remove(export_file)
+
+        // 1. Run demo and export full measurement from Review
+        let s1 = sreq.ui_state.AppState.new_with_recordings_dir(rec_src)
+        sreq.ui_state.update(mut s1, sreq.ui_state.Msg.RunDemo)
+        let acts_exp = sreq.ui_state.update(mut s1, sreq.ui_state.Msg.ExportMeasurement)
+        assert acts_exp.len() == 1u64
+        assert acts_exp[0] is .PickExportMeasurement
+        sreq.ui_state.update(mut s1, sreq.ui_state.Msg.ExportMeasurementToPath(export_file.clone()))
+        assert notice_kind_of(s1) == sreq.ui_state.NoticeKind.Success
+        assert std.sys.Fs.exists(export_file)?
+
+        // 2. Import into a fresh AppState with empty history
+        let s2 = sreq.ui_state.AppState.new_with_recordings_dir(rec_dst)
+        assert s2.history_entries.len() == 0u64
+        let acts_imp = sreq.ui_state.update(mut s2, sreq.ui_state.Msg.ImportMeasurement)
+        assert acts_imp.len() == 1u64
+        assert acts_imp[0] is .PickImportMeasurement
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.ImportMeasurementFromPath(export_file.clone()))
+        assert notice_kind_of(s2) == sreq.ui_state.NoticeKind.Success
+        assert s2.step == sreq.ui_state.Screen.History
+        assert s2.history_entries.len() == 1u64
+        assert s2.selected_history_entry().is_some()
+        assert s2.history_solution.is_some()
+
+        // 3. Switch between all 3 target curves (Harman, Studio, Flat)
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.HistoryTargetPick(0u64))
+        assert s2.history_target_curve == sreq.eq.TargetCurve.HarmanRoom
+        let .Some(sol_harman) = s2.history_solution.clone() else { assert false; return }
+        assert sol_harman.filters.len() > 0u64
+
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.HistoryTargetPick(1u64))
+        assert s2.history_target_curve == sreq.eq.TargetCurve.StudioHouse
+        let .Some(sol_studio) = s2.history_solution.clone() else { assert false; return }
+        assert sol_studio.filters.len() > 0u64
+
+        sreq.ui_state.update(mut s2, sreq.ui_state.Msg.HistoryTargetPick(2u64))
+        assert s2.history_target_curve == sreq.eq.TargetCurve.Flat
+        let .Some(sol_flat) = s2.history_solution.clone() else { assert false; return }
+        assert sol_flat.filters.len() > 0u64
+
+        let _ = try std.sys.Fs.remove(export_file)
+        remove_tree_quiet(rec_src)
+        remove_tree_quiet(rec_dst)
+    }
+}
+
+
+

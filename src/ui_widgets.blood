@@ -1,0 +1,1324 @@
+namespace sreq.ui_widgets
+
+// Shared controls, level meters and acoustic diagrams.
+
+priv const TAU_F32: f32 = 6.2831855_f32
+priv const PI_F32: f32 = 3.1415927_f32
+
+// ── Specs / enums ───────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum PillTone {
+    Accent
+    Emerald
+    Amber
+    Rose
+    Violet
+    Sky
+    Muted
+    Neutral
+}
+
+@derive(Copy, Eq, Show)
+pub enum BtnKind { Primary, Secondary, Ghost, Danger, Neutral, GhostMuted }
+
+@derive(Copy, Eq, Show)
+pub enum BtnSize { Mini, Sm, Md, Lg }
+
+@derive(Copy)
+pub struct ButtonSpec {
+    pub kind: BtnKind = .Secondary
+    pub size: BtnSize = .Md
+    pub disabled: bool = false
+    pub fill: bool = false
+    pub radius: f32 = 6.0_f32
+    pub icon: Option<poraui.theme.IconName> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavTabState { Normal, Active, Disabled }
+
+@derive(Copy, Eq, Show)
+pub enum SegmentSize { Compact, Normal }
+
+@derive(Copy)
+pub struct SegmentSpec {
+    pub size: SegmentSize = .Normal
+    pub fill: bool = false
+}
+
+@derive(Copy)
+pub struct SliderSpec {
+    pub min: f32 = 0.0_f32
+    pub max: f32 = 1.0_f32
+    pub step: f32 = 0.0_f32
+    pub width: f32 = 0.0_f32
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricTone { Default, Mint, Sky, Amber, Rose, Violet }
+
+pub struct MetricSpec {
+    pub tone: MetricTone = .Default
+    pub delta: str = ""
+    pub delta_tone: PillTone = .Emerald
+    pub fill: bool = true
+    /// Tighter padding and slightly smaller value type for dense studio KPI strips.
+    pub compact: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoticeKind { Info, Success, Warning, Error }
+
+@derive(Copy, Eq, Show)
+pub enum RoomZone { Combined, ListeningOnly, RoomOnly, TruePlay }
+
+@derive(Copy, Eq, Show)
+priv enum DotMode { None, Leading }
+
+// ── Shared text helpers ─────────────────────────────────────────────────────
+
+/// 14.5 pt semibold primary heading.
+pub fn section_label<Msg>(mut v: ui.View<Msg>, label: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(sreq.ui_theme.LABEL_PT, ui.FACE_SEMIBOLD)
+        color: .Some(sreq.ui_theme.ink_primary())
+    })
+    v.label_styled(label, st)
+}
+
+/// 12 pt regular muted caption.
+pub fn subtle_label<Msg>(mut v: ui.View<Msg>, label: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+        color: .Some(sreq.ui_theme.ink_muted())
+    })
+    v.label_styled(label, st)
+}
+
+/// Card header row: section title + optional muted subtitle + trailing spacer.
+pub fn card_header<Msg>(mut v: ui.View<Msg>, key: str, title: str, subtitle: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+        let tst = v.style(ui.Style {
+            font: ui.Font.sized(sreq.ui_theme.LABEL_PT, ui.FACE_SEMIBOLD)
+            color: .Some(sreq.ui_theme.ink_primary())
+        })
+        v.text("title", title, tst)
+        if subtitle != "" {
+            let sst = v.style(ui.Style {
+                font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+                color: .Some(sreq.ui_theme.ink_muted())
+            })
+            v.text("subtitle", subtitle, sst)
+        }
+        v.spacer("spacer", .Fill, .Fixed { pt: 0.0_f32 })
+    })
+}
+
+/// 1 pt horizontal hairline (border_subtle), decorative.
+pub fn divider_h<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0_f32 }, style: st }, |mut v| {
+        v.decorative()
+    })
+}
+
+/// 1 pt vertical hairline (border_subtle), decorative.
+pub fn divider_v<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+    v.col(key, ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: st }, |mut v| {
+        v.decorative()
+    })
+}
+
+/// Circular status dot.
+pub fn status_dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+}
+
+/// Layered luminous glow dot: 16×16 outer halo (18% alpha) + 7×7 bright core.
+pub fn glow_dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let outer = v.style(ui.Style {
+        bg: .Some(color.with_alpha(0.18_f32))
+        border_w: 1.0_f32
+        border: .Some(color.with_alpha(0.32_f32))
+        corners: .Circle
+    })
+    v.col(key, ui.Box {
+        w: .Fixed { pt: 16.0_f32 }
+        h: .Fixed { pt: 16.0_f32 }
+        justify: .Center
+        align: .Center
+        style: outer
+    }, |mut v| {
+        let inner = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+        v.rect("core", ui.Box { w: .Fixed { pt: 7.0_f32 }, h: .Fixed { pt: 7.0_f32 }, style: inner })
+    })
+}
+
+// ── 2. Badge / status pill ──────────────────────────────────────────────────
+
+/// Returns `(bg, fg)` for a pill/status tone.
+pub fn pill_palette(tone: PillTone) -> (ui.Color, ui.Color) {
+    match tone {
+        PillTone.Accent => (sreq.ui_theme.accent_mint().with_alpha(0.15_f32), sreq.ui_theme.accent_mint())
+        PillTone.Emerald => (sreq.ui_theme.accent_mint().with_alpha(0.15_f32), sreq.ui_theme.accent_mint())
+        PillTone.Sky => (sreq.ui_theme.accent_sky().with_alpha(0.15_f32), sreq.ui_theme.accent_sky())
+        PillTone.Amber => (sreq.ui_theme.accent_amber().with_alpha(0.15_f32), sreq.ui_theme.accent_amber())
+        PillTone.Rose => (sreq.ui_theme.accent_coral().with_alpha(0.15_f32), sreq.ui_theme.accent_coral())
+        PillTone.Violet => (sreq.ui_theme.accent_violet().with_alpha(0.15_f32), sreq.ui_theme.accent_violet())
+        PillTone.Muted => (sreq.ui_theme.bg_tile(), sreq.ui_theme.ink_muted())
+        PillTone.Neutral => (sreq.ui_theme.bg_elevated(), sreq.ui_theme.ink_body())
+    }
+}
+
+priv fn pill_border(tone: PillTone) -> ui.Color {
+    match tone {
+        PillTone.Accent | PillTone.Emerald => sreq.ui_theme.accent_mint().with_alpha(0.28_f32)
+        PillTone.Sky => sreq.ui_theme.accent_sky().with_alpha(0.28_f32)
+        PillTone.Amber => sreq.ui_theme.accent_amber().with_alpha(0.28_f32)
+        PillTone.Rose => sreq.ui_theme.accent_coral().with_alpha(0.30_f32)
+        PillTone.Violet => sreq.ui_theme.accent_violet().with_alpha(0.28_f32)
+        PillTone.Muted | PillTone.Neutral => sreq.ui_theme.border_subtle()
+    }
+}
+
+/// Embedded Lucide vector icon rendered cleanly on GPU via PoraUI.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, name: poraui.theme.IconName, size: f32, color: ui.Color) {
+    poraui.pora_icon(mut v, key, name, size, sreq.ui_theme.pora_color(color), "", 1.85_f32)
+}
+
+priv fn badge_pill_impl<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tone: PillTone,
+    dot_mode: DotMode,
+) {
+    let (bg, fg) = pill_palette(tone)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.5_f32, 0.0_f32)
+    })
+    let gap: f32 = if dot_mode == DotMode.Leading { 5.0_f32 } else { 0.0_f32 }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 22.0_f32 }, style: st, align: .Center, gap }, |mut v| {
+        if dot_mode == DotMode.Leading {
+            let dst = v.style(ui.Style { bg: .Some(fg), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 5.5_f32 }, h: .Fixed { pt: 5.5_f32 }, style: dst })
+        }
+        let tst = v.style(ui.Style {
+            font: ui.Font.sized(sreq.ui_theme.BADGE_PT, ui.FACE_MEDIUM)
+            color: .Some(fg)
+            text_trim: .Cap
+        })
+        v.label_styled(label, tst)
+    })
+}
+
+/// Status badge pill without dot.
+pub fn badge_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: PillTone) {
+    badge_pill_impl(mut v, key, label, tone, DotMode.None)
+}
+
+/// Status badge pill with a leading 5.5 pt tone-coloured status dot.
+pub fn badge_pill_dot<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: PillTone) {
+    badge_pill_impl(mut v, key, label, tone, DotMode.Leading)
+}
+
+/// Status badge pill with a leading crisp Lucide vector icon.
+pub fn badge_pill_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, ic: poraui.theme.IconName, tone: PillTone) {
+    let (bg, fg) = pill_palette(tone)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.5_f32, 0.0_f32)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 22.0_f32 }, style: st, align: .Center, gap: 5.0_f32 }, |mut v| {
+        icon(mut v, "ic", ic, 12.0_f32, fg)
+        let tst = v.style(ui.Style {
+            font: ui.Font.sized(sreq.ui_theme.BADGE_PT, ui.FACE_MEDIUM)
+            color: .Some(fg)
+            text_trim: .Cap
+        })
+        v.label_styled(label, tst)
+    })
+}
+
+// ── 3. Buttons & nav tabs (PoraUI Native) ───────────────────────────────────
+
+/// Native minimal flat technical button powered by PoraUI v0.4.0:
+/// borderless OKLCH flat fills, smooth transitions, optical cap-height centering,
+/// focus ring, and optional embedded Lucide vector icon.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, move msg: Msg) {
+    let t = sreq.ui_theme.pora_theme()
+    let variant: poraui.core.Variant = match spec.kind {
+        BtnKind.Primary => .Primary
+        BtnKind.Secondary => .Tertiary
+        BtnKind.Neutral => .Secondary
+        BtnKind.Ghost | BtnKind.GhostMuted => .Ghost
+        BtnKind.Danger => .DangerSoft
+    }
+    let size: poraui.core.Size = match spec.size {
+        BtnSize.Mini | BtnSize.Sm | BtnSize.Md => .Sm
+        BtnSize.Lg => .Md
+    }
+    let inset: f32 = match spec.size {
+        BtnSize.Mini => 8.0_f32
+        BtnSize.Sm => 11.0_f32
+        BtnSize.Md => 13.0_f32
+        BtnSize.Lg => 16.0_f32
+    }
+    let icon_sz: f32 = match spec.size {
+        BtnSize.Mini | BtnSize.Sm => 13.5_f32
+        BtnSize.Md => 14.5_f32
+        BtnSize.Lg => 15.5_f32
+    }
+    let pora_spec = poraui.Button {
+        variant
+        size
+        radius: .Md
+        disabled: spec.disabled
+        full_width: spec.fill
+        icon: spec.icon
+        icon_size: .Some(icon_sz)
+        icon_gap: 6.5_f32
+        inset: .Some(inset)
+    }
+    poraui.button(mut v, key, label, t, pora_spec, move msg)
+}
+
+/// Primary emerald button, regular (32 pt) height.
+pub fn btn_primary<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Primary, size: .Md }, move msg)
+}
+
+/// Secondary carbon button, regular (32 pt) height.
+pub fn btn_secondary<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Secondary, size: .Md }, move msg)
+}
+
+/// Ghost text button, regular (32 pt) height.
+pub fn btn_ghost<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Ghost, size: .Md }, move msg)
+}
+
+/// Danger tinted button (coral), regular (32 pt) height.
+pub fn btn_danger<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Danger, size: .Md }, move msg)
+}
+
+/// Compact Secondary button (small, 28 pt) for dense rows/toolbars.
+pub fn btn_compact<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Secondary, size: .Sm }, move msg)
+}
+
+/// Ghost Small button (28 pt).
+pub fn btn_ghost_small<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Ghost, size: .Sm }, move msg)
+}
+
+/// Ghost Mini button (24 pt).
+pub fn btn_ghost_mini<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    button(mut v, key, label, ButtonSpec { kind: .Ghost, size: .Mini }, move msg)
+}
+
+/// Titlebar / inline nav tab: squircle pill with luminous active elevation.
+pub fn nav_tab_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: NavTabState, move msg: Msg) {
+    let active = state == NavTabState.Active
+    let disabled = state == NavTabState.Disabled
+    let bg = if active { sreq.ui_theme.bg_elevated() } else { ui.Color.clear() }
+    let border = if active { sreq.ui_theme.border_medium() } else { ui.Color.clear() }
+    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    let fg = if disabled {
+        sreq.ui_theme.disabled_text()
+    } else if active {
+        sreq.ui_theme.ink_primary()
+    } else {
+        sreq.ui_theme.ink_muted()
+    }
+    let font = ui.Font.aligned(sreq.ui_theme.SMALL_PT, face, .Center)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            font
+            bg: .Some(bg)
+            border_w: 1.0_f32
+            border: .Some(border)
+            color: .Some(fg)
+            corners: .Squircle
+            radius: 7.5_f32
+            pad: ui.Insets.xy(13.0_f32, 0.0_f32)
+            text_trim: .Cap
+        })
+        v.row(key, ui.Box {
+            w: .Hug
+            h: .Fixed { pt: sreq.ui_theme.NAV_TAB_H }
+            style: st
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            let lst = v.style(ui.Style {
+                font
+                color: .Some(fg)
+                text_trim: .Cap
+            })
+            v.text_box("label", label, .Hug, .Hug, lst)
+        })
+        return
+    }
+    let hover_bg: ui.Color = if active {
+        sreq.ui_theme.bg_elevated_top()
+    } else {
+        sreq.ui_theme.hover_tint()
+    }
+    let pressed_bg: ui.Color = if active {
+        sreq.ui_theme.bg_elevated()
+    } else {
+        sreq.ui_theme.hover_tint_strong()
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        gradient: if active { .Some(sreq.ui_theme.grad_elevated()) } else { .None }
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        border_w: 1.0_f32
+        border: .Some(border)
+        color: .Some(fg)
+        hover_color: .Some(sreq.ui_theme.ink_primary())
+        corners: .Squircle
+        radius: 7.5_f32
+        pad: ui.Insets.xy(13.0_f32, 0.0_f32)
+        focus_for: id
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: sreq.ui_theme.NAV_TAB_H }, st, move msg)
+}
+
+/// Full-width left-sidebar navigation item with crisp Lucide icon, borderless
+/// flat active fill, subtle tungsten indicator, and optical cap-height centering.
+pub fn sidebar_nav_item_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    badge: str,
+    ic: Option<poraui.theme.IconName>,
+    state: NavTabState,
+    move msg: Msg,
+) {
+    let active = state == NavTabState.Active
+    let disabled = state == NavTabState.Disabled
+    let bg = if active { sreq.ui_theme.bg_elevated() } else { ui.Color.clear() }
+    let fg = if disabled {
+        sreq.ui_theme.disabled_text()
+    } else if active {
+        sreq.ui_theme.ink_primary()
+    } else {
+        sreq.ui_theme.ink_body()
+    }
+    let icon_col = if disabled {
+        sreq.ui_theme.disabled_text()
+    } else if active {
+        sreq.ui_theme.accent_tungsten()
+    } else {
+        sreq.ui_theme.ink_muted()
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: if disabled { .None } else { .Some(if active { sreq.ui_theme.bg_elevated_top() } else { sreq.ui_theme.hover_tint() }) }
+        pressed_bg: if disabled { .None } else { .Some(sreq.ui_theme.hover_tint_strong()) }
+        radius: 7.0_f32
+        pad: ui.Insets.xy(10.0_f32, 0.0_f32)
+        transition: .Curve(motion.SNAP.enter)
+    })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 40.0_f32 }
+        gap: 11.0_f32
+        align: .Center
+        style: row_st
+    }, |mut v| {
+        if disabled {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(move msg)
+            v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+        if ic is .Some(icon_name) {
+            icon(mut v, "icon", icon_name, 17.0_f32, icon_col)
+        } else {
+            let bar_col = if active { sreq.ui_theme.accent_tungsten() } else { ui.Color.clear() }
+            let ind_st = v.style(ui.Style { bg: .Some(bar_col), corners: .Capsule })
+            v.rect("indicator", ui.Box { w: .Fixed { pt: 2.5_f32 }, h: .Fixed { pt: 14.0_f32 }, style: ind_st })
+        }
+        let lst = v.style(ui.Style {
+            font: ui.Font.sized(14.0_f32, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            color: .Some(fg)
+            text_trim: .Cap
+        })
+        v.text_box("label", label, .Fill, .Hug, lst)
+        if badge != "" {
+            let bst = v.style(ui.Style {
+                bg: .Some(if active { sreq.ui_theme.accent_tungsten_bg() } else { sreq.ui_theme.hover_tint() })
+                corners: .Capsule
+                pad: ui.Insets.xy(7.0_f32, 0.0_f32)
+            })
+            v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 18.0_f32 }, align: .Center, style: bst }, |mut v| {
+                let btst = v.style(ui.Style {
+                    font: sreq.ui_theme.font_tabular(10.5_f32, ui.FACE_MEDIUM)
+                    color: .Some(if active { sreq.ui_theme.accent_tungsten() } else { sreq.ui_theme.ink_muted() })
+                    text_trim: .Cap
+                })
+                v.label_styled(badge, btst)
+            })
+        }
+    })
+}
+
+/// Backward-compatible sidebar nav item without explicit icon.
+pub fn sidebar_nav_item<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    badge: str,
+    state: NavTabState,
+    move msg: Msg,
+) {
+    sidebar_nav_item_icon(mut v, key, label, badge, .None, state, move msg)
+}
+
+// ── 4. Toggle switch (PoraUI Native Spring Switch) ──────────────────────────
+
+/// Native PoraUI animated spring switch with optical cap-height label.
+pub fn toggle_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg) {
+    let t = sreq.ui_theme.pora_theme()
+    poraui.switch(mut v, key, label, checked, t, poraui.Choice {
+        size: .Sm
+        color: .Success
+    }, move msg)
+}
+
+// ── 5. Segmented bar (Flat Minimal Technical, zero double-wireframes) ───────
+
+/// Recessed borderless flat segmented control with optical cap-height centering
+/// and raised borderless active pill.
+pub fn segmented_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    selected: u64,
+    spec: SegmentSpec,
+    pick: |u64| -> Msg,
+) {
+    if labels.len() == 0u64 { return }
+    let count: u64 = if labels.len() > 5u64 { 5u64 } else { labels.len() }
+    let compact = spec.size == SegmentSize.Compact
+    let rail_h = if compact { 28.0_f32 } else { 32.0_f32 }
+    let rail_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_tile())
+        radius: 8.0_f32
+        pad: ui.Insets.all(3.0_f32)
+    })
+    let rail_w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let item_w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let item_pt: f32 = if compact { 11.5_f32 } else { 12.0_f32 }
+    let item_pad_x: f32 = if compact { 9.0_f32 } else { 12.0_f32 }
+    let item_radius: f32 = 5.5_f32
+    v.row(key, ui.Box {
+        w: rail_w
+        h: .Fixed { pt: rail_h }
+        gap: 2.0_f32
+        style: rail_st
+        align: .Center
+    }, |mut v| {
+        for i in 0..count {
+            let sel = i == selected
+            let face = if sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+            let item_st = v.style(ui.Style {
+                font: ui.Font.aligned(item_pt, face, .Center)
+                bg: .Some(if sel { sreq.ui_theme.bg_elevated_top() } else { ui.Color.clear() })
+                hover_bg: .Some(if sel { sreq.ui_theme.bg_elevated_top() } else { sreq.ui_theme.hover_tint() })
+                pressed_bg: .Some(if sel { sreq.ui_theme.bg_elevated() } else { sreq.ui_theme.hover_tint_strong() })
+                color: .Some(if sel { sreq.ui_theme.ink_primary() } else { sreq.ui_theme.ink_muted() })
+                hover_color: .Some(sreq.ui_theme.ink_primary())
+                radius: item_radius
+                pad: ui.Insets.xy(item_pad_x, 0.0_f32)
+                text_trim: .Cap
+                transition: .Curve(motion.SNAP.enter)
+            })
+            let seg_key = "seg_${i}"
+            v.button_box(seg_key, labels[i], item_w, .Fill, item_st, pick(i))
+            v.describe(if sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    })
+}
+
+// ── 6. Custom select (Borderless flat trigger + Lucide icons) ───────────────
+
+/// Native flat-technical dropdown selector with Lucide chevron & checkmark.
+pub fn custom_select<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    empty_text: str,
+    options: [str],
+    selected: Option<u64>,
+    open: bool,
+    on_toggle: Msg,
+    on_select_idx: |u64| -> Msg,
+) {
+    let has_options = options.len() > 0u64
+    let sel_valid = match selected {
+        .Some(ix) => ix < options.len(),
+        .None => false,
+    }
+    let display_ix: u64 = match selected {
+        .Some(ix) => if ix < options.len() { ix } else { 0u64 }
+        .None => 0u64
+    }
+    // Overlay children still take part in intrinsic layout. Reserve only the trigger.
+    let field_h = if label == "" { 34.0_f32 } else { 58.0_f32 }
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: field_h }, gap: 6.0_f32 }, |mut v| {
+        if open {
+            v.key(.Escape, ui.Mods {}, on_toggle.clone())
+        }
+        if label != "" {
+            let lst = v.style(ui.Style {
+                font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_MEDIUM)
+                color: .Some(sreq.ui_theme.ink_muted())
+            })
+            v.text("label", label, lst)
+        }
+        v.stack("trigger", ui.Box { w: .Fill, h: .Fixed { pt: 34.0_f32 } }, |mut v| {
+            let action_st = v.style(ui.Style {
+                font: ui.Font.aligned(12.5_f32, ui.FACE_REGULAR, .Left)
+                pad: ui.Insets { left: 12.0_f32, top: 0.0_f32, right: 30.0_f32, bottom: 0.0_f32 }
+                radius: 7.5_f32
+                border_w: 1.0_f32
+                bg: .Some(sreq.ui_theme.bg_elevated())
+                hover_bg: .Some(sreq.ui_theme.bg_elevated_top())
+                pressed_bg: .Some(sreq.ui_theme.bg_card())
+                border: if open { .Some(sreq.ui_theme.accent_tungsten()) } else { .Some(ui.Color.clear()) }
+                color: .Some(if sel_valid { sreq.ui_theme.ink_primary() } else { sreq.ui_theme.ink_muted() })
+                text_trim: .Cap
+                transition: .Curve(motion.SNAP.enter)
+            })
+            if has_options {
+                v.button_box("action", options[display_ix], .Fill, .Fill, action_st, on_toggle.clone())
+            } else {
+                v.text_box("action", empty_text, .Fill, .Fill, action_st)
+                v.describe(ui.DISABLED, empty_text)
+                return
+            }
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+            let ornament_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0_f32, top: 0.0_f32, right: 10.0_f32, bottom: 0.0_f32 }
+            })
+            v.row("ornament", ui.Box { h: .Fill, align: .Center, style: ornament_st }, |mut v| {
+                v.decorative()
+                v.spacer("lead", .Fill, .Fill)
+                let ic_name: poraui.theme.IconName = if open { .ChevronUp } else { .ChevronDown }
+                let ic_col = if open { sreq.ui_theme.accent_tungsten() } else { sreq.ui_theme.ink_muted() }
+                icon(mut v, "chev", ic_name, 14.0_f32, ic_col)
+            })
+        })
+        if open && has_options {
+            let menu_st = v.style(ui.Style {
+                pad: ui.Insets.all(4.0_f32)
+                radius: 9.0_f32
+                border_w: 1.0_f32
+                bg: .Some(sreq.ui_theme.bg_elevated())
+                border: .Some(sreq.ui_theme.border_subtle())
+                shadow_blur: 20.0_f32
+                shadow_dy: 8.0_f32
+                shadow_alpha: 0.50_f32
+                overlay: true
+                blocks_input: false
+            })
+            let menu_h = std.f32.min(options.len().to_f32(), 5.0_f32) * 32.0_f32 + 8.0_f32
+            v.scroll("menu", ui.Box { w: .Fill, h: .Fixed { pt: menu_h }, gap: 2.0_f32, style: menu_st }, |mut v| {
+                for i in 0..options.len() {
+                    let is_sel = selected is .Some(ix) && ix == i
+                    let item_id = v.scope_id().index(i).child("item")
+                    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 30.0_f32 } }, |mut v| {
+                        let item_st = v.style(ui.Style {
+                            font: ui.Font.aligned(12.5_f32, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left)
+                            pad: ui.Insets { left: 10.0_f32, top: 0.0_f32, right: 28.0_f32, bottom: 0.0_f32 }
+                            radius: 6.0_f32
+                            bg: .Some(if is_sel { sreq.ui_theme.accent_tungsten_bg() } else { ui.Color.clear() })
+                            hover_bg: .Some(sreq.ui_theme.hover_tint())
+                            pressed_bg: .Some(sreq.ui_theme.hover_tint_strong())
+                            color: .Some(if is_sel { sreq.ui_theme.ink_primary() } else { sreq.ui_theme.ink_body() })
+                            focus_for: item_id
+                            text_trim: .Cap
+                        })
+                        v.button_box("item", options[i], .Fill, .Fill, item_st, on_select_idx(i))
+                        v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        if is_sel {
+                            let check_row_st = v.style(ui.Style {
+                                pad: ui.Insets { left: 0.0_f32, top: 0.0_f32, right: 9.0_f32, bottom: 0.0_f32 }
+                            })
+                            v.row("check_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: check_row_st }, |mut v| {
+                                v.decorative()
+                                v.spacer("cl", .Fill, .Fill)
+                                icon(mut v, "check", .Check, 13.5_f32, sreq.ui_theme.accent_tungsten())
+                            })
+                        }
+                    })
+                }
+            })
+        }
+    })
+}
+
+/// Full-viewport transparent overlay backdrop for outside-click / Escape dismissal of
+/// an open select.
+pub fn select_scrim<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, open: bool, on_dismiss: Msg) {
+    if !open {
+        return
+    }
+    let st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, on_dismiss.clone())
+        let bst = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: bst })
+        v.on_click(on_dismiss.clone())
+        v.decorative()
+    })
+}
+
+// ── 7. Slider control ───────────────────────────────────────────────────────
+
+priv fn kit_slider_spec(spec: SliderSpec) -> ui.kit.SliderSpec {
+    ui.kit.SliderSpec { min: spec.min, max: spec.max, step: spec.step, width: spec.width, disabled: spec.disabled }
+}
+
+pub fn slider_clamp(value: f32, spec: SliderSpec) -> f32 {
+    ui.kit.slider_clamp(value, kit_slider_spec(spec))
+}
+
+pub fn slider_snap(value: f32, spec: SliderSpec) -> f32 {
+    ui.kit.slider_snap(value, kit_slider_spec(spec))
+}
+
+pub fn slider_ratio(value: f32, spec: SliderSpec) -> f32 {
+    ui.kit.slider_ratio(value, kit_slider_spec(spec))
+}
+
+pub fn slider_from_ratio(ratio: f32, spec: SliderSpec) -> f32 {
+    ui.kit.slider_from_ratio(ratio, kit_slider_spec(spec))
+}
+
+pub fn slider_step_by(value: f32, delta: i64, spec: SliderSpec) -> f32 {
+    ui.kit.slider_step_by(value, delta, kit_slider_spec(spec))
+}
+
+/// Studio horizontal slider with emerald gradient active track and crisp circular thumb.
+pub fn slider_control<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    readout: str,
+    value: f32,
+    spec: SliderSpec,
+    on_change: |f32| -> Msg,
+) {
+    let ratio = slider_ratio(value, spec)
+    let pct = std.f32.round(ratio * 100.0_f32).to_u64()
+    let root_w: ui.Sizing = if spec.width > 0.0_f32 && std.f32.is_finite(spec.width) { .Fixed { pt: spec.width } } else { .Fill }
+    let root_st = v.style(ui.Style { opacity: if spec.disabled { 0.45_f32 } else { 1.0_f32 } })
+    v.col(key, ui.Box { w: root_w, h: .Hug, gap: 5.0_f32, style: root_st }, |mut v| {
+        if label != "" || readout != "" {
+            v.row("labels", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0_f32 }, |mut v| {
+                if label != "" {
+                    let lst = v.style(ui.Style {
+                        font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+                        color: .Some(sreq.ui_theme.ink_body())
+                    })
+                    v.text_box("label", label, .Fill, .Hug, lst)
+                } else {
+                    v.spacer("label_sp", .Fill, .Hug)
+                }
+                if readout != "" {
+                    let rst = v.style(ui.Style {
+                        font: sreq.ui_theme.font_tabular(sreq.ui_theme.SMALL_PT, ui.FACE_MONO)
+                        color: .Some(sreq.ui_theme.accent_tungsten())
+                    })
+                    v.text_box("readout", readout, .Hug, .Hug, rst)
+                }
+            })
+        }
+        v.stack("track_area", ui.Box { w: .Fill, h: .Fixed { pt: sreq.ui_theme.SLIDER_H } }, |mut v| {
+            let action_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            let focus_owner: ui.Id = if spec.disabled {
+                v.col("action", ui.Box { w: .Fill, h: .Fill, style: action_st }, |mut v| {
+                    v.describe_label(label)
+                    v.describe_u64(ui.DISABLED, pct)
+                })
+                ui.NO_KEY
+            } else {
+                let owner = v.scope_id().child("action")
+                let inc_msg = on_change(slider_step_by(value, 1i64, spec))
+                let dec_msg = on_change(slider_step_by(value, -1i64, spec))
+                let page_inc = on_change(slider_step_by(value, 10i64, spec))
+                let page_dec = on_change(slider_step_by(value, -10i64, spec))
+                let min_msg = on_change(slider_from_ratio(0.0_f32, spec))
+                let max_msg = on_change(slider_from_ratio(1.0_f32, spec))
+                v.button_box("action", "", .Fill, .Fill, action_st, inc_msg.clone())
+                v.describe_label(label)
+                v.describe_u64(0u8, pct)
+                v.describe_range(value, spec.min, spec.max, true, true)
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    if ev.kind is .Cancel { return .None }
+                    let span = ev.rect.w - sreq.ui_theme.SLIDER_THUMB
+                    let r: f32 = if span > 0.0_f32 && std.f32.is_finite(span) {
+                        (ev.x - ev.rect.x - sreq.ui_theme.SLIDER_THUMB * 0.5_f32) / span
+                    } else {
+                        0.0_f32
+                    }
+                    let next = slider_from_ratio(r, spec)
+                    if next == value { .None } else { .Some(on_change(next)) }
+                })
+                v.on_key(.Left, ui.Mods {}, dec_msg.clone())
+                v.on_key(.Down, ui.Mods {}, move dec_msg)
+                v.on_key(.Right, ui.Mods {}, inc_msg.clone())
+                v.on_key(.Up, ui.Mods {}, move inc_msg)
+                v.on_key(.PageDown, ui.Mods {}, move page_dec)
+                v.on_key(.PageUp, ui.Mods {}, move page_inc)
+                v.on_key(.Home, ui.Mods {}, move min_msg)
+                v.on_key(.End, ui.Mods {}, move max_msg)
+                owner
+            }
+            v.stack("visual", ui.Box.fill(), |mut v| {
+                v.decorative()
+                v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                    let track_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(sreq.ui_theme.bg_elevated())
+                        clip_children: true
+                    })
+                    let fill_opacity: f32 = if ratio > 0.0_f32 { 1.0_f32 } else { 0.0_f32 }
+                    if ratio <= 0.0_f32 {
+                        v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 10.0_f32 }, style: track_st },
+                            [ui.GridTrack.Fixed { pt: 0.0_f32 }, ui.GridTrack.Fr { n: 1.0_f32 }],
+                            |mut v| {
+                                let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(sreq.ui_theme.accent_tungsten()), opacity: fill_opacity })
+                                v.col("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st }, |mut v| { v.decorative() })
+                                v.col("rest", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.decorative() })
+                            })
+                    } else if ratio >= 1.0_f32 {
+                        v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 10.0_f32 }, style: track_st },
+                            [ui.GridTrack.Fr { n: 1.0_f32 }, ui.GridTrack.Fixed { pt: 0.0_f32 }],
+                            |mut v| {
+                                let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(sreq.ui_theme.accent_tungsten()), opacity: fill_opacity })
+                                v.col("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st }, |mut v| { v.decorative() })
+                                v.col("rest", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.decorative() })
+                            })
+                    } else {
+                        v.grid("track", ui.Box { w: .Fill, h: .Fixed { pt: 10.0_f32 }, style: track_st },
+                            [ui.GridTrack.Fr { n: ratio }, ui.GridTrack.Fr { n: 1.0_f32 - ratio }],
+                            |mut v| {
+                                let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(sreq.ui_theme.accent_tungsten()), opacity: fill_opacity })
+                                v.col("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st }, |mut v| { v.decorative() })
+                                v.col("rest", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.decorative() })
+                            })
+                    }
+                })
+                let left_col: ui.GridTrack = if ratio <= 0.0_f32 {
+                    ui.GridTrack.Fixed { pt: 0.0_f32 }
+                } else {
+                    ui.GridTrack.Fr { n: ratio }
+                }
+                let right_col: ui.GridTrack = if ratio >= 1.0_f32 {
+                    ui.GridTrack.Fixed { pt: 0.0_f32 }
+                } else {
+                    ui.GridTrack.Fr { n: 1.0_f32 - ratio }
+                }
+                let thumb_cols: [ui.GridTrack; 3] = [
+                    left_col,
+                    ui.GridTrack.Fixed { pt: 16.0_f32 },
+                    right_col,
+                ]
+                v.grid("thumb_grid", ui.Box { w: .Fill, h: .Fill }, thumb_cols, |mut v| {
+                    v.col("thumb_l", ui.Box.fill(), |mut v| { v.decorative() })
+                    v.row("thumb_cell", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                        let thumb_st = v.style(ui.Style {
+                            corners: .Capsule
+                            bg: .Some(sreq.ui_theme.ink_primary())
+                            shadow_blur: 3.0_f32
+                            shadow_dy: 1.0_f32
+                            shadow_alpha: 0.35_f32
+                            focus_for: focus_owner
+                        })
+                        v.col("thumb", ui.Box {
+                            w: .Fixed { pt: 16.0_f32 }
+                            h: .Fixed { pt: 10.0_f32 }
+                            style: thumb_st
+                        }, |mut v| { v.decorative() })
+                    })
+                    v.col("thumb_r", ui.Box.fill(), |mut v| { v.decorative() })
+                })
+            })
+        })
+    })
+}
+
+// ── 8. Metric tile ──────────────────────────────────────────────────────────
+
+/// Value colour for a [[MetricTone]].
+pub fn metric_tone_color(tone: MetricTone) -> ui.Color {
+    match tone {
+        MetricTone.Default => sreq.ui_theme.ink_primary()
+        MetricTone.Mint => sreq.ui_theme.accent_mint()
+        MetricTone.Sky => sreq.ui_theme.accent_sky()
+        MetricTone.Amber => sreq.ui_theme.accent_amber()
+        MetricTone.Rose => sreq.ui_theme.accent_coral()
+        MetricTone.Violet => sreq.ui_theme.accent_violet()
+    }
+}
+
+priv fn metric_accent_bar(tone: MetricTone) -> ui.Color {
+    match tone {
+        MetricTone.Default => sreq.ui_theme.border_medium()
+        MetricTone.Mint => sreq.ui_theme.accent_mint().with_alpha(0.75_f32)
+        MetricTone.Sky => sreq.ui_theme.accent_sky().with_alpha(0.75_f32)
+        MetricTone.Amber => sreq.ui_theme.accent_amber().with_alpha(0.75_f32)
+        MetricTone.Rose => sreq.ui_theme.accent_coral().with_alpha(0.75_f32)
+        MetricTone.Violet => sreq.ui_theme.accent_violet().with_alpha(0.75_f32)
+    }
+}
+
+/// Quiet architectural studio telemetry readout — open typographic hierarchy
+/// without SaaS stat-box borders or decorative stripes.
+pub fn metric_tile<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, spec: MetricSpec) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: if spec.compact {
+            ui.Insets.xy(2.0_f32, 4.0_f32)
+        } else {
+            ui.Insets.xy(4.0_f32, 6.0_f32)
+        }
+    })
+    let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let h: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let value_pt: f32 = if spec.compact { 18.0_f32 } else { 20.0_f32 }
+    v.col(key, ui.Box { w, h, gap: 2.0_f32, style: st }, |mut v| {
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0_f32 }, |mut v| {
+            let lst = v.style(ui.Style {
+                font: ui.Font.sized(11.0_f32, ui.FACE_REGULAR)
+                color: .Some(sreq.ui_theme.ink_muted())
+            })
+            v.text_box("label", label, .Fill, .Hug, lst)
+            if spec.delta != "" {
+                let (_dbg, dfg) = pill_palette(spec.delta_tone)
+                let dtst = v.style(ui.Style {
+                    font: ui.Font.sized(sreq.ui_theme.AXIS_PT, ui.FACE_MEDIUM)
+                    color: .Some(dfg)
+                })
+                v.text("delta", spec.delta, dtst)
+            }
+        })
+        let vst = v.style(ui.Style {
+            font: sreq.ui_theme.font_tabular(value_pt, ui.FACE_SEMIBOLD)
+            color: .Some(metric_tone_color(spec.tone))
+        })
+        v.text_box("value", value, .Fill, .Hug, vst)
+    })
+}
+
+// ── 9. Notice banner ────────────────────────────────────────────────────────
+
+/// Returns `(bg, border, fg)` for a notice kind.
+pub fn notice_palette(kind: NoticeKind) -> (ui.Color, ui.Color, ui.Color) {
+    match kind {
+        NoticeKind.Info => (
+            sreq.ui_theme.accent_sky().with_alpha(0.11_f32),
+            sreq.ui_theme.accent_sky().with_alpha(0.36_f32),
+            sreq.ui_theme.accent_sky(),
+        )
+        NoticeKind.Success => (
+            sreq.ui_theme.accent_mint().with_alpha(0.11_f32),
+            sreq.ui_theme.accent_mint().with_alpha(0.38_f32),
+            sreq.ui_theme.accent_mint(),
+        )
+        NoticeKind.Warning => (
+            sreq.ui_theme.accent_amber().with_alpha(0.11_f32),
+            sreq.ui_theme.accent_amber().with_alpha(0.38_f32),
+            sreq.ui_theme.accent_amber(),
+        )
+        NoticeKind.Error => (
+            sreq.ui_theme.accent_coral().with_alpha(0.12_f32),
+            sreq.ui_theme.accent_coral().with_alpha(0.42_f32),
+            sreq.ui_theme.accent_coral(),
+        )
+    }
+}
+
+/// Calm borderless flat technical callout with Lucide status icon and dismiss X.
+pub fn notice_banner<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: NoticeKind,
+    text: str,
+    move on_dismiss: Msg,
+) {
+    let (bg, _border, fg) = notice_palette(kind)
+    let callout_bg = if kind == NoticeKind.Error || kind == NoticeKind.Warning {
+        bg
+    } else {
+        sreq.ui_theme.bg_card()
+    }
+    let ic_name: poraui.theme.IconName = match kind {
+        NoticeKind.Info => .Info
+        NoticeKind.Success => .CircleCheck
+        NoticeKind.Warning => .CircleAlert
+        NoticeKind.Error => .CircleAlert
+    }
+    let callout_st = v.style(ui.Style {
+        bg: .Some(callout_bg)
+        radius: 8.0_f32
+        pad: ui.Insets.xy(12.0_f32, 6.0_f32)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 9.0_f32, align: .Center, style: callout_st }, |mut v| {
+        icon(mut v, "notice_icon", ic_name, 14.0_f32, fg)
+        v.row("callout", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0_f32 }, |mut v| {
+            let tst = v.style(ui.Style {
+                font: ui.Font.sized(11.5_f32, ui.FACE_REGULAR)
+                color: .Some(if kind == NoticeKind.Error { fg } else { sreq.ui_theme.ink_body() })
+            })
+            v.text_box("msg", text, .Fill, .Hug, tst)
+        })
+        let dismiss_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(sreq.ui_theme.hover_tint_strong())
+            pressed_bg: .Some(sreq.ui_theme.selected_tint())
+            corners: .Circle
+            transition: .Curve(motion.SNAP.enter)
+        })
+        v.row("btn_dismiss_notice", ui.Box {
+            w: .Fixed { pt: 22.0_f32 }
+            h: .Fixed { pt: 22.0_f32 }
+            align: .Center
+            justify: .Center
+            style: dismiss_st
+        }, |mut v| {
+            v.on_click(move on_dismiss)
+            v.describe_label("Schließen")
+            icon(mut v, "ic_x", .X, 12.5_f32, sreq.ui_theme.ink_muted())
+        })
+    })
+}
+
+// ── 10. Progress bar ────────────────────────────────────────────────────────
+
+/// Smooth horizontal progress bar (capsule track, emerald-to-sky gradient fill).
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32) {
+    progress_bar_sized(mut v, key, value, 0.0_f32, sreq.ui_theme.PROGRESS_H)
+}
+
+pub fn progress_bar_sized<Msg>(mut v: ui.View<Msg>, key: str, value: f32, width: f32, height: f32) {
+    let clamped = ui.clamp01(value)
+    let h = if height > 0.0_f32 && std.f32.is_finite(height) { height } else { sreq.ui_theme.PROGRESS_H }
+    let fill_opacity: f32 = if clamped > 0.0_f32 { 1.0_f32 } else { 0.0_f32 }
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(sreq.ui_theme.track_color())
+        clip_children: true
+    })
+    let fill_grad = ui.Gradient {
+        from: sreq.ui_theme.accent_mint_deep()
+        to: sreq.ui_theme.accent_mint_bright()
+        vertical: false
+        rim_alpha: 0.0_f32
+    }
+    let fill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(sreq.ui_theme.accent_mint())
+        gradient: .Some(fill_grad)
+        opacity: fill_opacity
+    })
+    if width > 0.0_f32 && std.f32.is_finite(width) {
+        let fill_w = width * clamped
+        v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h }, style: track_st }, |mut v| {
+            v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut v| {
+                v.decorative()
+            })
+        })
+        return
+    }
+    if clamped <= 0.0_f32 {
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: track_st },
+            [ui.GridTrack.Fixed { pt: 0.0_f32 }, ui.GridTrack.Fr { n: 1.0_f32 }], |mut v| {
+                v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill_st }, |mut v| { v.decorative() })
+                v.spacer("rest", .Fill, .Fixed { pt: h })
+            })
+    } else if clamped >= 1.0_f32 {
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: track_st },
+            [ui.GridTrack.Fr { n: 1.0_f32 }, ui.GridTrack.Fixed { pt: 0.0_f32 }], |mut v| {
+                v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill_st }, |mut v| { v.decorative() })
+                v.spacer("rest", .Fill, .Fixed { pt: h })
+            })
+    } else {
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: track_st },
+            [ui.GridTrack.Fr { n: clamped }, ui.GridTrack.Fr { n: 1.0_f32 - clamped }], |mut v| {
+                v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill_st }, |mut v| { v.decorative() })
+                v.spacer("rest", .Fill, .Fixed { pt: h })
+            })
+    }
+}
+
+/// Progress bar with a label row above it: label left, tabular "NN%" right, bar below.
+pub fn progress_bar_labeled<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32) {
+    let clamped = ui.clamp01(value)
+    let pct = std.f32.round(clamped * 100.0_f32).to_u64()
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0_f32 }, |mut v| {
+            let lst = v.style(ui.Style {
+                font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_MEDIUM)
+                color: .Some(sreq.ui_theme.ink_body())
+            })
+            v.text_box("label", label, .Fill, .Hug, lst)
+            let pst = v.style(ui.Style {
+                font: sreq.ui_theme.font_tabular(sreq.ui_theme.SMALL_PT, ui.FACE_SEMIBOLD)
+                color: .Some(sreq.ui_theme.accent_mint())
+            })
+            v.text_box("pct", "${pct}%", .Hug, .Hug, pst)
+        })
+        progress_bar(mut v, "bar", clamped)
+    })
+}
+
+// ── 11. Live mic VU meter ───────────────────────────────────────────────────
+
+/// Segmented studio VU meter: 9 columns × 8 rounded LED segments inside a recessed
+/// squircle studio housing.
+pub fn live_mic_meter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    rms_dbfs: f32,
+    peak_dbfs: f32,
+) {
+    let _ = peak_dbfs
+    let norm = std.f32.clamp((rms_dbfs + 65.0_f32) / 55.0_f32, 0.08_f32, 1.0_f32)
+    let weights: [f32; 9] = [0.42_f32, 0.65_f32, 0.84_f32, 0.96_f32, 1.0_f32, 0.92_f32, 0.78_f32, 0.58_f32, 0.38_f32]
+    let box_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_tile())
+        border_w: 1.0_f32
+        border: .Some(sreq.ui_theme.border_subtle())
+        corners: .Squircle
+        radius: 11.0_f32
+        pad: ui.Insets.xy(14.0_f32, 11.0_f32)
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0_f32, align: .Center, style: box_st }, |mut v| {
+        v.row("bars", ui.Box { w: .Hug, h: .Hug, gap: 4.5_f32, align: .End }, |mut v| {
+            for c in 0..sreq.ui_theme.VU_COLS {
+                let w = weights[c]
+                let lit_raw = std.f32.round(norm * w * 8.0_f32).to_u64()
+                let lit_c = if lit_raw < 1u64 { 1u64 } else if lit_raw > 8u64 { 8u64 } else { lit_raw }
+                v.col_ix(c, ui.Box { w: .Hug, h: .Hug, gap: 2.5_f32 }, |mut v| {
+                    for t in 0..sreq.ui_theme.VU_ROWS {
+                        let tick = 7u64 - t
+                        let color = if tick >= lit_c {
+                            sreq.ui_theme.unlit_tick()
+                        } else if tick >= 7u64 {
+                            sreq.ui_theme.accent_coral()
+                        } else if tick >= 5u64 {
+                            sreq.ui_theme.accent_amber()
+                        } else if c % 2u64 == 0u64 {
+                            sreq.ui_theme.accent_mint()
+                        } else {
+                            sreq.ui_theme.accent_sky()
+                        }
+                        let st = v.style(ui.Style { bg: .Some(color), radius: 2.0_f32 })
+                        v.col_ix(t, ui.Box {
+                            w: .Fixed { pt: sreq.ui_theme.VU_COL_W }
+                            h: .Fixed { pt: sreq.ui_theme.VU_TICK_H }
+                            style: st
+                        }, |mut v| { v.decorative() })
+                    }
+                })
+            }
+        })
+        subtle_label(mut v, "Mikrofonpegel")
+    })
+}
+
+// ── 12. Room acoustic visualizer ────────────────────────────────────────────
+
+/// Animation phase for [[room_position_visualizer]] from a monotonic tick time.
+pub fn room_pulse_phase(now_ns: u64) -> f32 {
+    let t = now_ns % sreq.ui_theme.ROOM_PULSE_PERIOD_NS
+    t.to_f32() / sreq.ui_theme.ROOM_PULSE_PERIOD_NS.to_f32()
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+priv fn paint_room_base(mut c: ui.canvas.Ctx, zone: RoomZone) {
+    let bw = c.bounds.w
+    let bh = c.bounds.h
+    let cx = bw * 0.5_f32
+    let hy = bh * 0.65_f32
+    let large = bh > 160.0_f32
+    let inset = if large { 20.0_f32 } else { 10.0_f32 }
+    let grid = ui.canvas.StrokeStyle { width: 0.8_f32, ink: sreq.ui_theme.room_grid_line() }
+    let dx = (bw - inset * 2.0_f32) / 12.0_f32
+    let dy = (bh - inset * 2.0_f32) / 7.0_f32
+    for i in 0..=12u64 {
+        let x = inset + dx * i.to_f32()
+        c.line(pt(x, inset), pt(x, bh - inset), grid)
+    }
+    for i in 0..=7u64 {
+        let y = inset + dy * i.to_f32()
+        c.line(pt(inset, y), pt(bw - inset, y), grid)
+    }
+
+    // The wider ellipse covers the seating area. The inner circle is one seat.
+    let room_active = zone != RoomZone.ListeningOnly
+    let rx = bw * 0.355_f32
+    let ry = bh * 0.217_f32
+    let area = if room_active { sreq.ui_theme.accent_sky() } else { sreq.ui_theme.ink_muted() }
+    let edge = ui.canvas.StrokeStyle { width: 1.2_f32, ink: area.with_alpha(if room_active { 0.76_f32 } else { 0.12_f32 }) }
+    for k in 0..48u64 {
+        let a = k.to_f32() * TAU_F32 / 48.0_f32
+        let b = (k + 1u64).to_f32() * TAU_F32 / 48.0_f32
+        let p = pt(cx + rx * std.f32.cos(a), hy + ry * std.f32.sin(a))
+        let q = pt(cx + rx * std.f32.cos(b), hy + ry * std.f32.sin(b))
+        if room_active {
+            let outer = area.with_alpha(0.10_f32)
+            c.tri(pt(cx, hy), p, q, area.with_alpha(0.015_f32), outer, outer, 0u32)
+        }
+        if k % 2u64 == 0u64 { c.line(p, q, edge) }
+    }
+
+    // Mirrored monitors and their wavefronts, directed at the listener.
+    for side in 0..2u64 {
+        let sign = if side == 0u64 { 1.0_f32 } else { -1.0_f32 }
+        let x = cx - sign * bw * 0.315_f32
+        let y = bh * 0.19_f32
+        let u = if large { 1.4_f32 } else { 0.95_f32 }
+        let a = pt(x - sign * 11.0_f32 * u, y - 1.0_f32 * u)
+        let b = pt(x + sign * 2.0_f32 * u, y - 10.0_f32 * u)
+        let d = pt(x - sign * 3.0_f32 * u, y + 10.0_f32 * u)
+        let e = pt(x + sign * 10.0_f32 * u, y + 1.0_f32 * u)
+        let top = sreq.ui_theme.ink_muted()
+        let bottom = sreq.ui_theme.bg_elevated_top()
+        c.tri(a, b, e, top, top, bottom, 0u32)
+        c.tri(a, e, d, top, bottom, bottom, 0u32)
+        c.line(d, e, ui.canvas.StrokeStyle { width: 2.5_f32, ink: sreq.ui_theme.ink_primary(), caps: ui.CAP_ROUND })
+        for j in 0..6u64 {
+            let t = j.to_f32() / 6.0_f32
+            let wave = ui.canvas.StrokeStyle {
+                width: 1.3_f32
+                ink: sreq.ui_theme.accent_tungsten().with_alpha(0.6_f32 * (1.0_f32 - t) * (1.0_f32 - t))
+                caps: ui.CAP_ROUND
+            }
+            let start = if side == 0u64 { 0.22_f32 } else { PI_F32 - 1.34_f32 }
+            c.arc(pt(x, y), u * 19.0_f32 + t * bh * 0.44_f32, start, start + 1.12_f32, wave)
+        }
+    }
+
+    // Listening sweet-spot radial glow + crisp ring
+    let listen_active = zone == RoomZone.ListeningOnly || zone == RoomZone.Combined || zone == RoomZone.TruePlay
+    let center = pt(cx, hy)
+    if listen_active {
+        let core_fill = sreq.ui_theme.accent_mint().with_alpha(0.24_f32)
+        let edge_fill = sreq.ui_theme.accent_mint().with_alpha(0.05_f32)
+        let r = if large { 34.0_f32 } else { 21.0_f32 }
+        for k in 0..24u64 {
+            let a0 = k.to_f32() * (TAU_F32 / 24.0_f32)
+            let a1 = (k + 1u64).to_f32() * (TAU_F32 / 24.0_f32)
+            let p0 = pt(cx + r * std.f32.cos(a0), hy + r * std.f32.sin(a0))
+            let p1 = pt(cx + r * std.f32.cos(a1), hy + r * std.f32.sin(a1))
+            c.tri(center, p0, p1, core_fill, edge_fill, edge_fill, 0u32)
+        }
+        let lst = ui.canvas.StrokeStyle { width: 1.5_f32, ink: sreq.ui_theme.accent_mint() }
+        c.arc(center, r, 0.0_f32, TAU_F32, lst)
+    } else {
+        let lst = ui.canvas.StrokeStyle { width: 1.0_f32, ink: sreq.ui_theme.listen_outline_idle() }
+        c.arc(center, if large { 34.0_f32 } else { 21.0_f32 }, 0.0_f32, TAU_F32, lst)
+    }
+
+    // Listener head-and-shoulders icon
+    let body_st = ui.canvas.StrokeStyle { width: 1.5_f32, ink: sreq.ui_theme.shoulder_ink(), caps: ui.CAP_ROUND }
+    c.arc(pt(cx, hy + 13.5_f32), 11.5_f32, PI_F32 * 1.14_f32, PI_F32 * 1.86_f32, body_st)
+    let ink = sreq.ui_theme.ink_primary()
+    let hr = 6.2_f32
+    for k in 0..18u64 {
+        let a0 = k.to_f32() * (TAU_F32 / 18.0_f32)
+        let a1 = (k + 1u64).to_f32() * (TAU_F32 / 18.0_f32)
+        let p0 = pt(cx + hr * std.f32.cos(a0), hy + hr * std.f32.sin(a0))
+        let p1 = pt(cx + hr * std.f32.cos(a1), hy + hr * std.f32.sin(a1))
+        c.tri_solid(center, p0, p1, ink, 0u32)
+    }
+    let ear_st = ui.canvas.StrokeStyle { width: 1.5_f32, ink, caps: ui.CAP_ROUND }
+    c.line(pt(cx - 8.4_f32, hy), pt(cx - 6.2_f32, hy), ear_st)
+    c.line(pt(cx + 6.2_f32, hy), pt(cx + 8.4_f32, hy), ear_st)
+}
+
+pub fn room_map<Msg>(mut v: ui.View<Msg>, zone: RoomZone, w: f32) {
+    let h = 216.0_f32
+    let st = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_tile()), radius: 8.0_f32 })
+    v.stack("room_map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }, |mut v| {
+        v.canvas_static("room", ui.Size { w, h }, |mut c| { paint_room_base(mut c, zone) })
+        v.decorative()
+    })
+}
+
+priv fn paint_room_pulse(mut c: ui.canvas.Ctx, zone: RoomZone, phase: f32) {
+    let p = ui.clamp01(phase)
+    let p2 = (p + 0.5_f32) - std.f32.floor(p + 0.5_f32)
+    let cx = c.bounds.w * 0.5_f32
+    let hy = c.bounds.h * 0.65_f32
+    let listening_only = zone == RoomZone.ListeningOnly
+    let base_r: f32 = if listening_only { 24.0_f32 } else { 44.0_f32 }
+    let color: ui.Color = if listening_only { sreq.ui_theme.accent_mint() } else { sreq.ui_theme.accent_sky() }
+    let base_alpha: f32 = if listening_only { 0.65_f32 } else { 0.58_f32 }
+    let r1 = base_r * (1.0_f32 + 1.35_f32 * p)
+    let a1 = base_alpha * (1.0_f32 - p)
+    let st1 = ui.canvas.StrokeStyle { width: 1.4_f32, ink: color.with_alpha(a1) }
+    c.arc(pt(cx, hy), r1, 0.0_f32, TAU_F32, st1)
+
+    let r2 = base_r * (1.0_f32 + 1.35_f32 * p2)
+    let a2 = base_alpha * 0.6_f32 * (1.0_f32 - p2)
+    let st2 = ui.canvas.StrokeStyle { width: 1.0_f32, ink: color.with_alpha(a2) }
+    c.arc(pt(cx, hy), r2, 0.0_f32, TAU_F32, st2)
+}
+
+/// Top-down room & listening-position acoustic studio visualizer.
+pub fn room_position_visualizer<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    zone: RoomZone,
+    animate_phase: f32,
+) {
+    let w = sreq.ui_theme.ROOM_W
+    let h = sreq.ui_theme.ROOM_H
+    let box_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_tile())
+        border_w: 1.0_f32
+        border: .Some(sreq.ui_theme.border_subtle())
+        radius: 6.0_f32
+        clip_children: true
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: box_st }, |mut v| {
+        v.canvas_static("room", ui.Size { w, h }, |mut c| { paint_room_base(mut c, zone) })
+        v.decorative()
+        if animate_phase >= 0.0_f32 {
+            let phase: f32 = if animate_phase > 1.0_f32 { 1.0_f32 } else { animate_phase }
+            v.canvas("pulse", ui.Size { w, h }, |mut c, _t| { paint_room_pulse(mut c, zone, phase) })
+            v.decorative()
+        }
+    })
+}

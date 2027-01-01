@@ -1,0 +1,1483 @@
+namespace sreq.plist
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        b - 0x61u8 + 10u8
+    } else {
+        b - 0x41u8 + 10u8
+    }
+}
+
+fn hex_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1u64 < s.len() {
+        let hi = hex_nibble(s.byte(i))
+        let lo = hex_nibble(s.byte(i + 1u64))
+        out.push(hi * 16u8 + lo)
+        i += 2u64
+    }
+    out
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn val_eq(a: PlistValue, b: PlistValue) -> bool {
+    match (a, b) {
+        (.Dict(ea), .Dict(eb)) => {
+            if ea.len() != eb.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < ea.len() {
+                if ea[i].key != eb[i].key {
+                    return false
+                }
+                if !val_eq(ea[i].value, eb[i].value) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        (.Array(aa), .Array(ab)) => {
+            if aa.len() != ab.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < aa.len() {
+                if !val_eq(aa[i], ab[i]) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        (.Str(sa), .Str(sb)) => sa == sb
+        (.Int(ia), .Int(ib)) => ia == ib
+        (.Real(ra), .Real(rb)) => {
+            if std.f64.is_nan(ra) && std.f64.is_nan(rb) {
+                true
+            } else {
+                ra == rb
+            }
+        }
+        (.Bool(ba), .Bool(bb)) => ba == bb
+        (.Data(da), .Data(db)) => bytes_eq(da, db)
+        (.Date(da), .Date(db)) => da == db
+        (.Uid(ua), .Uid(ub)) => ua == ub
+        (.Null, .Null) => true
+        _ => false
+    }
+}
+
+fn decode_ok(bytes: [u8]) -> PlistValue {
+    let r = from_bytes(bytes)
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+fn decode_xml_str(xml: str) -> PlistValue {
+    decode_ok(std.bytes.of_str(xml))
+}
+
+fn encode_bin_ok(v: PlistValue) -> Vec<u8> {
+    let r = to_binary_bytes(v)
+    match r {
+        .Ok(bytes) => bytes
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+fn expect_decode_err(bytes: [u8]) -> str {
+    let r = from_bytes(bytes)
+    match r {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e
+    }
+}
+
+fn sample_root() -> PlistValue {
+    .Dict([
+        PlistEntry { key: "string", value: .Str("Hello & <world> \"quotes\" 'apos' — ümläut 😀") },
+        PlistEntry { key: "empty_string", value: .Str("") },
+        PlistEntry { key: "int_pos", value: .Int(42) },
+        PlistEntry { key: "int_neg", value: .Int(-1234567890123) },
+        PlistEntry { key: "int_max", value: .Int(9223372036854775807) },
+        PlistEntry { key: "int_min", value: .Int((0x8000000000000000u64).to_i64()) },
+        PlistEntry { key: "real", value: .Real(-2.5) },
+        PlistEntry { key: "real_zero", value: .Real(0.0) },
+        PlistEntry { key: "real_small", value: .Real(0.000123456789) },
+        PlistEntry { key: "real_big", value: .Real(123456.789) },
+        PlistEntry { key: "real_tenth", value: .Real(0.1) },
+        PlistEntry { key: "bool_true", value: .Bool(true) },
+        PlistEntry { key: "bool_false", value: .Bool(false) },
+        PlistEntry { key: "data", value: .Data([0u8, 1u8, 2u8, 254u8, 255u8, 104u8, 105u8]) },
+        PlistEntry { key: "empty_data", value: .Data([]) },
+        PlistEntry { key: "date", value: .Date("2024-02-29T12:34:56Z") },
+        PlistEntry { key: "date_epoch", value: .Date("1970-01-01T00:00:00Z") },
+        PlistEntry { key: "uid", value: .Uid(42) },
+        PlistEntry { key: "uid_big", value: .Uid(72623859790382856) },
+        PlistEntry { key: "array", value: .Array([
+            .Int(1),
+            .Str("two"),
+            .Bool(true),
+            .Dict([PlistEntry { key: "inner", value: .Str("nested & <escaped>") }]),
+        ]) },
+        PlistEntry { key: "empty_array", value: .Array([]) },
+        PlistEntry { key: "empty_dict", value: .Dict([]) },
+    ])
+}
+
+fn rich_binary_root() -> PlistValue {
+    let entries: Vec<PlistEntry> = []
+    let i: u64 = 0
+    while i < 20u64 {
+        let key = "k"
+        std.text.push_u64(mut key, i)
+        let v: PlistValue = if i % 3u64 == 0u64 {
+            .Int(i.to_i64() - 10i64)
+        } else if i % 3u64 == 1u64 {
+            .Real(i.to_f64() * 0.125)
+        } else {
+            .Str("value")
+        }
+        entries.push(PlistEntry { key: key, value: v })
+        i += 1u64
+    }
+    let big_array: Vec<PlistValue> = []
+    let j: u64 = 0
+    while j < 17u64 {
+        big_array.push(.Int(j.to_i64()))
+        j += 1u64
+    }
+    let big_data: Vec<u8> = []
+    let d: u64 = 0
+    while d < 24u64 {
+        big_data.push((d * 11u64).to_u8())
+        d += 1u64
+    }
+    let long_ascii = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let long_unicode = "Grüße aus München — 日本語テキスト — 🎛️🔊"
+    .Dict([
+        PlistEntry { key: "nested", value: .Dict([
+            PlistEntry { key: "level2", value: .Dict([
+                PlistEntry { key: "level3", value: .Array([
+                    .Str("deep"),
+                    .Int(-1),
+                    .Real(3.141592653589793),
+                    .Bool(false),
+                    .Data([9u8, 8u8, 7u8]),
+                    .Date("2001-01-01T00:00:00Z"),
+                    .Uid(7),
+                    .Null,
+                ]) },
+            ]) },
+        ]) },
+        PlistEntry { key: "long_ascii", value: .Str(long_ascii) },
+        PlistEntry { key: "long_unicode", value: .Str(long_unicode) },
+        PlistEntry { key: "big_data", value: .Data(big_data) },
+        PlistEntry { key: "big_array", value: .Array(big_array) },
+        PlistEntry { key: "big_dict", value: .Dict(entries) },
+        PlistEntry { key: "uint8", value: .Uid(255) },
+        PlistEntry { key: "uint16", value: .Uid(65535) },
+        PlistEntry { key: "uint32", value: .Uid(4294967295) },
+        PlistEntry { key: "uint64", value: .Uid(0x0102030405060708) },
+    ])
+}
+
+const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
+// Generated by Python 3.12 plistlib.dumps(obj, fmt=FMT_BINARY) for interoperability testing.
+const PYTHON_BPLIST_HEX: str = "62706c6973743030db0102030405060708090a0b0c0d191a1b1c1d1e1f2032557469746c65566e6573746564536e65675362696755666c6f61745474696e7954646174615464617465546c6f6e67556172723136537569646e0047007200fc00df006500202014002065e5672c8a9e0020d83dde00d40e0f1011121617185161516251635164a31314151001100210030908a013ffffffffffffffd613002000000000007b23400921fb54442d182301a56e1fc2f8f3594f1020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3341c5c858b80000005f102878787878787878787878787878787878787878787878787878787878787878787878787878787878af10142113141522232425262728292a2b2c2d2e2f30311000100410051006100710081009100a100b100c100d100e100f10101011101210138112340008001f0025002c00300034003a003f00440049004e005400580075007e0080008200840086008a008c008e0090009100920093009c00a500ae00b700da00e3010e012501270129012b012d012f01310133013501370139013b013d013f0141014301450147000000000000020100000000000000330000000000000000000000000000014a"
+
+// ---------------------------------------------------------------------------
+// XML round-trip and decoding
+// ---------------------------------------------------------------------------
+
+test "xml_round_trip_preserves_all_values" {
+    let root = sample_root()
+    let xml1 = to_xml_string(root)
+    assert xml1.starts_with(XML_DECL)
+    assert xml1.contains("<!DOCTYPE plist PUBLIC")
+    assert xml1.contains("<plist version=\"1.0\">")
+    assert xml1.contains("&amp;")
+    assert xml1.contains("&lt;world&gt;")
+    assert xml1.contains("<key>string</key>")
+    assert xml1.contains("<true/>")
+    assert xml1.contains("<false/>")
+    assert xml1.contains("<data>")
+    assert xml1.contains("<date>2024-02-29T12:34:56Z</date>")
+    assert xml1.contains("<key>CF$$UID</key>")
+
+    let parsed1 = decode_ok(std.bytes.of_str(xml1))
+    assert val_eq(root, parsed1)
+
+    let xml2 = to_xml_string(parsed1)
+    assert xml1 == xml2
+    let parsed2 = decode_ok(std.bytes.of_str(xml2))
+    assert val_eq(root, parsed2)
+}
+
+test "xml_decoder_handles_entities_comments_bom_and_whitespace" {
+    let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- leading comment -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<?pi ignored?>
+<plist version="1.0">
+  <!-- inside plist -->
+  <dict>
+    <key>a</key>
+    <string>Fish &amp; Chips &lt;3 &gt; &quot;x&quot; &apos;y&apos; &#65; &#x42; &#x1F600;</string>
+    <key>multiline</key>
+    <string>line1
+line2</string>
+    <key>hexint</key>
+    <integer>0x10</integer>
+    <key>negint</key>
+    <integer>
+      -42
+    </integer>
+    <key>real</key>
+    <real> 1.5e3 </real>
+    <key>realspecial</key>
+    <real>nan</real>
+    <key>data</key>
+    <data>
+      SGVs
+      bG8=
+    </data>
+    <key>emptydata</key>
+    <data/>
+    <key>emptystring</key>
+    <string/>
+    <key>true</key>
+    <true></true>
+    <key>false</key>
+    <false/>
+    <key>emptyarray</key>
+    <array/>
+    <key>emptydict</key>
+    <dict/>
+    <key>array</key>
+    <array>
+      <integer>1</integer>
+      <string>x</string>
+    </array>
+  </dict>
+</plist>
+"""
+    // UTF-8 BOM prefix
+    let with_bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    with_bom.push_bytes(std.bytes.of_str(xml))
+    let root = decode_ok(with_bom)
+    let dict_part = as_dict(root)
+    match dict_part {
+        .Some(entries) => assert entries.len() == 14u64,
+        .None => assert false
+    }
+    let a = dict_get(root, "a")
+    match a {
+        .Some(.Str(s)) => assert s == "Fish & Chips <3 > \"x\" 'y' A B 😀",
+        _ => assert false
+    }
+    let ml = dict_get(root, "multiline")
+    match ml {
+        .Some(.Str(s)) => assert s == "line1\nline2",
+        _ => assert false
+    }
+    assert (as_i64(dict_get(root, "hexint") ?? .Null) ?? 0) == 16
+    assert (as_i64(dict_get(root, "negint") ?? .Null) ?? 0) == -42
+    assert (as_f64(dict_get(root, "real") ?? .Null) ?? 0.0) == 1500.0
+    let nanv = as_f64(dict_get(root, "realspecial") ?? .Null) ?? 0.0
+    assert std.f64.is_nan(nanv)
+    let data_v = dict_get(root, "data") ?? .Null
+    let data_slice = as_data(data_v)
+    match data_slice {
+        .Some(bs) => assert bytes_eq(bs, std.bytes.of_str("Hello")),
+        .None => assert false
+    }
+    match dict_get(root, "emptydata") {
+        .Some(.Data(bs)) => assert bs.len() == 0u64,
+        _ => assert false
+    }
+    match dict_get(root, "emptystring") {
+        .Some(.Str(s)) => assert s == "",
+        _ => assert false
+    }
+    assert (as_bool(dict_get(root, "true") ?? .Null) ?? false) == true
+    assert (as_bool(dict_get(root, "false") ?? .Null) ?? true) == false
+    match dict_get(root, "emptyarray") {
+        .Some(.Array(items)) => assert items.len() == 0u64,
+        _ => assert false
+    }
+    match dict_get(root, "emptydict") {
+        .Some(.Dict(es)) => assert es.len() == 0u64,
+        _ => assert false
+    }
+    let arr = dict_get(root, "array") ?? .Null
+    assert array_len(arr) == 2u64
+    match array_get(arr, 0u64) {
+        .Some(.Int(n)) => assert n == 1,
+        _ => assert false
+    }
+}
+
+test "xml_decoder_accepts_bare_root_value_and_tabs" {
+    let xml = "<dict>\n\t<key>name</key>\n\t<string>room correct</string>\n\t<key>preamp</key>\n\t<real>-2</real>\n</dict>"
+    let root = decode_xml_str(xml)
+    let name = dict_get(root, "name") ?? .Null
+    match as_str(name) {
+        .Some(s) => assert s == "room correct",
+        .None => assert false
+    }
+    let preamp = as_f64(dict_get(root, "preamp") ?? .Null) ?? 0.0
+    assert preamp == -2.0
+}
+
+test "xml_decoder_cf_uid_dict_decodes_to_uid" {
+    let xml = "<array><dict><key>CF$$UID</key><integer>5</integer></dict><dict><key>other</key><integer>5</integer></dict></array>"
+    let root = decode_xml_str(xml)
+    let arr = root
+    assert array_len(arr) == 2u64
+    match array_get(arr, 0u64) {
+        .Some(.Uid(u)) => assert u == 5u64,
+        _ => assert false
+    }
+    match array_get(arr, 1u64) {
+        .Some(.Dict(es)) => assert es.len() == 1u64,
+        _ => assert false
+    }
+}
+
+test "xml_decoder_reports_errors" {
+    assert expect_decode_err(std.bytes.of_str("<plist><dict><key>a</key></dict></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><dict><key>a</key><string>x</dict></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><array><string>x</array></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><data>!!!notbase64!!!</data></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><integer>12x</integer></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><dict>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><unknown/></plist>")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("<plist><date>not-a-date</date></plist>")).len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Binary round-trip and decoding
+// ---------------------------------------------------------------------------
+
+test "binary_round_trip_preserves_all_values" {
+    let root = rich_binary_root()
+    let bin1 = encode_bin_ok(root)
+    assert bin1.len() > 40u64
+    let magic = std.bytes.of_str("bplist00")
+    assert bytes_eq(bin1[0u64..8u64], magic)
+
+    let parsed1 = decode_ok(bin1)
+    assert val_eq(root, parsed1)
+
+    let bin2 = encode_bin_ok(parsed1)
+    assert bytes_eq(bin1, bin2)
+    let parsed2 = decode_ok(bin2)
+    assert val_eq(root, parsed2)
+}
+
+test "binary_round_trip_sample_root_and_nan_inf" {
+    let root = sample_root()
+    let bin = encode_bin_ok(root)
+    let parsed = decode_ok(bin)
+    assert val_eq(root, parsed)
+    let nan_val: PlistValue = .Real(std.f64.NAN)
+    let inf_val: PlistValue = .Real(std.f64.NEG_INFINITY)
+    let pair: PlistValue = .Array([nan_val, inf_val])
+    let bytes = encode_bin_ok(pair)
+    let back = decode_ok(bytes)
+    match back {
+        .Array(items) => {
+            assert items.len() == 2u64
+            match items[0u64] {
+                .Real(f) => assert std.f64.is_nan(f),
+                _ => assert false
+            }
+            match items[1u64] {
+                .Real(f) => assert std.f64.is_infinite(f) && f < 0.0,
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "binary_extended_length_headers_are_used" {
+    // Array of 20 items: marker 0xAF followed by int object 0x10 0x14.
+    let arr_items: Vec<PlistValue> = []
+    let i: u64 = 0
+    while i < 20u64 {
+        arr_items.push(.Int(i.to_i64()))
+        i += 1u64
+    }
+    let arr: PlistValue = .Array(arr_items)
+    let bin_a = encode_bin_ok(arr)
+    // offset 8 is the root object (header is 8 bytes)
+    assert bin_a[8u64] == 0xAFu8
+    assert bin_a[9u64] == 0x10u8
+    assert bin_a[10u64] == 20u8
+    let back_a = decode_ok(bin_a)
+    assert array_len(back_a) == 20u64
+    assert (as_i64(array_get(back_a, 19u64) ?? .Null) ?? 0) == 19
+
+    // Dict with 16 entries: marker 0xDF followed by int object 0x10 0x10.
+    let entries: Vec<PlistEntry> = []
+    let j: u64 = 0
+    while j < 16u64 {
+        let k = "key"
+        std.text.push_u64(mut k, j)
+        entries.push(PlistEntry { key: k, value: .Int(j.to_i64()) })
+        j += 1u64
+    }
+    let dict: PlistValue = .Dict(entries)
+    let bin_d = encode_bin_ok(dict)
+    assert bin_d[8u64] == 0xDFu8
+    assert bin_d[9u64] == 0x10u8
+    assert bin_d[10u64] == 16u8
+    let back_d = decode_ok(bin_d)
+    assert dict_len(back_d) == 16u64
+    assert (as_i64(dict_get(back_d, "key15") ?? .Null) ?? 0) == 15
+
+    // ASCII string of 20 chars: marker 0x5F 0x10 0x14.
+    let s20 = "abcdefghijklmnopqrst"
+    let sval: PlistValue = .Str(s20.clone())
+    let bin_s = encode_bin_ok(sval)
+    assert bin_s[8u64] == 0x5Fu8
+    assert bin_s[9u64] == 0x10u8
+    assert bin_s[10u64] == 20u8
+    let back_s = decode_ok(bin_s)
+    match as_str(back_s) {
+        .Some(s) => assert s == s20,
+        .None => assert false
+    }
+
+    // Data of 20 bytes: marker 0x4F 0x10 0x14.
+    let data20: Vec<u8> = []
+    let d: u64 = 0
+    while d < 20u64 {
+        data20.push(d.to_u8())
+        d += 1u64
+    }
+    let dval: PlistValue = .Data(data20.clone())
+    let bin_data = encode_bin_ok(dval)
+    assert bin_data[8u64] == 0x4Fu8
+    assert bin_data[9u64] == 0x10u8
+    assert bin_data[10u64] == 20u8
+    let back_data = decode_ok(bin_data)
+    match as_data(back_data) {
+        .Some(bs) => assert bytes_eq(bs, data20),
+        .None => assert false
+    }
+
+    // 16 non-ASCII BMP chars force extended UTF-16 length: marker 0x6F 0x10 0x10.
+    let u16s = "éééééééééééééééé"
+    let uval: PlistValue = .Str(u16s.clone())
+    let bin_u = encode_bin_ok(uval)
+    assert bin_u[8u64] == 0x6Fu8
+    assert bin_u[9u64] == 0x10u8
+    assert bin_u[10u64] == 16u8
+    let back_u = decode_ok(bin_u)
+    match as_str(back_u) {
+        .Some(s) => assert s == u16s,
+        .None => assert false
+    }
+}
+
+test "binary_utf16be_string_encoding_and_decoding" {
+    let inner = "Grüße — 日本語 — 𝄞"
+    let value: PlistValue = .Array([
+        .Str(inner),
+        .Str("plain-ascii"),
+        .Str(""),
+        .Str("é"),
+    ])
+    let bytes = encode_bin_ok(value)
+    let back = decode_ok(bytes)
+    assert val_eq(value, back)
+}
+
+test "binary_decoder_handles_f32_real_small_ints_and_null" {
+    // Handcrafted bplist00: array of
+    //   [1.5f32, 256 (2-byte int), 4294967295 (4-byte int),
+    //    -1 (8-byte int), null, uid(0x1234)]
+    // Offsets:
+    //   id0 offset 8  : A6 01 02 03 04 05 06      (array count 6, refs 1..6)
+    //   id1 offset 15 : 22 3F C0 00 00            (f32 1.5)
+    //   id2 offset 20 : 11 01 00                  (int 256)
+    //   id3 offset 23 : 12 FF FF FF FF            (int 4294967295)
+    //   id4 offset 28 : 13 FF FF FF FF FF FF FF FF (int -1)
+    //   id5 offset 37 : 00                        (null)
+    //   id6 offset 38 : 81 12 34                  (uid 0x1234)
+    //   offset table at 41: [08, 0F, 14, 17, 1C, 25, 26]
+    let bytes: Vec<u8> = [
+        0x62u8, 0x70u8, 0x6Cu8, 0x69u8, 0x73u8, 0x74u8, 0x30u8, 0x30u8,
+        0xA6u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+        0x22u8, 0x3Fu8, 0xC0u8, 0x00u8, 0x00u8,
+        0x11u8, 0x01u8, 0x00u8,
+        0x12u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x13u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x00u8,
+        0x81u8, 0x12u8, 0x34u8,
+        0x08u8, 0x0Fu8, 0x14u8, 0x17u8, 0x1Cu8, 0x25u8, 0x26u8,
+        // trailer (32 bytes): 6 zero bytes, offset_int_size=1, ref_size=1,
+        // num_objects=7, top=0, offset_table_offset=41
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x29u8,
+    ]
+    let root = decode_ok(bytes)
+    assert array_len(root) == 6u64
+    match array_get(root, 0u64) {
+        .Some(.Real(f)) => assert f == 1.5,
+        _ => assert false
+    }
+    assert (as_i64(array_get(root, 1u64) ?? .Null) ?? 0) == 256
+    assert (as_i64(array_get(root, 2u64) ?? .Null) ?? 0) == 4294967295
+    assert (as_i64(array_get(root, 3u64) ?? .Null) ?? 0) == -1
+    assert is_null(array_get(root, 4u64) ?? .Int(0))
+    match array_get(root, 5u64) {
+        .Some(.Uid(u)) => assert u == 0x1234u64,
+        _ => assert false
+    }
+}
+
+test "binary_decoder_handles_single_null_top_object" {
+    let bytes: Vec<u8> = [
+        0x62u8, 0x70u8, 0x6Cu8, 0x69u8, 0x73u8, 0x74u8, 0x30u8, 0x30u8,
+        0x00u8,
+        0x08u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x09u8,
+    ]
+    let root = decode_ok(bytes)
+    assert is_null(root)
+    let xml = to_xml_string(root)
+    // Null maps to an empty string in XML (XML plist has no null type).
+    assert xml.contains("<string></string>")
+}
+
+test "binary_decoder_reports_errors" {
+    assert expect_decode_err(std.bytes.of_str("bplist")).len() > 0u64
+    assert expect_decode_err(std.bytes.of_str("bplist01")).len() > 0u64
+    // Truncated valid prefix
+    let valid = encode_bin_ok(sample_root())
+    let truncated = valid[0u64..valid.len() - 5u64].to_vec()
+    assert expect_decode_err(truncated).len() > 0u64
+    // Corrupt trailer width
+    let bad = encode_bin_ok(sample_root())
+    let n = bad.len()
+    bad[n - 26u64] = 3u8
+    assert expect_decode_err(bad).len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary / array helper behaviour
+// ---------------------------------------------------------------------------
+
+test "dict_and_array_helpers_mutate_in_place" {
+    let d: PlistValue = .Dict([
+        PlistEntry { key: "a", value: .Int(1) },
+        PlistEntry { key: "b", value: .Str("two") },
+    ])
+    assert dict_len(d) == 2u64
+    assert dict_contains(d, "a")
+    assert !dict_contains(d, "zzz")
+    assert dict_set(mut d, "a", .Int(10))
+    assert dict_len(d) == 2u64
+    assert dict_set(mut d, "c", .Bool(true))
+    assert dict_len(d) == 3u64
+    let keys = dict_keys(d)
+    assert keys.len() == 3u64
+    assert keys[0u64] == "a"
+    assert keys[1u64] == "b"
+    assert keys[2u64] == "c"
+    assert (as_i64(dict_get(d, "a") ?? .Null) ?? 0) == 10
+    let removed = dict_remove(mut d, "b")
+    match removed {
+        .Some(.Str(s)) => assert s == "two",
+        _ => assert false
+    }
+    assert !dict_contains(d, "b")
+    assert dict_len(d) == 2u64
+    match dict_remove(mut d, "missing") {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    // dict_set on a non-dict returns false and leaves the value unchanged
+    let not_dict: PlistValue = .Array([.Int(1), .Int(2), .Int(3)])
+    let mutated = dict_set(mut not_dict, "a", .Int(1))
+    assert !mutated
+    assert array_len(not_dict) == 3u64
+    // as_* accessors
+    assert (as_f64(.Int(7)) ?? 0.0) == 7.0
+    assert (as_i64(.Int(-7)) ?? 0) == -7
+    assert as_i64(.Real(1.0)).is_none()
+    assert (as_u64(.Int(7)) ?? 0) == 7u64
+    assert as_u64(.Int(-1)).is_none()
+    assert (as_bool(.Bool(true)) ?? false) == true
+    match as_str(.Str("hi")) {
+        .Some(s) => assert s == "hi",
+        .None => assert false
+    }
+    match as_data(.Data([1u8, 2u8])) {
+        .Some(bs) => assert bs.len() == 2u64,
+        .None => assert false
+    }
+}
+
+test "array_helpers_mutate_in_place" {
+    let arr: PlistValue = .Array([.Int(1), .Int(2), .Int(3)])
+    assert array_len(arr) == 3u64
+    assert array_push(mut arr, .Int(4))
+    assert array_len(arr) == 4u64
+    assert array_set(mut arr, 1u64, .Str("two"))
+    match array_get(arr, 1u64) {
+        .Some(.Str(s)) => assert s == "two",
+        _ => assert false
+    }
+    let removed = array_remove(mut arr, 0u64)
+    match removed {
+        .Some(.Int(n)) => assert n == 1,
+        _ => assert false
+    }
+    assert array_len(arr) == 3u64
+    assert array_insert(mut arr, 0u64, .Bool(true))
+    assert array_len(arr) == 4u64
+    match array_get(arr, 0u64) {
+        .Some(.Bool(b)) => assert b == true,
+        _ => assert false
+    }
+    let popped = array_pop(mut arr)
+    match popped {
+        .Some(.Int(n)) => assert n == 4,
+        _ => assert false
+    }
+    assert array_len(arr) == 3u64
+    assert !array_set(mut arr, 99u64, .Int(0))
+    assert !array_insert(mut arr, 99u64, .Int(0))
+    match array_pop(mut arr) {
+        .Some(_) => {}
+        .None => assert false
+    }
+    match array_pop(mut arr) {
+        .Some(_) => {}
+        .None => assert false
+    }
+    match array_pop(mut arr) {
+        .Some(_) => {}
+        .None => assert false
+    }
+    match array_pop(mut arr) {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    let not_arr: PlistValue = .Dict([])
+    assert !array_push(mut not_arr, .Int(1))
+    assert array_len(not_arr) == 0u64
+}
+
+test "chained_nested_mutation_via_get_set" {
+    let nested: PlistValue = .Dict([
+        PlistEntry { key: "models", value: .Array([
+            .Dict([
+                PlistEntry { key: "type", value: .Str("SSOutputDeviceModelSource") },
+            ]),
+        ]) },
+    ])
+    let models = dict_get(nested, "models") ?? .Null
+    let model = array_get(models, 0u64) ?? .Null
+    let m = model
+    assert dict_set(mut m, "uuid", .Str("SystemOutputUUID"))
+    let arr = models
+    assert array_set(mut arr, 0u64, move m)
+    let root = nested
+    assert dict_set(mut root, "models", move arr)
+    let v = dict_get(root, "models") ?? .Null
+    match array_get(v, 0u64) {
+        .Some(inner) => {
+            let uuid = dict_get(inner, "uuid") ?? .Null
+            match as_str(uuid) {
+                .Some(s) => assert s == "SystemOutputUUID",
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Realistic SoundSource Models.plist / Presets.plist structures
+// ---------------------------------------------------------------------------
+
+const MODELS_XML: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>models</key>
+	<array>
+		<dict>
+			<key>type</key>
+			<string>SSOutputDeviceModelSource</string>
+			<key>uuid</key>
+			<string>SystemOutputUUID</string>
+			<key>effects</key>
+			<array>
+				<dict>
+					<key>enabled</key>
+					<true/>
+					<key>name</key>
+					<string>Headphone EQ</string>
+					<key>nodeDescriptor</key>
+					<string>com.rogueamoeba.Headphone EQ</string>
+					<key>type</key>
+					<string>SSHeadphoneEQModel</string>
+					<key>uuid</key>
+					<string>EXISTING-EFFECT-UUID</string>
+					<key>version</key>
+					<integer>1</integer>
+					<key>nodeSettings</key>
+					<dict>
+						<key>bands</key>
+						<array>
+							<dict>
+								<key>enabled</key>
+								<true/>
+								<key>freq</key>
+								<real>100.0</real>
+								<key>gain</key>
+								<real>1.5</real>
+								<key>q</key>
+								<real>0.71</real>
+								<key>slope</key>
+								<real>0.0</real>
+								<key>type</key>
+								<integer>1</integer>
+							</dict>
+							<dict>
+								<key>enabled</key>
+								<true/>
+								<key>freq</key>
+								<real>63.0</real>
+								<key>gain</key>
+								<real>-5.0</real>
+								<key>q</key>
+								<real>4.5</real>
+								<key>slope</key>
+								<real>0.0</real>
+								<key>type</key>
+								<integer>2</integer>
+							</dict>
+							<dict>
+								<key>enabled</key>
+								<true/>
+								<key>freq</key>
+								<real>8000.0</real>
+								<key>gain</key>
+								<real>-1.5</real>
+								<key>q</key>
+								<real>0.71</real>
+								<key>slope</key>
+								<real>0.0</real>
+								<key>type</key>
+								<integer>3</integer>
+							</dict>
+						</array>
+						<key>custom</key>
+						<false/>
+						<key>name</key>
+						<string>room correct</string>
+						<key>preamp</key>
+						<real>-2.0</real>
+						<key>provider</key>
+						<string>Manual</string>
+					</dict>
+				</dict>
+			</array>
+		</dict>
+		<dict>
+			<key>type</key>
+			<string>SSOutputDeviceModelSource</string>
+			<key>uuid</key>
+			<string>OtherDeviceUUID</string>
+			<key>effects</key>
+			<array/>
+		</dict>
+	</array>
+</dict>
+</plist>
+"""
+
+const PRESETS_XML: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>type</key>
+		<string>SSPresetGroup</string>
+		<key>uuid</key>
+		<string>com.rogueamoeba.Headphone EQ</string>
+		<key>presets</key>
+		<array/>
+	</dict>
+</array>
+</plist>
+"""
+
+fn find_output_model(root: PlistValue) -> Option<PlistValue> {
+    let models_v = dict_get(root, "models") ?? .Null
+    let models = as_array(models_v) ?? []
+    let first_output: Option<u64> = .None
+    let i: u64 = 0
+    while i < models.len() {
+        let item = models[i]
+        let type_v = dict_get(item, "type") ?? .Null
+        let type_ok = match as_str(type_v) {
+            .Some(s) => s == "SSOutputDeviceModelSource",
+            .None => false
+        }
+        if type_ok {
+            let uuid_v = dict_get(item, "uuid") ?? .Null
+            let is_sys = match as_str(uuid_v) {
+                .Some(s) => s == "SystemOutputUUID",
+                .None => false
+            }
+            if is_sys {
+                return .Some(item.clone())
+            }
+            if first_output.is_none() {
+                first_output = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    match first_output {
+        .Some(idx) => .Some(models[idx].clone()),
+        .None => .None
+    }
+}
+
+fn find_effect_by_descriptor(root: PlistValue, descriptor: str) -> Option<PlistValue> {
+    let model = find_output_model(root)?
+    let effects_v = dict_get(model, "effects") ?? .Null
+    let effects = as_array(effects_v) ?? []
+    let i: u64 = 0
+    while i < effects.len() {
+        let item = effects[i]
+        let desc_v = dict_get(item, "nodeDescriptor") ?? .Null
+        let match_desc = match as_str(desc_v) {
+            .Some(s) => s == descriptor,
+            .None => false
+        }
+        if match_desc {
+            return .Some(item.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn parse_bands_like_rust(settings: PlistValue) -> (u64, f64, u64) {
+    let bands_v = dict_get(settings, "bands") ?? .Null
+    let bands = as_array(bands_v) ?? []
+    let out_count: u64 = 0
+    let sum_freq: f64 = 0.0
+    let type_code: u64 = 0
+    for b in bands {
+        let enabled_v = dict_get(b, "enabled") ?? .Bool(true)
+        let enabled = as_bool(enabled_v) ?? true
+        let freq_v = dict_get(b, "freq") ?? .Null
+        let freq = as_f64(freq_v) ?? 0.0
+        let gain_v = dict_get(b, "gain") ?? .Null
+        let _gain = as_f64(gain_v) ?? 0.0
+        let q_v = dict_get(b, "q") ?? .Null
+        let _q = as_f64(q_v) ?? 1.0
+        let type_v = dict_get(b, "type") ?? .Int(2)
+        let tc = as_i64(type_v) ?? 2
+        if enabled && freq > 0.0 {
+            out_count += 1u64
+            sum_freq += freq
+            type_code = tc.to_u64()
+        }
+    }
+    (out_count, sum_freq, type_code)
+}
+
+test "parse_realistic_models_plist_matches_soundsource_fixture" {
+    let root = decode_xml_str(MODELS_XML)
+    let root_dict = as_dict(root)
+    match root_dict {
+        .Some(es) => assert es.len() == 1u64,
+        .None => assert false
+    }
+    let model = find_output_model(root)
+    match model {
+        .Some(m) => {
+            let uuid_v = dict_get(m, "uuid") ?? .Null
+            match as_str(uuid_v) {
+                .Some(s) => assert s == "SystemOutputUUID",
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let effect = find_effect_by_descriptor(root, "com.rogueamoeba.Headphone EQ")
+    match effect {
+        .Some(e) => {
+            let enabled = as_bool(dict_get(e, "enabled") ?? .Null) ?? false
+            assert enabled
+            let type_v = dict_get(e, "type") ?? .Null
+            match as_str(type_v) {
+                .Some(s) => assert s == "SSHeadphoneEQModel",
+                .None => assert false
+            }
+            let settings_v = dict_get(e, "nodeSettings") ?? .Null
+            let name_v = dict_get(settings_v, "name") ?? .Null
+            match as_str(name_v) {
+                .Some(s) => assert s == "room correct",
+                .None => assert false
+            }
+            let preamp = as_f64(dict_get(settings_v, "preamp") ?? .Null) ?? 0.0
+            assert preamp == -2.0
+            let custom = as_bool(dict_get(settings_v, "custom") ?? .Bool(true)) ?? true
+            assert !custom
+            let stats = parse_bands_like_rust(settings_v)
+            assert stats.0 == 3u64
+            assert stats.1 == 8163.0
+            assert stats.2 == 3u64
+            let bands = as_array(dict_get(settings_v, "bands") ?? .Null) ?? []
+            assert bands.len() == 3u64
+            assert (as_i64(dict_get(bands[0u64], "type") ?? .Null) ?? 0) == 1
+            assert (as_i64(dict_get(bands[1u64], "type") ?? .Null) ?? 0) == 2
+            assert (as_i64(dict_get(bands[2u64], "type") ?? .Null) ?? 0) == 3
+            assert (as_f64(dict_get(bands[1u64], "gain") ?? .Null) ?? 0.0) == -5.0
+        }
+        .None => assert false
+    }
+    // Binary round trip of the realistic document
+    let bin = encode_bin_ok(root)
+    let back = decode_ok(bin)
+    assert val_eq(root, back)
+    let xml2 = to_xml_string(back)
+    let reparsed = decode_xml_str(xml2)
+    assert val_eq(root, reparsed)
+}
+
+test "update_models_effect_like_soundsource_preserves_and_mutates" {
+    let root = decode_xml_str(MODELS_XML)
+    // Build node_settings dict matching build_node_settings(name, preamp, bands)
+    let bands: Vec<PlistValue> = []
+    let specs: Vec<(f64, f64, f64, i64)> = [
+        (110.0, 2.0, 0.71, 1),
+        (64.0, -6.5, 4.2, 2),
+        (4500.0, -1.8, 0.71, 3),
+    ]
+    for sp in specs {
+        bands.push(.Dict([
+            PlistEntry { key: "enabled", value: .Bool(true) },
+            PlistEntry { key: "freq", value: .Real(sp.0) },
+            PlistEntry { key: "gain", value: .Real(sp.1) },
+            PlistEntry { key: "q", value: .Real(sp.2) },
+            PlistEntry { key: "slope", value: .Real(0.0) },
+            PlistEntry { key: "type", value: .Int(sp.3) },
+        ]))
+    }
+    let settings: PlistValue = .Dict([
+        PlistEntry { key: "bands", value: .Array(bands) },
+        PlistEntry { key: "custom", value: .Bool(false) },
+        PlistEntry { key: "name", value: .Str("Silent Room EQ · Studio House · Kombiniert") },
+        PlistEntry { key: "preamp", value: .Real(-2.5) },
+        PlistEntry { key: "provider", value: .Str("Manual") },
+    ])
+
+    // Take root apart, mutate output model's Headphone EQ effect, put it back.
+    let models_v = dict_get(root, "models") ?? .Null
+    let models_arr = as_array(models_v) ?? []
+    assert models_arr.len() == 2u64
+    let model = array_get(models_v, 0u64) ?? .Null
+    let effects_v = dict_get(model, "effects") ?? .Null
+    let effects_arr = as_array(effects_v) ?? []
+    assert effects_arr.len() == 1u64
+    let effect = array_get(effects_v, 0u64) ?? .Null
+    let effect_mut = effect
+    assert dict_set(mut effect_mut, "enabled", .Bool(true))
+    assert dict_set(mut effect_mut, "nodeSettings", move settings)
+    assert array_set(mut effects_v, 0u64, move effect_mut)
+    let model_mut = model
+    assert dict_set(mut model_mut, "effects", move effects_v)
+    assert array_set(mut models_v, 0u64, move model_mut)
+    let root_mut = root
+    assert dict_set(mut root_mut, "models", move models_v)
+
+    let xml = to_xml_string(root_mut)
+    let reparsed = decode_xml_str(xml)
+    let effect2 = find_effect_by_descriptor(reparsed, "com.rogueamoeba.Headphone EQ")
+    match effect2 {
+        .Some(e) => {
+            let enabled = as_bool(dict_get(e, "enabled") ?? .Null) ?? false
+            assert enabled
+            let settings_v = dict_get(e, "nodeSettings") ?? .Null
+            let preamp = as_f64(dict_get(settings_v, "preamp") ?? .Null) ?? 0.0
+            assert preamp == -2.5
+            let stats = parse_bands_like_rust(settings_v)
+            assert stats.0 == 3u64
+            assert stats.1 == 4674.0
+            assert stats.2 == 3u64
+            let bands_v = as_array(dict_get(settings_v, "bands") ?? .Null) ?? []
+            assert (as_i64(dict_get(bands_v[0u64], "type") ?? .Null) ?? 0) == 1
+            assert (as_f64(dict_get(bands_v[1u64], "gain") ?? .Null) ?? 0.0) == -6.5
+            assert (as_f64(dict_get(bands_v[2u64], "freq") ?? .Null) ?? 0.0) == 4500.0
+            let name_v = dict_get(settings_v, "name") ?? .Null
+            match as_str(name_v) {
+                .Some(s) => assert s == "Silent Room EQ · Studio House · Kombiniert",
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    // Model 2 effects array untouched
+    let models2_v = dict_get(reparsed, "models") ?? .Null
+    let model2_v = array_get(models2_v, 1u64) ?? .Null
+    let effects2 = array_get(model2_v, 0u64)
+    assert effects2.is_none()
+}
+
+test "attach_live_au_effect_appends_when_missing_and_disables_headphone_eq" {
+    let root = decode_xml_str(MODELS_XML)
+    let models_v = dict_get(root, "models") ?? .Null
+    let model = array_get(models_v, 0u64) ?? .Null
+    let effects_v = dict_get(model, "effects") ?? .Null
+    let effects_arr = as_array(effects_v) ?? []
+    assert effects_arr.len() == 1u64
+    // Disable existing Headphone EQ effect
+    let eff0 = array_get(effects_v, 0u64) ?? .Null
+    let eff0m = eff0
+    assert dict_set(mut eff0m, "enabled", .Bool(false))
+    assert array_set(mut effects_v, 0u64, move eff0m)
+    // Append Live AU effect with empty nodeSettings
+    let live_au: PlistValue = .Dict([
+        PlistEntry { key: "enabled", value: .Bool(true) },
+        PlistEntry { key: "name", value: .Str("Silent Room EQ") },
+        PlistEntry { key: "nodeDescriptor", value: .Str("aufx.Slnt.sreq") },
+        PlistEntry { key: "nodeSettings", value: .Dict([]) },
+        PlistEntry { key: "type", value: .Str("SSAudioUnitEffectModel") },
+        PlistEntry { key: "uuid", value: .Str("511E47E0-500D-4E00-8000-511E47E00003") },
+        PlistEntry { key: "version", value: .Int(1) },
+    ])
+    assert array_push(mut effects_v, move live_au)
+    let model_mut = model
+    assert dict_set(mut model_mut, "effects", move effects_v)
+    assert array_set(mut models_v, 0u64, move model_mut)
+    let root_mut = root
+    assert dict_set(mut root_mut, "models", move models_v)
+
+    // Binary + XML encode/decode both preserve the appended effect
+    let xml = to_xml_string(root_mut)
+    let reparsed = decode_xml_str(xml)
+    let au = find_effect_by_descriptor(reparsed, "aufx.Slnt.sreq")
+    match au {
+        .Some(e) => {
+            let enabled = as_bool(dict_get(e, "enabled") ?? .Null) ?? false
+            assert enabled
+            let ns = dict_get(e, "nodeSettings") ?? .Null
+            assert dict_len(ns) == 0u64
+            let type_v = dict_get(e, "type") ?? .Null
+            match as_str(type_v) {
+                .Some(s) => assert s == "SSAudioUnitEffectModel",
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let mod = find_output_model(reparsed) ?? .Null
+    let effects = as_array(dict_get(mod, "effects") ?? .Null) ?? []
+    assert effects.len() == 2u64
+    let hpeq_enabled = as_bool(dict_get(effects[0u64], "enabled") ?? .Bool(true)) ?? true
+    assert !hpeq_enabled
+    let bin = encode_bin_ok(reparsed)
+    let back = decode_ok(bin)
+    assert val_eq(reparsed, back)
+}
+
+test "presets_plist_upsert_and_persistence" {
+    let root = decode_xml_str(PRESETS_XML)
+    assert array_len(root) == 1u64
+    let group = array_get(root, 0u64) ?? .Null
+    let group_uuid = dict_get(group, "uuid") ?? .Null
+    match as_str(group_uuid) {
+        .Some(s) => assert s == "com.rogueamoeba.Headphone EQ",
+        .None => assert false
+    }
+    let presets_v = dict_get(group, "presets") ?? .Array([])
+    assert array_len(presets_v) == 0u64
+
+    let settings: PlistValue = .Dict([
+        PlistEntry { key: "bands", value: .Array([]) },
+        PlistEntry { key: "custom", value: .Bool(false) },
+        PlistEntry { key: "name", value: .Str("Silent Room EQ") },
+        PlistEntry { key: "preamp", value: .Real(-1.5) },
+        PlistEntry { key: "provider", value: .Str("Manual") },
+    ])
+    let profile: PlistValue = .Dict([
+        PlistEntry { key: "locked", value: .Bool(false) },
+        PlistEntry { key: "name", value: .Str("Silent Room EQ") },
+        PlistEntry { key: "settings", value: settings },
+        PlistEntry { key: "type", value: .Str("HPEQProfile") },
+        PlistEntry { key: "uuid", value: .Str("511E47E0-500D-4E00-8000-511E47E00001") },
+        PlistEntry { key: "version", value: .Int(1) },
+    ])
+    assert array_push(mut presets_v, move profile)
+
+    let group_mut = group
+    assert dict_set(mut group_mut, "presets", move presets_v)
+    let root_mut = root
+    assert array_set(mut root_mut, 0u64, move group_mut)
+
+    let xml = to_xml_string(root_mut)
+    let reparsed = decode_xml_str(xml)
+    let g2 = array_get(reparsed, 0u64) ?? .Null
+    let presets2 = as_array(dict_get(g2, "presets") ?? .Null) ?? []
+    assert presets2.len() == 1u64
+    let p = presets2[0u64]
+    let uuid_v = dict_get(p, "uuid") ?? .Null
+    match as_str(uuid_v) {
+        .Some(s) => assert s == "511E47E0-500D-4E00-8000-511E47E00001",
+        .None => assert false
+    }
+    let type_v = dict_get(p, "type") ?? .Null
+    match as_str(type_v) {
+        .Some(s) => assert s == "HPEQProfile",
+        .None => assert false
+    }
+    let locked = as_bool(dict_get(p, "locked") ?? .Bool(true)) ?? true
+    assert !locked
+    let version = as_i64(dict_get(p, "version") ?? .Null) ?? 0
+    assert version == 1
+    let settings_v = dict_get(p, "settings") ?? .Null
+    let preamp = as_f64(dict_get(settings_v, "preamp") ?? .Null) ?? 0.0
+    assert preamp == -1.5
+    // Binary round trip too
+    let bin = encode_bin_ok(reparsed)
+    let back = decode_ok(bin)
+    assert val_eq(reparsed, back)
+    // Upsert: replace existing profile with matching uuid instead of appending
+    let root_u = reparsed
+    let g3 = array_get(root_u, 0u64) ?? .Null
+    let presets3 = dict_get(g3, "presets") ?? .Array([])
+    let existing = array_get(presets3, 0u64) ?? .Null
+    let new_profile = existing
+    assert dict_set(mut new_profile, "name", .Str("Silent Room EQ · Updated"))
+    assert array_set(mut presets3, 0u64, move new_profile)
+    assert dict_set(mut g3, "presets", move presets3)
+    assert array_set(mut root_u, 0u64, move g3)
+    let g4 = array_get(root_u, 0u64) ?? .Null
+    let presets4 = as_array(dict_get(g4, "presets") ?? .Null) ?? []
+    assert presets4.len() == 1u64
+    let p4_name = dict_get(presets4[0u64], "name") ?? .Null
+    match as_str(p4_name) {
+        .Some(s) => assert s == "Silent Room EQ · Updated",
+        .None => assert false
+    }
+}
+
+test "last_settings_plist_round_trip_and_reactivate_read" {
+    // silent_room_eq_last.plist is a bare nodeSettings dict
+    let last_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bands</key>
+	<array>
+		<dict>
+			<key>enabled</key>
+			<true/>
+			<key>freq</key>
+			<real>110.0</real>
+			<key>gain</key>
+			<real>2.0</real>
+			<key>q</key>
+			<real>0.71</real>
+			<key>slope</key>
+			<real>0.0</real>
+			<key>type</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>custom</key>
+	<false/>
+	<key>name</key>
+	<string>Silent Room EQ · Test</string>
+	<key>preamp</key>
+	<real>-2.5</real>
+	<key>provider</key>
+	<string>Manual</string>
+</dict>
+</plist>
+"""
+    let root = decode_xml_str(last_xml)
+    match root {
+        .Dict(es) => assert es.len() == 5u64,
+        _ => assert false
+    }
+    let preamp = as_f64(dict_get(root, "preamp") ?? .Null) ?? 0.0
+    assert preamp == -2.5
+    let stats = parse_bands_like_rust(root)
+    assert stats.0 == 1u64
+    assert stats.1 == 110.0
+    assert stats.2 == 1u64
+    let xml = to_xml_string(root)
+    let reparsed = decode_xml_str(xml)
+    assert val_eq(root, reparsed)
+    let bin = encode_bin_ok(root)
+    let back = decode_ok(bin)
+    assert val_eq(root, back)
+}
+
+test "date_conversion_round_trips_edges" {
+    let dates: Vec<str> = [
+        "1970-01-01T00:00:00Z",
+        "2001-01-01T00:00:00Z",
+        "2024-02-29T12:34:56Z",
+        "2038-01-19T03:14:07Z",
+        "1969-12-31T23:59:59Z",
+        "2100-03-01T00:00:00Z",
+    ]
+    for d in dates {
+        let v: PlistValue = .Date(d.clone())
+        let bin = encode_bin_ok(v)
+        let back = decode_ok(bin)
+        match back {
+            .Date(s) => assert s == d,
+            _ => assert false
+        }
+    }
+    // Fractional ISO dates decode via XML, but binary encoding uses whole seconds.
+    let xml = "<plist><date>2024-02-29T12:34:56.500Z</date></plist>"
+    let root = decode_xml_str(xml)
+    match root {
+        .Date(s) => assert s == "2024-02-29T12:34:56.500Z",
+        _ => assert false
+    }
+    let bin = encode_bin_ok(root)
+    let back = decode_ok(bin)
+    match back {
+        .Date(s) => assert s == "2024-02-29T12:34:56Z",
+        _ => assert false
+    }
+}
+
+test "xml_round_trip_special_reals" {
+    let value: PlistValue = .Array([
+        .Real(std.f64.NAN),
+        .Real(std.f64.INFINITY),
+        .Real(std.f64.NEG_INFINITY),
+        .Real(-0.0),
+    ])
+    let xml = to_xml_string(value)
+    let back = decode_xml_str(xml)
+    match back {
+        .Array(items) => {
+            assert items.len() == 4u64
+            match items[0u64] {
+                .Real(f) => assert std.f64.is_nan(f),
+                _ => assert false
+            }
+            match items[1u64] {
+                .Real(f) => assert std.f64.is_infinite(f) && f > 0.0,
+                _ => assert false
+            }
+            match items[2u64] {
+                .Real(f) => assert std.f64.is_infinite(f) && f < 0.0,
+                _ => assert false
+            }
+            match items[3u64] {
+                .Real(f) => assert f == 0.0 && std.f64.to_bits(f) == 0x8000000000000000u64,
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "binary_large_collections_use_multi_byte_refs_and_offsets" {
+    // 300 array elements -> 301 objects -> 2-byte object refs and offsets.
+    let items: Vec<PlistValue> = []
+    let i: u64 = 0
+    while i < 300u64 {
+        items.push(.Int(i.to_i64()))
+        i += 1u64
+    }
+    let root: PlistValue = .Array(items)
+    let bin = encode_bin_ok(root)
+    let n = bin.len()
+    assert bin[n - 26u64] == 2u8
+    assert bin[n - 25u64] == 2u8
+    // root marker: array with extended length 300 = 0xAF 0x11 0x01 0x2C
+    assert bin[8u64] == 0xAFu8
+    assert bin[9u64] == 0x11u8
+    assert bin[10u64] == 0x01u8
+    assert bin[11u64] == 0x2Cu8
+    let back = decode_ok(bin)
+    assert array_len(back) == 300u64
+    assert (as_i64(array_get(back, 0u64) ?? .Null) ?? -1) == 0
+    assert (as_i64(array_get(back, 255u64) ?? .Null) ?? -1) == 255
+    assert (as_i64(array_get(back, 299u64) ?? .Null) ?? -1) == 299
+    let bin2 = encode_bin_ok(back)
+    assert bytes_eq(bin, bin2)
+
+    // 300-entry dictionary -> 601 objects (root + 300 keys + 300 values).
+    let entries: Vec<PlistEntry> = []
+    let j: u64 = 0
+    while j < 300u64 {
+        let k = "key"
+        std.text.push_u64(mut k, j)
+        entries.push(PlistEntry { key: k, value: .Int(j.to_i64()) })
+        j += 1u64
+    }
+    let droot: PlistValue = .Dict(entries)
+    let dbin = encode_bin_ok(droot)
+    let dn = dbin.len()
+    assert dbin[dn - 25u64] == 2u8
+    let dback = decode_ok(dbin)
+    assert dict_len(dback) == 300u64
+    assert (as_i64(dict_get(dback, "key0") ?? .Null) ?? -1) == 0
+    assert (as_i64(dict_get(dback, "key255") ?? .Null) ?? -1) == 255
+    assert (as_i64(dict_get(dback, "key299") ?? .Null) ?? -1) == 299
+    let dkeys = dict_keys(dback)
+    assert dkeys.len() == 300u64
+    assert dkeys[0u64] == "key0"
+    assert dkeys[299u64] == "key299"
+    assert bytes_eq(encode_bin_ok(dback), dbin)
+}
+
+test "xml_bytes_and_from_file_round_trip_with_mem_fs" {
+    provide { std.sys.MemFs } {
+        let root = sample_root()
+        let xml_bytes = to_xml_bytes(root)
+        assert bytes_eq(xml_bytes, std.bytes.of_str(to_xml_string(root)))
+        std.sys.Fs.write("test.plist", xml_bytes)?
+        let loaded = from_file("test.plist")
+        match loaded {
+            .Ok(v) => assert val_eq(root, v),
+            .Err(_) => {
+                assert false
+            }
+        }
+        let bin = encode_bin_ok(root)
+        std.sys.Fs.write("test.bplist", bin)?
+        let loaded_bin = from_file("test.bplist")
+        match loaded_bin {
+            .Ok(v) => assert val_eq(root, v),
+            .Err(_) => {
+                assert false
+            }
+        }
+        let missing = from_file("does-not-exist.plist")
+        match missing {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.len() > 0u64
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Cross-implementation compatibility fixture (Python plistlib bplist00)
+// ---------------------------------------------------------------------------
+
+test "decodes_python_plistlib_binary_fixture_and_reencodes" {
+    let bytes = hex_decode(PYTHON_BPLIST_HEX)
+    let root = decode_ok(bytes)
+    let title_v = dict_get(root, "title") ?? .Null
+    match as_str(title_v) {
+        .Some(s) => assert s == "Grüße — 日本語 😀",
+        .None => assert false
+    }
+    assert (as_i64(dict_get(root, "neg") ?? .Null) ?? 0) == -42
+    assert (as_i64(dict_get(root, "big") ?? .Null) ?? 0) == 9007199254741115
+    assert (as_f64(dict_get(root, "float") ?? .Null) ?? 0.0) == 3.141592653589793
+    assert (as_f64(dict_get(root, "tiny") ?? .Null) ?? 0.0) == 1e-300
+    let nested_v = dict_get(root, "nested") ?? .Null
+    let a_v = dict_get(nested_v, "a") ?? .Null
+    assert array_len(a_v) == 3u64
+    assert (as_i64(array_get(a_v, 2u64) ?? .Null) ?? 0) == 3
+    assert (as_bool(dict_get(nested_v, "b") ?? .Null) ?? false) == true
+    assert (as_bool(dict_get(nested_v, "c") ?? .Bool(true)) ?? true) == false
+    let data_v = dict_get(root, "data") ?? .Null
+    match as_data(data_v) {
+        .Some(bs) => {
+            assert bs.len() == 32u64
+            assert bs[0u64] == 0u8
+            assert bs[31u64] == 31u8
+        }
+        .None => assert false
+    }
+    let date_v = dict_get(root, "date") ?? .Null
+    match as_date(date_v) {
+        .Some(s) => assert s == "2024-02-29T12:34:56Z",
+        .None => assert false
+    }
+    match dict_get(root, "uid") {
+        .Some(.Uid(u)) => assert u == 0x1234u64,
+        _ => assert false
+    }
+    let long_v = dict_get(root, "long") ?? .Null
+    match as_str(long_v) {
+        .Some(s) => assert s.len() == 40u64,
+        .None => assert false
+    }
+    let arr16_v = dict_get(root, "arr16") ?? .Null
+    assert array_len(arr16_v) == 20u64
+    assert (as_i64(array_get(arr16_v, 19u64) ?? .Null) ?? 0) == 19
+
+    // Re-encoding our decoded value and decoding again must be stable
+    let bin = encode_bin_ok(root)
+    let back = decode_ok(bin)
+    assert val_eq(root, back)
+    let bin2 = encode_bin_ok(back)
+    assert bytes_eq(bin, bin2)
+}

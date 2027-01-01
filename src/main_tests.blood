@@ -1,0 +1,916 @@
+// Unit tests for the application root (`sreq.main` + `sreq.ui_view`).
+// Hermetic: recordings/APO temp dirs live under `test_tmp/` inside work-main.
+namespace sreq
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+}
+
+priv fn make_state(tag: str) -> sreq.ui_state.AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rec = "test_tmp/rec_${tag}"
+    let apo_dir = "test_tmp/apo_${tag}"
+    let eq = sreq.apo.EqManager.EqualizerApo(sreq.apo.ApoManager.new(apo_dir))
+    sreq.ui_state.AppState.new_with_backend(rec, move eq)
+}
+
+priv fn scene_is(got: Option<sreq.ui_state.DemoScene>, want: sreq.ui_state.DemoScene) -> bool {
+    match got {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+priv fn list_contains(names: Vec<str>, needle: str) -> bool {
+    for n in names {
+        if n == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_view(s: sreq.ui_state.AppState, mut v: ui.View<sreq.ui_state.Msg>) {
+    sreq.ui_view.draw_app(s, mut v, 0u64, false)
+}
+
+priv fn assert_lint_clean<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if findings.len() > 0u64 {
+        let f = findings[0u64]
+        let msg = "${label}: ${findings.len()} layout finding(s); first: ${f.rule.slug()} - ${f.detail} @ x=${f.rect.x} y=${f.rect.y} w=${f.rect.w} h=${f.rect.h} measured=${f.measured} limit=${f.limit} node=${f.node}"
+        std.r#test.fail_msg(msg)
+    }
+    let canv = w.slab.v.decl.canvases
+    for i in 0..canv.len() {
+        if canv[i].dropped != 0u32 {
+            std.r#test.fail_msg("${label}: canvas ${i} dropped ${canv[i].dropped} primitives")
+        }
+    }
+}
+
+priv fn make_reading() -> sreq.dsp.LiveSplReading {
+    sreq.dsp.LiveSplReading {
+        rms_dbfs: -41.4
+        peak_dbfs: -31.2
+        dba_fast: 73.8
+        dbb_fast: 76.2
+        dbc_fast: 78.6
+        dba_slow: 73.5
+        dbb_slow: 75.9
+        dbc_slow: 78.4
+        laeq_short: 73.6
+        lbeq_short: 76.0
+        lceq_short: 78.5
+        laeq_long: 73.5
+        lbeq_long: 75.9
+        lceq_long: 78.4
+        lc_peak: 86.2
+        elapsed_sec: 8u32
+    }
+}
+
+priv fn make_measurement() -> sreq.dsp.MeasurementResult {
+    sreq.dsp.MeasurementResult {
+        raw_response: sreq.dsp.FrequencyResponse {
+            freqs: Vec.new()
+            spl_db: Vec.new()
+            label: "Test".clone()
+        }
+        sample_rate: 48000u32
+        latency_ms: 1.5
+        peak_snr_db: 42.0
+        calibration_used: .Some("UMIK-1 Test".clone())
+        is_simulated: true
+    }
+}
+
+priv fn make_audio_list() -> sreq.audio.AudioDeviceList {
+    sreq.audio.AudioDeviceList {
+        inputs: ["UMIK-1".clone(), "Mic USB".clone()]
+        outputs: ["Speakers".clone(), "DAC".clone()]
+        default_input: .Some("UMIK-1".clone())
+        default_output: .Some("Speakers".clone())
+        recommended_input: .Some("UMIK-1".clone())
+        recommended_output: .Some("Speakers".clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CLI argument parsing
+// ---------------------------------------------------------------------------
+
+test "cli parses --demo and all --scene spelling forms" {
+    let empty: Vec<str> = Vec.new()
+    assert parse_cli_args(empty.view_of()).is_none()
+
+    assert scene_is(parse_cli_args(["--demo"]), sreq.ui_state.DemoScene.Demo)
+    assert scene_is(parse_cli_args(["--scene", "step1"]), sreq.ui_state.DemoScene.Step1)
+    assert scene_is(parse_cli_args(["--scene", "step2"]), sreq.ui_state.DemoScene.Step2)
+    assert scene_is(parse_cli_args(["--scene", "step3"]), sreq.ui_state.DemoScene.Step3)
+    assert scene_is(parse_cli_args(["--scene", "demo"]), sreq.ui_state.DemoScene.Demo)
+    assert scene_is(parse_cli_args(["--scene", "prepare"]), sreq.ui_state.DemoScene.Step1)
+    assert scene_is(parse_cli_args(["--scene", "level_check"]), sreq.ui_state.DemoScene.LevelCheck)
+    assert scene_is(parse_cli_args(["--scene", "measuring"]), sreq.ui_state.DemoScene.Step2)
+    assert scene_is(parse_cli_args(["--scene", "demo_settings"]), sreq.ui_state.DemoScene.DemoSettings)
+    assert scene_is(parse_cli_args(["--scene", "history"]), sreq.ui_state.DemoScene.History)
+    assert scene_is(parse_cli_args(["--scene", "iso_spl"]), sreq.ui_state.DemoScene.IsoSpl)
+
+    assert scene_is(parse_cli_args(["--scene=step1"]), sreq.ui_state.DemoScene.Step1)
+    assert scene_is(parse_cli_args(["--scene=step2"]), sreq.ui_state.DemoScene.Step2)
+    assert scene_is(parse_cli_args(["--scene=step3"]), sreq.ui_state.DemoScene.Step3)
+    assert scene_is(parse_cli_args(["--scene=demo"]), sreq.ui_state.DemoScene.Demo)
+    assert scene_is(parse_cli_args(["--scene=prepare"]), sreq.ui_state.DemoScene.Step1)
+    assert scene_is(parse_cli_args(["--scene=level_check"]), sreq.ui_state.DemoScene.LevelCheck)
+    assert scene_is(parse_cli_args(["--scene=measuring"]), sreq.ui_state.DemoScene.Step2)
+    assert scene_is(parse_cli_args(["--scene=demo_settings"]), sreq.ui_state.DemoScene.DemoSettings)
+    assert scene_is(parse_cli_args(["--scene=history"]), sreq.ui_state.DemoScene.History)
+    assert scene_is(parse_cli_args(["--scene=iso_spl"]), sreq.ui_state.DemoScene.IsoSpl)
+}
+
+test "cli ignores unknown flags/names and later flags win" {
+    assert parse_cli_args(["--scene", "does_not_exist"]).is_none()
+    assert parse_cli_args(["--scene=does_not_exist"]).is_none()
+    assert parse_cli_args(["--scene"]).is_none()
+    assert parse_cli_args(["--scene="]).is_none()
+    assert parse_cli_args(["--unknown", "value"]).is_none()
+    assert scene_is(parse_cli_args(["--unknown", "--demo"]), sreq.ui_state.DemoScene.Demo)
+    assert scene_is(parse_cli_args(["--scene", "history", "--extra"]), sreq.ui_state.DemoScene.History)
+    // Later flags override earlier ones.
+    assert scene_is(parse_cli_args(["--demo", "--scene=level_check"]), sreq.ui_state.DemoScene.LevelCheck)
+    assert scene_is(parse_cli_args(["--scene=iso_spl", "--demo"]), sreq.ui_state.DemoScene.Demo)
+    // A bad scene after a good one leaves the earlier selection intact.
+    assert scene_is(parse_cli_args(["--demo", "--scene=nope"]), sreq.ui_state.DemoScene.Demo)
+    // cli_scene_name round-trips the resolved selection.
+    assert cli_scene_name(.Some(sreq.ui_state.DemoScene.History)) == "history"
+    assert cli_scene_name(.Some(sreq.ui_state.DemoScene.Step1)) == "step1"
+    assert cli_scene_name(.None) == ""
+}
+
+// ---------------------------------------------------------------------------
+// 2. Window config + titlebar geometry
+// ---------------------------------------------------------------------------
+
+test "window title switches by platform and sizes match spec" {
+    assert window_title(false) == "Silent Room EQ — UMIK-1 & Equalizer APO"
+    assert window_title(true) == "Silent Room EQ — UMIK-1 & SoundSource"
+    assert WINDOW_INITIAL_W == 1240.0_f32
+    assert WINDOW_INITIAL_H == 840.0_f32
+    assert WINDOW_MIN_W == 920.0_f32
+    assert WINDOW_MIN_H == 640.0_f32
+    assert TITLEBAR_HEIGHT == 38.0_f32
+    assert TICK_MS == 33i64
+}
+
+test "titlebar exclusion rects cover trailing controls" {
+    let r = titlebar_rects(1240.0_f32)
+    assert r.len() == 4u64
+    assert r[0] == 980.0_f32
+    assert r[1] == 0.0_f32
+    assert r[2] == 116.0_f32
+    assert r[3] == 38.0_f32
+    // Right rect stays clear of the host-drawn 138pt caption buttons.
+    assert r[0] + r[2] <= 1240.0_f32 - 138.0_f32
+    let rmin = titlebar_rects(920.0_f32)
+    assert rmin[0] > 0.0_f32
+    assert rmin[0] + rmin[2] <= 920.0_f32 - 138.0_f32
+}
+
+test "titlebar exclusion rects follow window width changes" {
+    let r = titlebar_rects(1000.0_f32)
+    assert r[0] == 740.0_f32
+    assert r[2] == 116.0_f32
+    assert r[0] + r[2] <= 1000.0_f32 - 138.0_f32
+    // configure_titlebar is a no-op without a host handle.
+    provide { sreq.WinChrome } {
+        let rc = configure_titlebar(0u64, 1240.0_f32)
+        assert rc == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. OutputChannelMode / AudioDeviceList conversions
+// ---------------------------------------------------------------------------
+
+test "output channel modes convert between ui_state and audio" {
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Stereo) == sreq.audio.OutputChannelMode.Both
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Left) == sreq.audio.OutputChannelMode.Left
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Right) == sreq.audio.OutputChannelMode.Right
+
+    assert channel_mode_to_ui(sreq.audio.OutputChannelMode.Both) == sreq.ui_state.OutputChannelMode.Stereo
+    assert channel_mode_to_ui(sreq.audio.OutputChannelMode.Left) == sreq.ui_state.OutputChannelMode.Left
+    assert channel_mode_to_ui(sreq.audio.OutputChannelMode.Right) == sreq.ui_state.OutputChannelMode.Right
+
+    // Native c_mode expects 0 = both, 1 = left, 2 = right.
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Stereo).c_mode() == 0i32
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Left).c_mode() == 1i32
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Right).c_mode() == 2i32
+
+    // Labels survive the mapping.
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Stereo).label() == "L + R"
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Left).label() == "Left"
+    assert channel_mode_to_audio(sreq.ui_state.OutputChannelMode.Right).label() == "Right"
+
+    // Round-trip every mode in both directions.
+    for m in sreq.ui_state.OutputChannelMode.ALL {
+        assert channel_mode_to_ui(channel_mode_to_audio(m)) == m
+    }
+    for m in sreq.audio.OutputChannelMode.all() {
+        assert channel_mode_to_audio(channel_mode_to_ui(m)) == m
+    }
+}
+
+test "audio device lists convert to ui_state and back" {
+    let audio_list = make_audio_list()
+    let ui_list = device_list_to_ui(audio_list)
+    assert ui_list.inputs.len() == 2u64
+    assert ui_list.outputs.len() == 2u64
+    assert ui_list.inputs[0] == "UMIK-1"
+    assert ui_list.outputs[1] == "DAC"
+    match ui_list.recommended_input {
+        .Some(v) => { assert v == "UMIK-1" }
+        .None => { assert false }
+    }
+    match ui_list.recommended_output {
+        .Some(v) => { assert v == "Speakers" }
+        .None => { assert false }
+    }
+
+    let back = device_list_to_audio(ui_list)
+    assert back.inputs.len() == 2u64
+    assert back.outputs.len() == 2u64
+    assert back.default_input.is_some()
+    assert back.default_output.is_some()
+    match back.default_input {
+        .Some(v) => { assert v == "UMIK-1" }
+        .None => { assert false }
+    }
+    match back.recommended_output {
+        .Some(v) => { assert v == "Speakers" }
+        .None => { assert false }
+    }
+
+    // Empty lists stay empty and None -> None.
+    let empty_audio = sreq.audio.AudioDeviceList {
+        inputs: Vec.new()
+        outputs: Vec.new()
+        default_input: .None
+        default_output: .None
+        recommended_input: .None
+        recommended_output: .None
+    }
+    let empty_ui = device_list_to_ui(empty_audio)
+    assert empty_ui.is_empty()
+    assert empty_ui.recommended_input.is_none()
+    let empty_back = device_list_to_audio(sreq.ui_state.AudioDeviceList.empty())
+    assert empty_back.inputs.len() == 0u64
+    assert empty_back.outputs.len() == 0u64
+    assert empty_back.recommended_input.is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Engine event mapping
+// ---------------------------------------------------------------------------
+
+test "sweep and live meter events map to ui_state events" {
+    let ev_progress = sweep_event_to_ui(sreq.audio.SweepEvent.Progress {
+        fraction: 0.25_f32
+        input_rms_dbfs: -42.5_f32
+        stage: "Sweeping".clone()
+    })
+    match ev_progress {
+        .SweepProgress { fraction, rms_dbfs, stage } => {
+            assert fraction == 0.25_f32
+            assert rms_dbfs == -42.5_f32
+            assert stage == "Sweeping"
+        }
+        _ => { assert false }
+    }
+    let ev_completed = sweep_event_to_ui(sreq.audio.SweepEvent.Completed(make_measurement()))
+    match ev_completed {
+        .SweepCompleted(result) => { assert result.sample_rate == 48000u32 }
+        _ => { assert false }
+    }
+    let ev_failed = sweep_event_to_ui(sreq.audio.SweepEvent.Failed("sweep kaputt".clone()))
+    match ev_failed {
+        .SweepFailed(err) => { assert err == "sweep kaputt" }
+        _ => { assert false }
+    }
+
+    let reading = make_reading()
+    let live = live_meter_event_to_ui(sreq.audio.LiveMeterEvent.Reading(reading))
+    match live {
+        .LiveMeterReading(r) => { assert r.rms_dbfs == -41.4_f32 }
+        _ => { assert false }
+    }
+    let live_fail = live_meter_event_to_ui(sreq.audio.LiveMeterEvent.Failed("kein mic".clone()))
+    match live_fail {
+        .LiveMeterFailed(err) => { assert err == "kein mic" }
+        _ => { assert false }
+    }
+}
+
+test "level check and trueplay events map to ui_state events" {
+    let reading = make_reading()
+    let lvl = level_check_event_to_ui(sreq.audio.LevelCheckEvent.Level {
+        reading: reading
+        elapsed_sec: 8.4_f32
+        max_sec: 60.0_f32
+    })
+    match lvl {
+        .LevelCheckLevel { reading, elapsed_sec, max_sec } => {
+            assert reading.dbc_slow == 78.4_f32
+            assert elapsed_sec == 8.4_f32
+            assert max_sec == 60.0_f32
+        }
+        _ => { assert false }
+    }
+    let lvl_fin = level_check_event_to_ui(sreq.audio.LevelCheckEvent.Finished)
+    match lvl_fin {
+        .LevelCheckFinished => {}
+        _ => { assert false }
+    }
+    let lvl_fail = level_check_event_to_ui(sreq.audio.LevelCheckEvent.Failed("pegel fehler".clone()))
+    match lvl_fail {
+        .LevelCheckFailed(err) => { assert err == "pegel fehler" }
+        _ => { assert false }
+    }
+
+    let frame = trueplay_event_to_ui(sreq.audio.TruePlayEvent.Frame {
+        elapsed_sec: 5.5_f32
+        max_sec: 15.0_f32
+        frames_captured: 12u64
+        stability_pct: 93.5_f32
+        rms_dbfs: -24.5_f32
+        live_response: sreq.dsp.FrequencyResponse {
+            freqs: Vec.new()
+            spl_db: Vec.new()
+            label: "TruePlay Spatial Average".clone()
+        }
+    })
+    match frame {
+        .TruePlayFrame { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs, live_response } => {
+            assert elapsed_sec == 5.5_f32
+            assert max_sec == 15.0_f32
+            assert frames_captured == 12u64
+            assert stability_pct == 93.5_f32
+            assert rms_dbfs == -24.5_f32
+            assert live_response.label == "TruePlay Spatial Average"
+        }
+        _ => { assert false }
+    }
+    let done = trueplay_event_to_ui(sreq.audio.TruePlayEvent.Completed {
+        result: make_measurement()
+        frames_captured: 30u64
+    })
+    match done {
+        .TruePlayCompleted { result, frames_captured } => {
+            assert result.peak_snr_db == 42.0
+            assert frames_captured == 30u64
+        }
+        _ => { assert false }
+    }
+    let tp_fail = trueplay_event_to_ui(sreq.audio.TruePlayEvent.Failed("trueplay fehler".clone()))
+    match tp_fail {
+        .TruePlayFailed(err) => { assert err == "trueplay fehler" }
+        _ => { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. AudioAction dispatch against AudioEngine
+// ---------------------------------------------------------------------------
+
+test "audio action dispatch starts, stops, cancels and shuts down engine jobs" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let now = 5_000_000_000u64
+        let evs: Vec<sreq.ui_state.AudioEvent> = Vec.new()
+
+        // Live meter
+        execute_action(mut engine, sreq.ui_state.AudioAction.StartLiveMeter {
+            input_device: .None
+            calibration: .None
+        }, now, mut evs)
+        assert engine.meter is .Some(_)
+        assert engine.has_active_job()
+
+        // Level check with left channel + calibration passed through
+        execute_action(mut engine, sreq.ui_state.AudioAction.StartLevelCheck {
+            input_device: .None
+            output_device: .None
+            max_duration_sec: 60.0
+            level_dbfs: -12.0
+            channel_mode: sreq.ui_state.OutputChannelMode.Left
+            calibration: .None
+        }, now, mut evs)
+        assert engine.level is .Some(_)
+
+        // Sweep with right channel
+        execute_action(mut engine, sreq.ui_state.AudioAction.StartSweep {
+            input_device: .None
+            output_device: .None
+            duration_sec: 5.0
+            level_dbfs: -12.0
+            channel_mode: sreq.ui_state.OutputChannelMode.Right
+            calibration: .None
+            label: "Test Sweep".clone()
+        }, now, mut evs)
+        assert engine.sweep is .Some(_)
+
+        // TruePlay with stereo
+        execute_action(mut engine, sreq.ui_state.AudioAction.StartTruePlay {
+            input_device: .None
+            output_device: .None
+            max_duration_sec: 15.0
+            level_dbfs: -12.0
+            channel_mode: sreq.ui_state.OutputChannelMode.Stereo
+            calibration: .None
+        }, now, mut evs)
+        assert engine.trueplay is .Some(_)
+        assert engine.has_active_job()
+
+        // Reset is safe while a meter is running; stopping the meter closes it.
+        execute_action(mut engine, sreq.ui_state.AudioAction.ResetSplIntegrator, now, mut evs)
+        execute_action(mut engine, sreq.ui_state.AudioAction.StopLiveMeter, now, mut evs)
+        assert engine.meter is .None
+
+        // CancelMeasurement flags sweep + trueplay; the next poll drains them.
+        execute_action(mut engine, sreq.ui_state.AudioAction.CancelMeasurement, now, mut evs)
+        let polled = poll_engine(mut engine, now + 1_000_000u64)
+        assert polled.len() >= 1u64
+        assert engine.sweep is .None
+        assert engine.trueplay is .None
+
+        // Level stop finishes on the next poll; also stop trueplay when absent.
+        execute_action(mut engine, sreq.ui_state.AudioAction.StopLevelCheck, now, mut evs)
+        let _ = poll_engine(mut engine, now + 1_000_000_000u64)
+        execute_action(mut engine, sreq.ui_state.AudioAction.StopTruePlay, now, mut evs)
+        assert engine.level is .None
+
+        // Starting the meter again then shutting down aborts everything.
+        execute_action(mut engine, sreq.ui_state.AudioAction.StartLiveMeter {
+            input_device: .None
+            calibration: .None
+        }, now, mut evs)
+        assert engine.meter is .Some(_)
+        engine.shutdown()
+        assert !engine.has_active_job()
+        assert engine.meter is .None
+        assert evs.len() == 0u64
+    }
+}
+
+test "discover and refresh actions produce hardware and devices events" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let now = 1_000_000_000u64
+        let evs: Vec<sreq.ui_state.AudioEvent> = Vec.new()
+        execute_action(mut engine, sreq.ui_state.AudioAction.DiscoverHardware, now, mut evs)
+        execute_action(mut engine, sreq.ui_state.AudioAction.RefreshDevices, now, mut evs)
+        assert evs.len() == 2u64
+        let saw_hw = false
+        let saw_refresh = false
+        for ev in move evs {
+            match move ev {
+                .HardwareDiscovered { devices, calibrations } => {
+                    saw_hw = true
+                    if devices.recommended_input is .Some(ri) {
+                        assert list_contains(devices.inputs, ri)
+                    }
+                    if devices.recommended_output is .Some(ro) {
+                        assert list_contains(devices.outputs, ro)
+                    }
+                    let _ = calibrations.len()
+                }
+                .DevicesRefreshed { devices } => {
+                    saw_refresh = true
+                    if devices.recommended_input is .Some(ri) {
+                        assert list_contains(devices.inputs, ri)
+                    }
+                    let _ = devices.outputs.len()
+                }
+                _ => { assert false }
+            }
+        }
+        assert saw_hw
+        assert saw_refresh
+        assert !engine.has_active_job()
+    }
+}
+
+test "poll_engine on an idle engine returns no events" {
+    provide { sreq.audio.NativeAudio } {
+        let engine = sreq.audio.AudioEngine.new()
+        let evs = poll_engine(mut engine, 1_000_000_000u64)
+        assert evs.len() == 0u64
+        assert !engine.has_active_job()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. apply_msg / startup integration with ui_state.update
+// ---------------------------------------------------------------------------
+
+test "apply_msg feeds RefreshDevices action/event round-trip through update" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let s = make_state("refresh")
+        let now = 1_000_000_000u64
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.RefreshDevices, now)
+        match s.notice.clone() {
+            .Some(n) => { assert n.message.starts_with("Aktualisiert:") }
+            .None => { assert false }
+        }
+        assert !s.init_pending
+        assert !engine.has_active_job()
+        engine.shutdown()
+    }
+}
+
+test "apply_msg Tick with idle engine does not mutate state" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let s = make_state("tick")
+        let rev_before = s.content_rev
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.Tick, 1_000_000_000u64)
+        assert s.content_rev == rev_before
+        assert !engine.has_active_job()
+    }
+}
+
+test "start_initial with --demo scene loads Review and skips hardware discovery" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let s = make_state("start_demo")
+        start_initial(mut engine, mut s, .Some(sreq.ui_state.DemoScene.Demo), 1_000_000_000u64)
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution is .Some(_)
+        assert s.notice is .Some(_)
+        assert !s.init_pending
+        assert !s.live_meter_active
+        assert !engine.has_active_job()
+        engine.shutdown()
+    }
+}
+
+test "start_initial without scene triggers DiscoverHardware then StartLiveMeter" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let s = make_state("start_auto")
+        start_initial(mut engine, mut s, .None, 1_000_000_000u64)
+        assert !s.init_pending
+        if s.devices.recommended_input is .Some(ri) {
+            assert list_contains(s.devices.inputs, ri)
+        }
+        if s.devices.recommended_output is .Some(ro) {
+            assert list_contains(s.devices.outputs, ro)
+        }
+        assert s.live_meter_active
+        assert engine.meter is .Some(_)
+        engine.shutdown()
+        assert !engine.has_active_job()
+    }
+}
+
+test "state lifecycle: RunDemo then CancelMeasurement dispatch stays consistent" {
+    provide { sreq.audio.NativeAudio, std.sys.Host } {
+        let engine = sreq.audio.AudioEngine.new()
+        let s = make_state("lifecycle")
+        let now = 2_000_000_000u64
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.RunDemo, now)
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution is .Some(_)
+        // Settings toggles return no audio actions.
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.ToggleSettings, now)
+        assert s.show_settings
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.CloseSettings, now)
+        assert !s.show_settings
+        // ResetSplIntegrator with an active flag executes engine.reset_meter
+        // safely even when no meter session exists.
+        s.live_meter_active = true
+        apply_msg(mut engine, mut s, sreq.ui_state.Msg.ResetSplIntegrator, now)
+        s.live_meter_active = false
+        assert !engine.has_active_job()
+        engine.shutdown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Headless draw_app across all four screens + overlays/interactions
+// ---------------------------------------------------------------------------
+
+test "draw_app renders Prepare, Measuring, Review and History headlessly" {
+    provide { std.sys.Host } {
+        remove_tree_quiet("test_tmp/rec_draw_screens")
+        remove_tree_quiet("test_tmp/apo_draw_screens")
+        let s = make_state("draw_screens")
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+
+        // Prepare
+        let a1 = s.load_scene(sreq.ui_state.DemoScene.Prepare)
+        assert a1.len() == 0u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let root = ui.key("root")
+        let main_col = root.child("main_col")
+        let ws = main_col.child("workspace_row")
+        assert w.rect_of(main_col.child("titlebar")) is .Some(_)
+        assert w.rect_of(ws.child("console_sidebar_shell")) is .Some(_)
+        let content = ws.child("content_area").child("main_content").child("screen_host")
+        assert w.rect_of(content.child("prepare_scroll")) is .Some(_)
+        assert_lint_clean(w, "composed Prepare")
+
+        // Measuring
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Measuring)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        assert w.rect_of(content.child("measuring_scroll")) is .Some(_)
+        assert_lint_clean(w, "composed Measuring")
+
+        // Review (demo measurement -> split workspace with analyzer + inspector)
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Demo)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        assert w.rect_of(content.child("review_workspace")) is .Some(_)
+        assert s.step == sreq.ui_state.Screen.Review
+        assert_lint_clean(w, "composed Review")
+
+        // History
+        let _ = s.load_scene(sreq.ui_state.DemoScene.History)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        assert w.rect_of(content.child("history_root")) is .Some(_)
+        assert_lint_clean(w, "composed History")
+    }
+}
+
+test "draw_app keeps workspace geometry stable under the settings drawer" {
+    assert sreq.ui_view.content_width(1220.0_f32, sreq.ui_state.Screen.Prepare) == 964.0_f32
+    assert sreq.ui_view.content_width(1220.0_f32, sreq.ui_state.Screen.Measuring) == 964.0_f32
+    assert sreq.ui_view.content_width(1220.0_f32, sreq.ui_state.Screen.Review) == 1004.0_f32
+    assert sreq.ui_view.content_width(1220.0_f32, sreq.ui_state.Screen.History) == 976.0_f32
+    assert sreq.ui_view.content_width(700.0_f32, sreq.ui_state.Screen.Prepare) == 444.0_f32
+    assert sreq.ui_view.content_width(300.0_f32, sreq.ui_state.Screen.History) == 432.0_f32
+
+    provide { std.sys.Host } {
+        let s = make_state("draw_settings")
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let ws = ui.key("root").child("main_col").child("workspace_row")
+        let screen_id = ws.child("content_area").child("main_content")
+        let r0 = match w.rect_of(screen_id) {
+            .Some(r) => r,
+            .None => ui.Rect.zero(),
+        }
+        assert std.f32.abs(r0.w - 1004.0_f32) <= 1.5_f32
+
+        let _ = sreq.ui_state.update(mut s, sreq.ui_state.Msg.ToggleSettings)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let layer = ws.child("content_area").child("settings_drawer_layer")
+        let drawer_id = layer
+            .child("settings_drawer_row")
+            .child("settings_panel_shell")
+            .child("settings_scroll")
+            .child("settings_drawer")
+        assert w.rect_of(drawer_id) is .Some(_)
+        assert_lint_clean(w, "composed Prepare + Settings open")
+        let r1 = match w.rect_of(screen_id) {
+            .Some(r) => r,
+            .None => ui.Rect.zero(),
+        }
+        assert r1.w == r0.w && r1.x == r0.x && r1.y == r0.y && r1.h == r0.h
+    }
+}
+
+test "draw_app shows notice banner, select scrim and settings drawer overlays" {
+    provide { std.sys.Host } {
+        let s = make_state("draw_overlays")
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let root = ui.key("root")
+        let main_col = root.child("main_col")
+        let ws = main_col.child("workspace_row")
+        let main_content = ws.child("content_area").child("main_content")
+        let content = main_content.child("screen_host")
+        let prepare_inner = content
+            .child("prepare_scroll")
+            .child("prepare_center")
+            .child("prepare_inner")
+        assert w.rect_of(prepare_inner.child("notice_banner")) is .None
+        assert w.rect_of(ws.child("content_area").child("settings_drawer_layer")) is .None
+
+        s.notice = .Some(sreq.ui_state.Notice.info("Testmeldung"))
+        s.show_settings = true
+        s.open_dropdown = .Some(sreq.ui_state.DropdownId.Calibration)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        assert w.rect_of(prepare_inner.child("notice_banner")) is .Some(_)
+        let layer = ws.child("content_area").child("settings_drawer_layer")
+        assert w.rect_of(layer.child("settings_select_scrim")) is .Some(_)
+        let drawer_id = layer
+            .child("settings_drawer_row")
+            .child("settings_panel_shell")
+            .child("settings_scroll")
+            .child("settings_drawer")
+        assert w.rect_of(drawer_id) is .Some(_)
+        assert_lint_clean(w, "composed Prepare + notice + settings + dropdown")
+
+        // Club SPL ISO panel docks inside main_content when toggled.
+        s.show_spl_iso_panel = true
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        assert w.rect_of(main_content.child("spl_iso_panel")) is .Some(_)
+        assert_lint_clean(w, "composed Prepare + ISO SPL expanded")
+    }
+}
+
+test "draw_app Prepare Demo button and scrim click dispatch through the real view" {
+    provide { std.sys.Host } {
+        let s = make_state("draw_click")
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1220.0_f32, 800.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+
+        let ws = ui.key("root").child("main_col").child("workspace_row")
+        let screen_host = ws.child("content_area").child("main_content").child("screen_host")
+        let demo_id = screen_host
+            .child("prepare_scroll")
+            .child("prepare_center")
+            .child("prepare_inner")
+            .child("level_check_card")
+            .child("cta_row")
+            .child("btn_demo_wizard")
+            .child("action")
+        assert w.rect_of(demo_id) is .Some(_)
+        w.input_with(mut s, .Activate { id: demo_id }, test_view, |mut st, move msg, move cmds| {
+            let _ = sreq.ui_state.update(mut st, move msg)
+            move cmds
+        })
+        assert s.step == sreq.ui_state.Screen.Review
+        assert s.solution is .Some(_)
+        assert s.notice is .Some(_)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let review_notice_id = screen_host
+            .child("review_workspace")
+            .child("review_scroll")
+            .child("review_content")
+            .child("review_notice")
+        assert w.rect_of(review_notice_id) is .Some(_)
+        assert_lint_clean(w, "composed Review + notice")
+
+        // Drawer's select scrim dismisses an open dropdown via its on_click message.
+        let _ = s.load_scene(sreq.ui_state.DemoScene.Prepare)
+        s.show_settings = true
+        s.open_dropdown = .Some(sreq.ui_state.DropdownId.Input)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let layer = ws.child("content_area").child("settings_drawer_layer")
+        let scrim_id = layer.child("settings_select_scrim")
+        assert w.rect_of(scrim_id) is .Some(_)
+        let scrim_hit = match w.rect_of(scrim_id.child("backdrop")) {
+            .Some(r) => r,
+            .None => ui.Rect.zero(),
+        }
+        assert scrim_hit.w > 0.0_f32
+        w.input_with(mut s, .Down { x: scrim_hit.x + 40.0_f32, y: scrim_hit.y + 400.0_f32 }, test_view, |mut st, move msg, move cmds| {
+            let _ = sreq.ui_state.update(mut st, move msg)
+            move cmds
+        })
+        w.input_with(mut s, .Up { x: scrim_hit.x + 40.0_f32, y: scrim_hit.y + 400.0_f32 }, test_view, |mut st, move msg, move cmds| {
+            let _ = sreq.ui_state.update(mut st, move msg)
+            move cmds
+        })
+        assert s.open_dropdown is .None
+        assert s.show_settings
+    }
+}
+
+test "draw_app renders the iso_spl and demo_settings scenes with the drawer open" {
+    provide { std.sys.Host } {
+        let s = make_state("draw_scenes")
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1240.0_f32, 840.0_f32)
+        let sh = ui.FakeShell {}
+        let _ = s.load_scene(sreq.ui_state.DemoScene.IsoSpl)
+        assert s.show_spl_iso_panel
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let ws = ui.key("root").child("main_col").child("workspace_row")
+        let main_content = ws.child("content_area").child("main_content")
+        assert w.rect_of(main_content.child("spl_iso_panel")) is .Some(_)
+        assert w.rect_of(main_content.child("screen_host").child("review_workspace")) is .Some(_)
+        assert_lint_clean(w, "composed iso_spl scene")
+
+        let _ = s.load_scene(sreq.ui_state.DemoScene.DemoSettings)
+        assert s.show_settings
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let layer = ws.child("content_area").child("settings_drawer_layer")
+        let drawer_id = layer
+            .child("settings_drawer_row")
+            .child("settings_panel_shell")
+            .child("settings_scroll")
+            .child("settings_drawer")
+        assert w.rect_of(layer) is .Some(_)
+        assert w.rect_of(drawer_id) is .Some(_)
+        let content_rect = match w.rect_of(main_content) {
+            .Some(r) => r,
+            .None => ui.Rect.zero(),
+        }
+        assert std.f32.abs(content_rect.w - 1024.0_f32) <= 1.5_f32
+        assert_lint_clean(w, "composed demo_settings scene")
+    }
+}
+
+priv fn update_view_test(
+    mut s: sreq.ui_state.AppState,
+    move msg: sreq.ui_state.Msg,
+    move cmds: ui.Cmds<sreq.ui_state.Msg>,
+) -> ui.Cmds<sreq.ui_state.Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = sreq.ui_state.update(mut s, move msg)
+    move cmds
+}
+
+test "settings motion keeps the analyzer and inspector fixed on every frame" {
+    provide { std.sys.Host } {
+        let s = make_state("settings_motion")
+        let _ = s.load_scene(.Demo)
+        let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, 1240.0_f32, 840.0_f32)
+        let sh = ui.FakeShell {}
+        let area = ui.key("root").child("main_col").child("workspace_row").child("content_area")
+        let review = area.child("main_content").child("screen_host").child("review_workspace")
+        let plot = review.child("review_scroll").child("review_content").child("fr_card")
+            .child("fr_chart").child("content").child("body").child("plot")
+        let inspector = review.child("studio_inspector")
+        let shell = area.child("settings_drawer_layer").child("settings_drawer_row").child("settings_panel_shell")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+        let .Some(before) = w.rect_of(plot) else { assert false; return }
+        let .Some(side) = w.rect_of(inspector) else { assert false; return }
+        let intermediate = false
+        for frame in 0..96u64 {
+            if frame == 1u64 || frame == 6u64 || frame == 10u64 || frame == 50u64 {
+                let _ = sreq.ui_state.update(mut s, .ToggleSettings)
+                w.invalidate()
+            }
+            w.input_with(mut s, .Tick { now_ns: (frame + 1u64) * 16_666_667u64 }, test_view, update_view_test)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+            let .Some(r) = w.rect_of(plot) else { assert false; return }
+            let .Some(p) = w.rect_of(inspector) else { assert false; return }
+            assert r.x == before.x && r.y == before.y && r.w == before.w && r.h == before.h
+            assert p.x == side.x && p.w == side.w
+            if w.rect_of(shell) is .Some(d) {
+                assert d.w == sreq.ui_theme.DRAWER_W
+                assert d.x >= 900.0_f32 && d.x <= 1240.0_f32
+                if d.x > 901.0_f32 && d.x < 1239.0_f32 { intermediate = true }
+            }
+            if frame == 49u64 {
+                let .Some(d) = w.rect_of(shell) else { assert false; return }
+                assert d.x == 900.0_f32
+            }
+        }
+        assert intermediate
+        assert w.rect_of(shell).is_none()
+    }
+}
+
+test "minimum window keeps all workspaces usable, including reduced motion" {
+    provide { std.sys.Host } {
+        for scene in [sreq.ui_state.DemoScene.Prepare, .LevelCheck, .Measuring, .Demo, .DemoSettings, .IsoSpl, .History] {
+            let s = make_state("min_window")
+            if scene == sreq.ui_state.DemoScene.History {
+                let _ = s.load_scene(.Demo)
+                s.save_last_measurement_csv("combined")
+                s.show_history_filters = true
+            }
+            let _ = s.load_scene(scene)
+            let w = ui.Scene.open<sreq.ui_state.Msg>(4096u64, WINDOW_MIN_W, WINDOW_MIN_H)
+            let sh = ui.FakeShell {}
+            w.prefer(.Reduced)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+            assert_lint_clean(w, cli_scene_name(.Some(scene)))
+            if scene == sreq.ui_state.DemoScene.Demo {
+                let area = ui.key("root").child("main_col").child("workspace_row").child("content_area")
+                let review = area.child("main_content").child("screen_host").child("review_workspace")
+                assert w.rect_of(review.child("studio_inspector")).is_some()
+                let _ = sreq.ui_state.update(mut s, .OpenSettings)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_view)
+                let drawer = area.child("settings_drawer_layer").child("settings_drawer_row").child("settings_panel_shell")
+                let .Some(d) = w.rect_of(drawer) else { assert false; return }
+                assert d.x == WINDOW_MIN_W - sreq.ui_theme.DRAWER_W
+                w.input_with(mut s, .Key { key: .Escape }, test_view, update_view_test)
+                assert !s.show_settings
+            }
+        }
+    }
+}

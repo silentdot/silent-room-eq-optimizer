@@ -3,5 +3,12 @@
 !assets/icon.png
 /exports/
 /recordings/
+/test_tmp/
 .DS_Store
 Thumbs.db
+
+# Blood toolchain build artifacts
+.blood/
+*.exe
+*.pdb
+*.ilk

@@ -1,0 +1,1635 @@
+﻿/// Window chrome, measurement workflow, level meter and audio settings.
+namespace sreq.ui_view_chrome
+
+// ── Formatting & text helpers ───────────────────────────────────────────────
+
+priv fn fmt1_f64(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 1u8)
+    out
+}
+
+priv fn fmt_signed1_f64(x: f64) -> str {
+    let s = fmt1_f64(x)
+    if s.starts_with("-") { s } else { "+${s}" }
+}
+
+priv fn fit_text(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    text: str,
+    font: ui.Font,
+    max_w: f32,
+) -> str {
+    if max_w <= 8.0_f32 { return "" }
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, font)
+    if ell_w > max_w { return "" }
+    let cut = text.len()
+    while cut > 0u64 {
+        cut -= 1u64
+        if std.text.is_char_boundary(text, cut) {
+            let piece: str = text[0u64..cut].clone()
+            if v.measure_text(piece, font) + ell_w <= max_w {
+                let out = ""
+                out.push(piece)
+                out.push(ell)
+                return out
+            }
+        }
+    }
+    ell
+}
+
+priv fn mono_font() -> ui.Font {
+    sreq.ui_theme.font_tabular(11.5_f32, ui.FACE_MONO)
+}
+
+priv fn mono_body_font() -> ui.Font {
+    sreq.ui_theme.font_tabular(14.5_f32, ui.FACE_MONO)
+}
+
+priv fn subtle_box_style(mut v: ui.View<sreq.ui_state.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: sreq.ui_theme.font_small(),
+        color: .Some(sreq.ui_theme.ink_muted()),
+    })
+}
+
+priv fn card_box(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    border: ui.Color,
+    body: |mut ui.View<sreq.ui_state.Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_card()),
+        border_w: 1.0_f32,
+        border: .Some(if border == sreq.ui_theme.border_subtle() { ui.Color.clear() } else { border }),
+        radius: 10.0_f32,
+        pad: ui.Insets.all(15.0_f32),
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 11.0_f32, style: st }, |mut v| {
+        body(mut v)
+    })
+}
+
+priv fn zone_room_zone(zone: sreq.ui_state.MeasurementZone) -> sreq.ui_widgets.RoomZone {
+    match zone {
+        .ListeningPosition => .ListeningOnly
+        .RoomScan => .RoomOnly
+        .Combined => .Combined
+    }
+}
+
+priv fn backend_status(status: sreq.apo.ApoStatus) -> str {
+    match status.mode {
+        .RuneEq => "Raum-EQ aktiv"
+        .Bypass => "EQ aus"
+        .PeaceEq => "Externer EQ aktiv"
+        .Custom => "Eigene Konfiguration"
+        .NotInstalled => "Nicht installiert"
+    }
+}
+
+priv fn apo_mode_dot(mode: sreq.apo.ApoMode) -> ui.Color {
+    match mode {
+        .RuneEq => sreq.ui_theme.accent_mint()
+        .Bypass => sreq.ui_theme.accent_amber()
+        .PeaceEq => sreq.ui_theme.accent_sky()
+        .Custom => sreq.ui_theme.accent_violet()
+        .NotInstalled => sreq.ui_theme.accent_coral()
+    }
+}
+
+// ── Brand mark (warm tungsten acoustic wave) ────────────────────────────────
+
+priv fn paint_brand_waves(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let cy = h * 0.5_f32
+    let lead_st = ui.canvas.StrokeStyle {
+        width: 1.6_f32
+        ink: sreq.ui_theme.accent_tungsten()
+        caps: ui.CAP_ROUND
+    }
+    let echo_st = ui.canvas.StrokeStyle {
+        width: 1.05_f32
+        ink: sreq.ui_theme.ink_muted()
+        caps: ui.CAP_ROUND
+    }
+    let p1 = ui.canvas.Pt.new(3.5_f32, cy)
+    let p2 = ui.canvas.Pt.new(3.5_f32, cy)
+    for i in 1..=22u64 {
+        let t = i.to_f32() / 22.0_f32
+        let env = std.f32.sin(t * std.f32.PI)
+        let x = 3.5_f32 + t * (w - 7.0_f32)
+        let y1 = cy + env * 5.6_f32 * std.f32.sin(t * 2.2_f32 * std.f32.PI + 0.2_f32)
+        let y2 = cy + env * 3.6_f32 * std.f32.sin(t * 2.8_f32 * std.f32.PI - 0.9_f32)
+        let q1 = ui.canvas.Pt.new(x, y1)
+        let q2 = ui.canvas.Pt.new(x, y2)
+        c.line(p1, q1, lead_st)
+        c.line(p2, q2, echo_st)
+        p1 = q1
+        p2 = q2
+    }
+}
+
+priv fn mini_brand_mark(mut v: ui.View<sreq.ui_state.Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_tile())
+        border_w: 1.0_f32
+        border: .Some(sreq.ui_theme.border_medium())
+        radius: 5.0_f32
+    })
+    v.stack("brand_mark", ui.Box {
+        w: .Fixed { pt: 23.0_f32 }
+        h: .Fixed { pt: 23.0_f32 }
+        style: st
+    }, |mut v| {
+        v.decorative()
+        v.canvas_static("waves", ui.Size { w: 23.0_f32, h: 23.0_f32 }, |mut c| {
+            paint_brand_waves(mut c)
+        })
+    })
+}
+
+// ── 1. Flush 38 pt Unified Window Header ────────────────────────────────────
+
+pub fn build_titlebar(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    is_macos: bool,
+) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_titlebar())
+    })
+    v.col("titlebar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: sreq.ui_theme.TITLEBAR_H }
+        gap: 0.0_f32
+    }, |mut v| {
+        v.row("titlebar_top", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: sreq.ui_theme.TITLEBAR_H - sreq.ui_theme.TITLEBAR_BORDER_H }
+            gap: 0.0_f32
+            align: .Center
+            style: bar_st
+        }, |mut v| {
+            v.row("titlebar_lead", ui.Box {
+                w: .Fixed { pt: sreq.ui_theme.SIDEBAR_W - 1.0_f32 }
+                h: .Fill
+                gap: 8.0_f32
+                align: .Center
+            }, |mut v| {
+                let left_w: f32 = if is_macos { 74.0_f32 } else { 14.0_f32 }
+                v.spacer("titlebar_traffic_spacer", .Fixed { pt: left_w }, .Fixed { pt: 0.0_f32 })
+                v.row("titlebar_brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                    mini_brand_mark(mut v)
+                    let bst = v.style(ui.Style {
+                        font: ui.Font.sized(13.0_f32, ui.FACE_SEMIBOLD)
+                        color: .Some(sreq.ui_theme.ink_primary())
+                    })
+                    v.label_styled("Silent Room EQ", bst)
+                })
+            })
+
+            let vdiv_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+            v.rect("tb_side_div", ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: vdiv_st })
+
+            v.row("titlebar_right", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 10.0_f32
+                align: .Center
+                pad: ui.Insets { left: 16.0_f32, top: 0.0_f32, right: 0.0_f32, bottom: 0.0_f32 }
+            }, |mut v| {
+                v.spacer("titlebar_lead_grow", .Fill, .Fixed { pt: 0.0_f32 })
+
+                let settings_st = v.style(ui.Style {
+                    bg: .Some(if s.show_settings {
+                        sreq.ui_theme.bg_elevated()
+                    } else {
+                        ui.Color.clear()
+                    })
+                    hover_bg: .Some(sreq.ui_theme.hover_tint_strong())
+                    pressed_bg: .Some(sreq.ui_theme.selected_tint())
+                    radius: 6.5_f32
+                    pad: ui.Insets.xy(10.0_f32, 0.0_f32)
+                    transition: .Curve(motion.SNAP.enter)
+                })
+                v.row("btn_toggle_settings", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: 26.0_f32 }
+                    gap: 6.0_f32
+                    align: .Center
+                    style: settings_st
+                }, |mut v| {
+                    v.on_click(sreq.ui_state.Msg.ToggleSettings)
+                    sreq.ui_widgets.icon(
+                        mut v,
+                        "ic_settings",
+                        .SlidersHorizontal,
+                        13.5_f32,
+                        if s.show_settings { sreq.ui_theme.accent_tungsten() } else { sreq.ui_theme.ink_muted() },
+                    )
+                    let sl_st = v.style(ui.Style {
+                        font: ui.Font.sized(11.5_f32, ui.FACE_MEDIUM)
+                        color: .Some(if s.show_settings {
+                            sreq.ui_theme.ink_primary()
+                        } else {
+                            sreq.ui_theme.ink_body()
+                        })
+                        text_trim: .Cap
+                    })
+                    v.label_styled("Audio-Setup", sl_st)
+                })
+
+                let right_w: f32 = if is_macos { 14.0_f32 } else { 138.0_f32 }
+                v.spacer("titlebar_caption_spacer", .Fixed { pt: right_w }, .Fixed { pt: 0.0_f32 })
+            })
+        })
+
+        let div_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+        v.rect("titlebar_divider", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: sreq.ui_theme.TITLEBAR_BORDER_H }
+            style: div_st
+        })
+    })
+}
+
+// ── 2. Flush 216 pt Left Console Sidebar (architectural joinery, no cards) ──
+
+pub fn build_console_sidebar(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+) {
+    let is_measuring = s.is_measuring()
+    let measure_active = s.step == sreq.ui_state.Screen.Prepare || s.step == sreq.ui_state.Screen.Measuring
+    let review_active = s.step == sreq.ui_state.Screen.Review
+    let history_active = s.step == sreq.ui_state.Screen.History
+    let review_disabled = s.solution.is_none() || is_measuring
+
+    let measure_state: sreq.ui_widgets.NavTabState = if measure_active { .Active } else { .Normal }
+    let review_state: sreq.ui_widgets.NavTabState = if review_active {
+        .Active
+    } else if review_disabled {
+        .Disabled
+    } else {
+        .Normal
+    }
+    let history_state: sreq.ui_widgets.NavTabState = if history_active {
+        .Active
+    } else if is_measuring {
+        .Disabled
+    } else {
+        .Normal
+    }
+    let history_badge = if s.history_entries.len() > 0u64 {
+        sreq.ui_theme.fmt_u(s.history_entries.len())
+    } else {
+        ""
+    }
+    let measure_label = if is_measuring { "Messung läuft" } else { "Messen" }
+
+    // Global EQ state
+    let mode = s.apo_status.mode
+    let eq_is_on = mode == sreq.apo.ApoMode.RuneEq
+    let eq_dot = apo_mode_dot(mode)
+    let summary = if eq_is_on { s.active_eq_summary_label() } else { backend_status(s.apo_status) }
+    let eq_summary = fit_text(mut v, summary, ui.Font.sized(12.0_f32, ui.FACE_SEMIBOLD), 166.0_f32)
+    let eq_meta = match mode {
+        .RuneEq => {
+            match s.apo_status.active_rune_eq.clone() {
+                .Some(info) => "${info.filter_count} Filter, ${fmt_signed1_f64(info.preamp_db)} dB"
+                .None => "${s.apo_status.short_name} aktiv"
+            }
+        }
+        .Bypass => s.apo_status.backend_name.clone()
+        .PeaceEq => "${s.apo_status.peace_filter_count} externe Filter"
+        .Custom | .NotInstalled => s.apo_status.backend_name.clone()
+    }
+    let eq_meta_fit = fit_text(mut v, eq_meta, ui.Font.sized(11.0_f32, ui.FACE_REGULAR), 184.0_f32)
+
+    let spl_value = match s.live_spl {
+        .Some(r) => {
+            if !s.live_meter_active && !s.level_check_running { "" }
+            else if r.laeq_long >= 95.0_f32 || r.lc_peak >= 135.0_f32 { "Limit" }
+            else { sreq.ui_theme.fmt_db_c(r.dbc_slow) }
+        }
+        .None => ""
+    }
+    let side_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_sidebar())
+    })
+    v.row("console_sidebar_shell", ui.Box {
+        w: .Fixed { pt: sreq.ui_theme.SIDEBAR_W }
+        h: .Fill
+        gap: 0.0_f32
+    }, |mut v| {
+        v.col("console_sidebar", ui.Box {
+            w: .Fixed { pt: sreq.ui_theme.SIDEBAR_W - 1.0_f32 }
+            h: .Fill
+            gap: 0.0_f32
+            style: side_st
+        }, |mut v| {
+            // Navigation list with crisp Lucide vector icons
+            v.col("sidebar_nav", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 3.0_f32
+                pad: ui.Insets.xy(10.0_f32, 12.0_f32)
+            }, |mut v| {
+                sreq.ui_widgets.sidebar_nav_item_icon(
+                    mut v,
+                    "nav_measure",
+                    measure_label,
+                    "",
+                    .Some(.Mic),
+                    measure_state,
+                    sreq.ui_state.Msg.NavMeasure,
+                )
+                sreq.ui_widgets.sidebar_nav_item_icon(
+                    mut v,
+                    "nav_review",
+                    "Analyzer",
+                    "",
+                    .Some(.AudioLines),
+                    review_state,
+                    sreq.ui_state.Msg.NavReview,
+                )
+                sreq.ui_widgets.sidebar_nav_item_icon(
+                    mut v,
+                    "nav_history",
+                    "Verlauf",
+                    history_badge,
+                    .Some(.History),
+                    history_state,
+                    sreq.ui_state.Msg.NavHistory,
+                )
+            })
+
+            v.spacer("side_grow", .Fill, .Fill)
+
+            // Flush architectural bottom console rack (separated by clean hairlines)
+            sreq.ui_widgets.divider_h(mut v, "side_div_eq")
+            v.col("sidebar_master_eq", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0_f32
+                pad: ui.Insets.xy(14.0_f32, 13.0_f32)
+            }, |mut v| {
+                v.row("eq_top", ui.Box { w: .Fill, h: .Hug, gap: 7.0_f32, align: .Center }, |mut v| {
+                    sreq.ui_widgets.status_dot(mut v, "eq_dot", eq_dot, 7.0_f32)
+                    let est = v.style(ui.Style {
+                        font: ui.Font.sized(12.0_f32, ui.FACE_SEMIBOLD)
+                        color: .Some(sreq.ui_theme.ink_primary())
+                    })
+                    v.text_box("eq_name", eq_summary, .Fill, .Hug, est)
+                })
+                let mst = v.style(ui.Style {
+                    font: ui.Font.sized(11.0_f32, ui.FACE_REGULAR)
+                    color: .Some(sreq.ui_theme.ink_muted())
+                })
+                v.text_box("eq_meta", eq_meta_fit, .Fill, .Hug, mst)
+
+                let step_copy = s.step
+                let eq_on_copy = eq_is_on
+                sreq.ui_widgets.segmented_bar(
+                    mut v,
+                    "sidebar_ab_seg",
+                    ["Bypass", "EQ ein"],
+                    if eq_is_on { 1u64 } else { 0u64 },
+                    sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                    |i| {
+                        match step_copy {
+                            .Review => sreq.ui_state.Msg.ReviewAbPick(i)
+                            .History => sreq.ui_state.Msg.HistoryAbPick(i)
+                            .Prepare | .Measuring => {
+                                let want_on = i == 1u64
+                                if want_on != eq_on_copy {
+                                    sreq.ui_state.Msg.ToggleMasterEq
+                                } else {
+                                    sreq.ui_state.Msg.Tick
+                                }
+                            }
+                        }
+                    },
+                )
+
+                v.row("eq_autogain_row", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                    sreq.ui_widgets.toggle_switch(
+                        mut v,
+                        "sidebar_auto_gain",
+                        "Auto-Gain",
+                        s.auto_gain_match,
+                        sreq.ui_state.Msg.ToggleAutoGainMatch,
+                    )
+                    v.spacer("ag_sp", .Fill, .Fixed { pt: 0.0_f32 })
+                    match s.solution.clone() {
+                        .Some(sol) => {
+                            let ag_txt = if s.auto_gain_match {
+                                "${fmt_signed1_f64(sol.auto_gain.matched_bypass_preamp_db)} dB"
+                            } else {
+                                "0.0 dB"
+                            }
+                            let ag_st = v.style(ui.Style {
+                                font: sreq.ui_theme.font_tabular(10.5_f32, ui.FACE_MONO)
+                                color: .Some(if s.auto_gain_match { sreq.ui_theme.ink_body() } else { sreq.ui_theme.ink_muted() })
+                            })
+                            v.text("ag_val", ag_txt, ag_st)
+                        }
+                        .None => {}
+                    }
+                })
+            })
+
+            sreq.ui_widgets.divider_h(mut v, "side_div_spl")
+            v.col("sidebar_meter", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0_f32, 8.0_f32) }, |mut v| {
+                sreq.ui_widgets.sidebar_nav_item_icon(
+                    mut v,
+                    "nav_spl",
+                    "Pegel",
+                    spl_value,
+                    .Some(.Gauge),
+                    if s.show_spl_iso_panel { .Active } else { .Normal },
+                    sreq.ui_state.Msg.ToggleSplIsoPanel,
+                )
+            })
+        })
+
+        let rdiv = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_subtle()) })
+        v.rect("sidebar_divider", ui.Box { w: .Fixed { pt: 1.0_f32 }, h: .Fill, style: rdiv })
+    })
+}
+
+// ── 3. Notice banner ────────────────────────────────────────────────────────
+
+pub fn build_notice_banner(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState) {
+    match s.notice {
+        .Some(n) => {
+            let kind: sreq.ui_widgets.NoticeKind = match n.kind {
+                .Info => .Info
+                .Success => .Success
+                .Warning => .Warning
+                .Error => .Error
+            }
+            sreq.ui_widgets.notice_banner(
+                mut v,
+                "notice_banner",
+                kind,
+                n.message.clone(),
+                sreq.ui_state.Msg.DismissNotice,
+            )
+        }
+        .None => {}
+    }
+}
+
+// ── 4. Screen 1 — Prepare ("Messen") Flush Architectural Setup Desk ─────────
+
+priv fn hardware_segment(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    label: str,
+    value: str,
+    ic: poraui.theme.IconName,
+    ok: bool,
+    seg_w: f32,
+) {
+    let fitted = fit_text(mut v, value, sreq.ui_theme.font_small_medium(), std.f32.max(seg_w - 32.0_f32, 48.0_f32))
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(sreq.ui_theme.hover_tint())
+        pressed_bg: .Some(sreq.ui_theme.hover_tint_strong())
+        radius: 8.0_f32
+        pad: ui.Insets.xy(14.0_f32, 11.0_f32)
+        transition: .Curve(motion.SNAP.enter)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32, style: st }, |mut v| {
+        v.on_click(sreq.ui_state.Msg.OpenSettings)
+        v.row("chip_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32, align: .Center }, |mut v| {
+            sreq.ui_widgets.icon(mut v, "ic", ic, 12.5_f32, sreq.ui_theme.ink_muted())
+            let lst = v.style(ui.Style {
+                font: ui.Font.sized(11.0_f32, ui.FACE_MEDIUM)
+                color: .Some(sreq.ui_theme.ink_muted())
+                text_trim: .Cap
+            })
+            v.text_box("lbl", label, .Fill, .Hug, lst)
+            sreq.ui_widgets.status_dot(
+                mut v,
+                "dot",
+                if ok { sreq.ui_theme.accent_mint() } else { sreq.ui_theme.accent_coral() },
+                6.0_f32,
+            )
+        })
+        let vst = v.style(ui.Style {
+            font: ui.Font.sized(12.5_f32, ui.FACE_MEDIUM)
+            color: .Some(if ok { sreq.ui_theme.ink_primary() } else { sreq.ui_theme.ink_muted() })
+        })
+        v.text_box("val", fitted, .Fill, .Hug, vst)
+    })
+}
+
+/// Borderless flat 3-column hardware readiness bar separated by subtle hairlines.
+priv fn hardware_strip(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState, row_w: f32) {
+    let mic_ok = s.selected_input.is_some()
+    let mic_short = match s.selected_input.clone() {
+        .Some(inp) => inp
+        .None => "Mikrofon wählen"
+    }
+    let mic_label = match s.active_calibration() {
+        .Some(cal) => if cal.is_90deg { "Mikrofon · 90°" } else { "Mikrofon · 0°" }
+        .None => "Mikrofon"
+    }
+    let out_ok = s.selected_output.is_some()
+    let out_short = match s.selected_output.clone() {
+        .Some(out) => out
+        .None => "Ausgabe wählen"
+    }
+    let apo_ok = s.apo_status.installed && s.apo_status.writable
+    let apo_value = if apo_ok { "Bereit" } else if s.apo_status.installed { "Kein Schreibzugriff" } else { backend_status(s.apo_status) }
+    let apo_label = s.apo_status.short_name.clone()
+    let seg_w = std.f32.max(row_w / 3.0_f32, 120.0_f32)
+
+    let strip_st = v.style(ui.Style {
+        bg: .Some(sreq.ui_theme.bg_card())
+        radius: 10.0_f32
+    })
+    v.row("hw_strip", ui.Box { w: .Fill, h: .Hug, gap: 0.0_f32, style: strip_st }, |mut v| {
+        hardware_segment(mut v, "chip_mic", mic_label, mic_short, .Mic, mic_ok, seg_w)
+        sreq.ui_widgets.divider_v(mut v, "hw_div_1")
+        hardware_segment(mut v, "chip_out", "Ausgabe", out_short, .Volume2, out_ok, seg_w)
+        sreq.ui_widgets.divider_v(mut v, "hw_div_2")
+        hardware_segment(mut v, "chip_apo", apo_label, apo_value, .SlidersHorizontal, apo_ok, seg_w)
+    })
+}
+
+priv fn zone_option(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    zone: sreq.ui_state.MeasurementZone,
+    title: str,
+    duration: str,
+    desc: str,
+    selected: bool,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { sreq.ui_theme.bg_elevated() } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { sreq.ui_theme.bg_elevated_top() } else { sreq.ui_theme.hover_tint() })
+        pressed_bg: .Some(sreq.ui_theme.selected_tint())
+        radius: 8.0_f32
+        pad: ui.Insets.xy(14.0_f32, 0.0_f32)
+        transition: .Curve(motion.SNAP.enter)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 68.0_f32 }, gap: 12.0_f32, align: .Center, style: st }, |mut v| {
+        v.on_click(sreq.ui_state.Msg.SelectZone(zone))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
+        let radio = v.style(ui.Style {
+            border_w: 1.5_f32
+            border: .Some(if selected { sreq.ui_theme.accent_tungsten() } else { sreq.ui_theme.ink_muted() })
+            corners: .Circle
+        })
+        v.row("radio", ui.Box {
+            w: .Fixed { pt: 16.0_f32 }
+            h: .Fixed { pt: 16.0_f32 }
+            justify: .Center
+            align: .Center
+            style: radio
+        }, |mut v| {
+            if selected { sreq.ui_widgets.status_dot(mut v, "dot", sreq.ui_theme.accent_tungsten(), 8.0_f32) }
+        })
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+            v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.section_label(mut v, title)
+                v.spacer("grow", .Fill, .Fixed { pt: 0.0_f32 })
+                let time_st = v.style(ui.Style {
+                    font: sreq.ui_theme.font_tabular(12.5_f32, ui.FACE_MEDIUM)
+                    color: .Some(if selected { sreq.ui_theme.accent_tungsten() } else { sreq.ui_theme.ink_muted() })
+                })
+                v.text("time", duration, time_st)
+            })
+            let dst = subtle_box_style(mut v)
+            v.text_box("desc", desc, .Fill, .Hug, dst)
+        })
+    })
+}
+
+priv fn mode_section(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState, row_w: f32) {
+    let sel = s.selected_scan_zone
+    let map_w = std.f32.round(row_w * 0.425_f32)
+    let st = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_card()), radius: 12.0_f32, pad: ui.Insets.all(12.0_f32) })
+    v.row("mode_section", ui.Box { w: .Fill, h: .Hug, gap: 16.0_f32, style: st, align: .Center }, |mut v| {
+        v.col("mode_cards", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
+            zone_option(mut v, "mode_listen", .ListeningPosition, "Hörposition", "15 s",
+                "Für einen einzelnen Sitzplatz", sel == sreq.ui_state.MeasurementZone.ListeningPosition)
+            zone_option(mut v, "mode_room", .RoomScan, "Raum-Scan", "20 s",
+                "Für den gesamten Sitzbereich", sel == sreq.ui_state.MeasurementZone.RoomScan)
+            zone_option(mut v, "mode_combined", .Combined, "Kombi", "35 s",
+                "Bass im Raum, Mitten und Höhen am Platz", sel == sreq.ui_state.MeasurementZone.Combined)
+        })
+        sreq.ui_widgets.room_map(mut v, zone_room_zone(sel), map_w)
+    })
+}
+
+priv fn integrated_level_and_launch(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState) {
+    let active = s.level_check_running || s.level_check_has_result
+    let sweep_seconds = sreq.ui_theme.fmt_f0(sreq.ui_state.duration_at(s.duration_idx).to_f32())
+    let calibrated = s.active_calibration().is_some()
+    let reading: sreq.dsp.LiveSplReading = match s.level_check_reading {
+        .Some(r) => r,
+        .None => sreq.dsp.LiveSplReading {
+            rms_dbfs: s.level_check_rms
+            peak_dbfs: s.level_check_peak
+            dba_slow: 20.0_f32
+            dbc_slow: 20.0_f32
+            ..sreq.dsp.LiveSplReading.default()
+        }
+    }
+    let clipping = active && reading.peak_dbfs >= -3.0_f32
+
+    let status_text = ""
+    let status_tone: sreq.ui_widgets.PillTone = .Muted
+    if active {
+        if clipping {
+            status_text = "Clipping, Pegel senken"
+            status_tone = .Rose
+        } else if calibrated {
+            if reading.dbc_slow < 68.0_f32 {
+                status_text = "Lauter stellen"
+                status_tone = .Amber
+            } else if reading.dbc_slow < 74.0_f32 {
+                status_text = "Etwas leise"
+                status_tone = .Neutral
+            } else if reading.dbc_slow <= 84.0_f32 {
+                status_text = "Optimal"
+                status_tone = .Emerald
+            } else {
+                status_text = "Leiser stellen"
+                status_tone = .Rose
+            }
+        } else if reading.rms_dbfs < -50.0_f32 {
+            status_text = "Lauter stellen"
+            status_tone = .Amber
+        } else if reading.rms_dbfs < -46.0_f32 {
+            status_text = "Etwas leise"
+            status_tone = .Neutral
+        } else if reading.rms_dbfs <= -26.0_f32 {
+            status_text = "Optimal"
+            status_tone = .Emerald
+        } else {
+            status_text = "Leiser stellen"
+            status_tone = .Amber
+        }
+    }
+
+    let seg_count = 36u64
+    let lit_count: u64 = if !active {
+        0u64
+    } else if calibrated {
+        let norm = std.f32.clamp((reading.dbc_slow - 45.0_f32) / 60.0_f32, 0.0_f32, 1.0_f32)
+        std.f32.round(norm * seg_count.to_f32()).to_u64()
+    } else {
+        let norm = std.f32.clamp((reading.rms_dbfs + 65.0_f32) / 65.0_f32, 0.0_f32, 1.0_f32)
+        std.f32.round(norm * seg_count.to_f32()).to_u64()
+    }
+
+    let optimal_border = active
+        && calibrated
+        && reading.dbc_slow >= 74.0_f32
+        && reading.dbc_slow <= 84.0_f32
+        && !clipping
+    let card_border = if optimal_border {
+        sreq.ui_theme.accent_mint_border()
+    } else {
+        sreq.ui_theme.border_subtle()
+    }
+
+    card_box(mut v, "level_check_card", card_border, |mut v| {
+        v.row("level_header", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0_f32
+            align: .Center
+        }, |mut v| {
+            sreq.ui_widgets.section_label(mut v, "Messpegel")
+            if active {
+                sreq.ui_widgets.badge_pill(mut v, "level_status_badge", status_text, status_tone)
+            } else {
+                sreq.ui_widgets.subtle_label(mut v, "Test mit rosa Rauschen")
+            }
+            v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+            if active {
+                let rst = v.style(ui.Style {
+                    font: mono_body_font()
+                    color: .Some(if clipping { sreq.ui_theme.accent_coral() } else { sreq.ui_theme.ink_primary() })
+                })
+                let level = if calibrated {
+                    sreq.ui_theme.fmt_db_c(reading.dbc_slow)
+                } else {
+                    sreq.ui_theme.fmt_dbfs_signed(reading.rms_dbfs)
+                }
+                v.text_box("level_value", level, .Hug, .Hug, rst)
+                sreq.ui_widgets.subtle_label(mut v, "Peak ${sreq.ui_theme.fmt_dbfs_signed(reading.peak_dbfs)}")
+            }
+            let lc_label = if s.level_check_running { "Stoppen" } else { "Pegel prüfen" }
+            let lc_kind: sreq.ui_widgets.BtnKind = if s.level_check_running { .Danger } else { .Secondary }
+            let lc_ic: poraui.theme.IconName = if s.level_check_running { .Square } else { .Activity }
+            sreq.ui_widgets.button(
+                mut v,
+                "btn_level_check",
+                lc_label,
+                sreq.ui_widgets.ButtonSpec { kind: lc_kind, size: .Sm, icon: .Some(lc_ic) },
+                sreq.ui_state.Msg.ToggleLevelCheck,
+            )
+        })
+
+        let meter_st = v.style(ui.Style {
+            bg: .Some(sreq.ui_theme.bg_tile())
+            radius: 7.0_f32
+            pad: ui.Insets.xy(11.0_f32, 10.0_f32)
+        })
+        v.col("level_meter_box", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 6.0_f32
+            style: meter_st
+        }, |mut v| {
+            v.row("level_segs", ui.Box { w: .Fill, h: .Hug, gap: 3.0_f32, align: .Center }, |mut v| {
+                for i in 0..seg_count {
+                    let in_optimal = false
+                    let lit_color = sreq.ui_theme.accent_sky()
+                    if calibrated {
+                        let db = 45.0_f32 + (i.to_f32() / 35.0_f32) * 60.0_f32
+                        in_optimal = db >= 74.0_f32 && db <= 84.0_f32
+                        if db > 84.0_f32 {
+                            lit_color = sreq.ui_theme.accent_coral()
+                        } else if db >= 74.0_f32 {
+                            lit_color = sreq.ui_theme.accent_mint()
+                        } else {
+                            lit_color = sreq.ui_theme.accent_sky()
+                        }
+                    } else {
+                        let db = -65.0_f32 + (i.to_f32() / 35.0_f32) * 65.0_f32
+                        in_optimal = db >= -46.0_f32 && db <= -26.0_f32
+                        if db > -12.0_f32 {
+                            lit_color = sreq.ui_theme.accent_coral()
+                        } else if db >= -46.0_f32 && db <= -26.0_f32 {
+                            lit_color = sreq.ui_theme.accent_mint()
+                        } else {
+                            lit_color = sreq.ui_theme.accent_sky()
+                        }
+                    }
+                    let color = sreq.ui_theme.unlit_tick()
+                    if i < lit_count {
+                        color = lit_color
+                    } else if in_optimal {
+                        color = sreq.ui_theme.accent_mint().with_alpha(0.16_f32)
+                    }
+                    let st = v.style(ui.Style { bg: .Some(color), radius: 1.5_f32 })
+                    v.col_ix(i, ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: 10.0_f32 }
+                        style: st
+                    }, |mut v| { v.decorative() })
+                }
+            })
+            v.row("level_captions", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                if calibrated {
+                    sreq.ui_widgets.subtle_label(mut v, "45 dB(C)")
+                    v.spacer("sp1", .Fill, .Fixed { pt: 0.0_f32 })
+                    sreq.ui_widgets.subtle_label(mut v, "Ziel 75–83 dB(C) Slow")
+                    v.spacer("sp2", .Fill, .Fixed { pt: 0.0_f32 })
+                    sreq.ui_widgets.subtle_label(mut v, "105 dB(C)")
+                } else {
+                    sreq.ui_widgets.subtle_label(mut v, "-65 dBFS")
+                    v.spacer("sp1", .Fill, .Fixed { pt: 0.0_f32 })
+                    sreq.ui_widgets.subtle_label(mut v, "Ziel −46 bis −26 dBFS")
+                    v.spacer("sp2", .Fill, .Fixed { pt: 0.0_f32 })
+                    sreq.ui_widgets.subtle_label(mut v, "0 dBFS")
+                }
+            })
+        })
+
+        sreq.ui_widgets.divider_h(mut v, "launch_div")
+
+        v.row("cta_row", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0_f32
+            align: .Center
+        }, |mut v| {
+            sreq.ui_widgets.button(
+                mut v, "btn_demo_wizard", "Demo laden",
+                sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Md, icon: .Some(.AudioLines) },
+                sreq.ui_state.Msg.RunDemo,
+            )
+            sreq.ui_widgets.button(
+                mut v, "btn_quick_sweep", "Sweep · ${sweep_seconds} s",
+                sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Md, icon: .Some(.Activity) },
+                sreq.ui_state.Msg.StartQuickSweep,
+            )
+            v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+            if s.apo_status.installed && s.apo_status.writable {
+                sreq.ui_widgets.subtle_label(mut v, "Messung ohne EQ")
+            }
+            sreq.ui_widgets.button(
+                mut v, "btn_start_wizard", "Messung starten",
+                sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Lg, icon: .Some(.Play) },
+                sreq.ui_state.Msg.StartSelectedMeasurement,
+            )
+        })
+    })
+}
+
+pub fn build_prepare_screen(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    now_ns: u64,
+    content_w: f32,
+) {
+    let _ = now_ns
+    let inner_w = std.f32.min(972.0_f32, std.f32.max(content_w + 40.0_f32, 460.0_f32))
+    let row_w = std.f32.max(inner_w - 40.0_f32, 420.0_f32)
+    v.scroll("prepare_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+        v.row("prepare_center", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+            v.col("prepare_inner", ui.Box {
+                w: .Fixed { pt: inner_w }
+                h: .Hug
+                gap: if v.vp().h < 700.0_f32 { 14.0_f32 } else { 22.0_f32 }
+                pad: ui.Insets.xy(20.0_f32, if v.vp().h < 700.0_f32 { 16.0_f32 } else { 32.0_f32 })
+            }, |mut v| {
+                build_notice_banner(mut v, s)
+
+                v.row("prepare_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0_f32 }, |mut v| {
+                    let hst = v.style(ui.Style {
+                        font: sreq.ui_theme.font_title()
+                        color: .Some(sreq.ui_theme.ink_primary())
+                    })
+                    v.label_styled("Raum einmessen", hst)
+                    v.spacer("ph_sp", .Fill, .Fixed { pt: 0.0_f32 })
+                    let hint = match s.active_calibration() {
+                        .Some(cal) => if cal.is_90deg { "UMIK-1 zur Decke ausrichten" } else { "UMIK-1 auf die Lautsprecher richten" }
+                        .None => "Mikrofon auf Ohrhöhe halten"
+                    }
+                    sreq.ui_widgets.subtle_label(mut v, hint)
+                })
+
+                hardware_strip(mut v, s, row_w)
+                mode_section(mut v, s, row_w)
+                integrated_level_and_launch(mut v, s)
+            })
+        })
+    })
+}
+
+// ── 5. Screen 2 — Measuring (Flush Live Acoustic Capture) ───────────────────
+
+pub fn build_measuring_screen(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+    now_ns: u64,
+    content_w: f32,
+) {
+    let pending = s.pending_room_phase
+    let live_h = std.f32.clamp(v.vp().h - 452.0_f32, 174.0_f32, 640.0_f32)
+    let phase_title = "Raum-Scan"
+    if pending {
+        phase_title = "Weiter zum Raum-Scan"
+    } else if s.current_scan_zone == sreq.ui_state.MeasurementZone.ListeningPosition {
+        phase_title = if s.measure_phase is .Running { .. } { "Frequenz-Sweep" } else { "Hörposition" }
+    }
+    let eq_badge = backend_status(s.apo_status)
+
+    v.scroll("measuring_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0_f32 }, |mut v| {
+        v.col("measuring_inner", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 14.0_f32
+            pad: ui.Insets.xy(20.0_f32, 18.0_f32)
+        }, |mut v| {
+            v.row("measuring_header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 10.0_f32
+                align: .Center
+            }, |mut v| {
+                sreq.ui_widgets.glow_dot(mut v, "phase_dot", sreq.ui_theme.accent_mint())
+                let tst = v.style(ui.Style {
+                    font: sreq.ui_theme.font_title()
+                    color: .Some(sreq.ui_theme.ink_primary())
+                })
+                v.label_styled(phase_title, tst)
+                v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                sreq.ui_widgets.badge_pill(mut v, "phase_badge", eq_badge, .Neutral)
+            })
+
+            build_notice_banner(mut v, s)
+
+            if pending {
+                card_box(mut v, "phase2_card", sreq.ui_theme.accent_tungsten_border(), |mut v| {
+                    v.row("phase2_row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 20.0_f32
+                        align: .Center
+                    }, |mut v| {
+                        sreq.ui_widgets.room_position_visualizer(
+                            mut v,
+                            "phase2_room",
+                            sreq.ui_widgets.RoomZone.RoomOnly,
+                            -1.0_f32,
+                        )
+                        v.col("phase2_text", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32 }, |mut v| {
+                            let htst = v.style(ui.Style {
+                                font: sreq.ui_theme.font_title()
+                                color: .Some(sreq.ui_theme.ink_primary())
+                            })
+                            v.text_box("phase2_title", "Hörposition erfasst", .Hug, .Hug, htst)
+                            let dst = subtle_box_style(mut v)
+                            v.text_box(
+                                "phase2_desc",
+                                "Bewege das Mikrofon 20 Sekunden lang durch den Sitzbereich.",
+                                .Fill,
+                                .Hug,
+                                dst,
+                            )
+                            v.row("phase2_actions", ui.Box { w: .Hug, h: .Hug, gap: 10.0_f32, align: .Center }, |mut v| {
+                                sreq.ui_widgets.button(
+                                    mut v,
+                                    "btn_start_phase2",
+                                    "Raum-Scan starten",
+                                    sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Lg, icon: .Some(.Play) },
+                                    sreq.ui_state.Msg.StartPhase2,
+                                )
+                                sreq.ui_widgets.button(
+                                    mut v,
+                                    "btn_skip_phase2",
+                                    "Direkt auswerten",
+                                    sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Lg, icon: .Some(.Check) },
+                                    sreq.ui_state.Msg.SkipPhase2,
+                                )
+                            })
+                        })
+                    })
+                })
+            } else {
+                let progress_frac = 0.0_f32
+                let progress_label = "Vorbereitung"
+                let stability_val = 0.0_f32
+                let rms_val = -60.0_f32
+                let frames_val = 0u64
+                let is_trueplay = true
+                match s.measure_phase.clone() {
+                    .TruePlayRunning {
+                        elapsed_sec
+                        max_sec
+                        frames_captured
+                        stability_pct
+                        rms_dbfs
+                    } => {
+                        let denom = std.f32.max(max_sec, 1.0_f32)
+                        progress_frac = std.f32.clamp(elapsed_sec / denom, 0.0_f32, 1.0_f32)
+                        let es = sreq.ui_theme.fmt_f1(elapsed_sec)
+                        let ms = sreq.ui_theme.fmt_f0(max_sec)
+                        progress_label = "${es} von ${ms} s"
+                        stability_val = stability_pct
+                        rms_val = rms_dbfs
+                        frames_val = frames_captured
+                        is_trueplay = true
+                    }
+                    .Running { fraction, rms_dbfs, stage } => {
+                        progress_frac = fraction
+                        progress_label = stage
+                        stability_val = std.f32.clamp(fraction * 100.0_f32, 0.0_f32, 100.0_f32)
+                        rms_val = rms_dbfs
+                        frames_val = 0u64
+                        is_trueplay = false
+                    }
+                    .Idle => {
+                        progress_frac = 0.0_f32
+                        progress_label = "Vorbereitung"
+                        stability_val = 0.0_f32
+                        rms_val = -60.0_f32
+                        frames_val = 0u64
+                        is_trueplay = true
+                    }
+                }
+                let pulse_phase = sreq.ui_widgets.room_pulse_phase(now_ns)
+
+                card_box(mut v, "meas_stats_card", sreq.ui_theme.border_subtle(), |mut v| {
+                    v.row("meas_stats_row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 18.0_f32
+                        align: .Center
+                    }, |mut v| {
+                        sreq.ui_widgets.room_position_visualizer(
+                            mut v,
+                            "meas_room_vis",
+                            zone_room_zone(s.current_scan_zone),
+                            pulse_phase,
+                        )
+                        v.col("meas_mid", ui.Box { w: .Fill, h: .Hug, gap: 12.0_f32 }, |mut v| {
+                            sreq.ui_widgets.progress_bar_labeled(
+                                mut v,
+                                "meas_progress",
+                                progress_label,
+                                progress_frac,
+                            )
+                            v.row("meas_tiles", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                gap: 16.0_f32
+                                align: .Center
+                            }, |mut v| {
+                                sreq.ui_widgets.metric_tile(
+                                    mut v,
+                                    "tp_frames",
+                                    "Frames",
+                                    sreq.ui_theme.fmt_u(frames_val),
+                                    sreq.ui_widgets.MetricSpec { tone: .Default, compact: true },
+                                )
+                                sreq.ui_widgets.metric_tile(
+                                    mut v,
+                                    "tp_stab",
+                                    "Stabilität",
+                                    sreq.ui_theme.fmt_pct(stability_val),
+                                    sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                                )
+                                sreq.ui_widgets.metric_tile(
+                                    mut v,
+                                    "tp_rms",
+                                    "RMS",
+                                    sreq.ui_theme.fmt_dbfs_signed(rms_val),
+                                    sreq.ui_widgets.MetricSpec { tone: .Sky, compact: true },
+                                )
+                            })
+                        })
+                        if content_w >= 820.0_f32 { sreq.ui_widgets.live_mic_meter(mut v, "meas_vu", rms_val, rms_val) }
+                    })
+                })
+
+                // Flush live frequency response oscilloscope
+                let smoothed_opt: Option<sreq.dsp.FrequencyResponse> = match s.review_smoothed_cached() {
+                    .Some(r) => .Some(r),
+                    .None => s.smoothed_response(),
+                }
+                match smoothed_opt {
+                    .Some(smoothed) => {
+                        let freqs_all = smoothed.freqs.clone()
+                        let measured_vals = smoothed.spl_db.clone()
+                        let mid_ref = sreq.dsp.FrequencyResponse.mean_db_in_range(
+                            smoothed.clone(),
+                            250.0_f64,
+                            2000.0_f64,
+                        )
+                        let target_vals: Vec<f64> = Vec.new()
+                        for f in freqs_all {
+                            target_vals.push(mid_ref + s.target_curve.offset_db(f))
+                        }
+                        let series: Vec<sreq.ui_charts.ChartSeries> = Vec.new()
+                        let s_meas = sreq.ui_charts.ChartSeries.new(
+                            "Gemessen",
+                            freqs_all.clone(),
+                            measured_vals,
+                            sreq.ui_theme.accent_amber(),
+                        ).with_style(2.1_f32, false).with_fill(0.10_f32)
+                        let s_targ = sreq.ui_charts.ChartSeries.new(
+                            "Ziel",
+                            freqs_all,
+                            target_vals,
+                            sreq.ui_theme.accent_sky(),
+                        ).with_style(1.65_f32, true)
+                        series.push(move s_meas)
+                        series.push(move s_targ)
+                        let plot_w = std.f32.max(
+                            content_w - sreq.ui_charts.CHART_Y_AXIS_W,
+                            140.0_f32,
+                        )
+                        v.col("meas_chart_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
+                            v.row("chart_header", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                gap: 8.0_f32
+                                align: .Center
+                            }, |mut v| {
+                                sreq.ui_widgets.section_label(mut v, "Live-Frequenzgang")
+                                v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                                sreq.ui_widgets.subtle_label(
+                                    mut v,
+                                    "Räumlicher Mittelwert",
+                                )
+                            })
+                            sreq.ui_charts.live_preview_chart(
+                                mut v,
+                                "meas_live_chart",
+                                plot_w,
+                                live_h,
+                                series.view_of(),
+                                .None,
+                                |_h| sreq.ui_state.Msg.Tick,
+                            )
+                        })
+                    }
+                    .None => {
+                        let empty_st = v.style(ui.Style {
+                            bg: .Some(sreq.ui_theme.bg_tile())
+                            border_w: 1.0_f32
+                            border: .Some(sreq.ui_theme.border_subtle())
+                            radius: 6.0_f32
+                            pad: ui.Insets.all(18.0_f32)
+                        })
+                        v.col("meas_chart_empty", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: live_h }
+                            gap: 8.0_f32
+                            align: .Center
+                            justify: .Center
+                            style: empty_st
+                        }, |mut v| {
+                            let tst = v.style(ui.Style {
+                                font: sreq.ui_theme.font_title()
+                                color: .Some(sreq.ui_theme.ink_primary())
+                            })
+                            v.label_styled("Warte auf akustisches Signal", tst)
+                            sreq.ui_widgets.subtle_label(
+                                mut v,
+                                "Die Kurve erscheint nach den ersten Messwerten.",
+                            )
+                        })
+                    }
+                }
+
+                v.row("meas_actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0_f32
+                    align: .Center
+                }, |mut v| {
+                    if is_trueplay {
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_finish_trueplay",
+                            "Fertig und auswerten",
+                            sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Lg, icon: .Some(.Check) },
+                            sreq.ui_state.Msg.FinishTruePlay,
+                        )
+                    }
+                    sreq.ui_widgets.button(
+                        mut v,
+                        "btn_cancel_measure",
+                        "Abbrechen",
+                        sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Lg, icon: .Some(.X) },
+                        sreq.ui_state.Msg.CancelMeasurement,
+                    )
+                })
+            }
+        })
+    })
+}
+
+// ── 6. Dockable ISO 1996 / DIN 15905-5 Club SPL Meter Panel ─────────────────
+
+priv fn spl_value_text(available: bool, value: f32) -> str {
+    if available { sreq.ui_theme.fmt_db(value) } else { "—" }
+}
+
+priv fn iso_col_header(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    label: str,
+    w: f32,
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(10.5_f32, ui.FACE_MEDIUM)
+        color: .Some(sreq.ui_theme.ink_muted())
+    })
+    v.text_box(key, label, .Fixed { pt: w }, .Hug, st)
+}
+
+priv fn iso_row(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    key: str,
+    name: str,
+    color: ui.Color,
+    available: bool,
+    fast: f32,
+    slow: f32,
+    leq_s: f32,
+    leq_l: f32,
+    alt: bool,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if alt { sreq.ui_theme.bg_tile() } else { ui.Color.clear() })
+        radius: 4.0_f32
+        pad: ui.Insets.xy(10.0_f32, 5.0_f32)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32, align: .Center, style: st }, |mut v| {
+        let nst = v.style(ui.Style {
+            font: ui.Font.sized(11.5_f32, ui.FACE_SEMIBOLD)
+            color: .Some(color)
+        })
+        v.text_box("name", name, .Fixed { pt: 64.0_f32 }, .Hug, nst)
+        let fst = v.style(ui.Style {
+            font: mono_font()
+            color: .Some(sreq.ui_theme.ink_primary())
+        })
+        v.text_box("fast", spl_value_text(available, fast), .Fixed { pt: 105.0_f32 }, .Hug, fst)
+        let sst = v.style(ui.Style {
+            font: mono_font()
+            color: .Some(sreq.ui_theme.ink_body())
+        })
+        v.text_box("slow", spl_value_text(available, slow), .Fixed { pt: 105.0_f32 }, .Hug, sst)
+        let qst = v.style(ui.Style {
+            font: mono_font()
+            color: .Some(color)
+        })
+        v.text_box("leq_s", spl_value_text(available, leq_s), .Fixed { pt: 112.0_f32 }, .Hug, qst)
+        v.text_box("leq_l", spl_value_text(available, leq_l), .Fill, .Hug, qst)
+    })
+}
+
+pub fn build_spl_club_panel(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState, height: f32) {
+    let spl: sreq.dsp.LiveSplReading = match s.live_spl {
+        .Some(r) => r,
+        .None => sreq.dsp.LiveSplReading.default()
+    }
+    let available = s.live_spl.is_some() && (s.live_meter_active || s.level_check_running)
+    let cal_ok = s.active_calibration().is_some()
+    let din_label = "Unter Limit"
+    let din_tone: sreq.ui_widgets.PillTone = .Emerald
+    if !available {
+        din_label = "Kein Signal"
+        din_tone = .Muted
+    } else if spl.laeq_long >= 99.0_f32 || spl.lc_peak >= 135.0_f32 {
+        din_label = "Limit erreicht"
+        din_tone = .Rose
+    } else if spl.laeq_long >= 95.0_f32 {
+        din_label = "Ab 95 dB"
+        din_tone = .Amber
+    } else if spl.laeq_long >= 85.0_f32 {
+        din_label = "Laut (≥85 dB)"
+        din_tone = .Neutral
+    } else if !cal_ok {
+        din_label = "Schätzwert"
+        din_tone = .Muted
+    }
+
+    let top_line = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_medium()) })
+    let dock_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_sidebar()), clip_children: true })
+    v.col("spl_iso_panel", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 0.0_f32, style: dock_st }, |mut v| {
+        v.rect("spl_iso_topline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0_f32 }, style: top_line })
+        let body_st = v.style(ui.Style {
+            bg: .Some(sreq.ui_theme.bg_sidebar())
+            pad: ui.Insets.xy(18.0_f32, 13.0_f32)
+        })
+        v.col("spl_iso_body", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0_f32
+            style: body_st
+        }, |mut v| {
+            v.row("iso_header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0_f32
+                align: .Center
+            }, |mut v| {
+                sreq.ui_widgets.section_label(mut v, "Club-Pegel")
+                sreq.ui_widgets.badge_pill(
+                    mut v,
+                    "spl_cal_badge",
+                    if cal_ok { "Kalibriert" } else { "Unkalibriert" },
+                    if cal_ok { .Emerald } else { .Amber },
+                )
+                sreq.ui_widgets.badge_pill(mut v, "spl_din_badge", din_label, din_tone)
+                v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                let clock = if available { sreq.ui_theme.fmt_clock(spl.elapsed_sec.to_u64()) } else { "–:–" }
+                sreq.ui_widgets.subtle_label(mut v, clock)
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_reset_spl",
+                    "Zurücksetzen",
+                    sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Mini, disabled: !available, icon: .Some(.RotateCcw) },
+                    sreq.ui_state.Msg.ResetSplIntegrator,
+                )
+                sreq.ui_widgets.button(
+                    mut v,
+                    "btn_toggle_iso_spl",
+                    "Schließen",
+                    sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Mini, icon: .Some(.X) },
+                    sreq.ui_state.Msg.ToggleSplIsoPanel,
+                )
+            })
+
+            v.row("spl_hero_tiles", ui.Box { w: .Fill, h: .Hug, gap: 16.0_f32 }, |mut v| {
+                sreq.ui_widgets.metric_tile(
+                    mut v,
+                    "spl_tile_dba",
+                    "dB(A) Slow",
+                    spl_value_text(available, spl.dba_slow),
+                    sreq.ui_widgets.MetricSpec { tone: .Mint, compact: true },
+                )
+                sreq.ui_widgets.metric_tile(
+                    mut v,
+                    "spl_tile_dbc",
+                    "dB(C) Slow",
+                    spl_value_text(available, spl.dbc_slow),
+                    sreq.ui_widgets.MetricSpec { tone: .Violet, compact: true },
+                )
+                sreq.ui_widgets.metric_tile(
+                    mut v,
+                    "spl_tile_laeq",
+                    "LAeq,30m (Limit 99)",
+                    spl_value_text(available, spl.laeq_long),
+                    sreq.ui_widgets.MetricSpec { tone: if spl.laeq_long >= 95.0_f32 { .Rose } else { .Sky }, compact: true },
+                )
+                sreq.ui_widgets.metric_tile(
+                    mut v,
+                    "spl_tile_lcpk",
+                    "LCpeak (Limit 135)",
+                    spl_value_text(available, spl.lc_peak),
+                    sreq.ui_widgets.MetricSpec { tone: .Amber, compact: true },
+                )
+            })
+
+            sreq.ui_widgets.divider_h(mut v, "iso_tbl_div")
+
+            v.col("iso_table", ui.Box { w: .Fill, h: .Hug, gap: 2.0_f32 }, |mut v| {
+                v.row("iso_columns", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0_f32
+                    align: .Center
+                    style: v.style(ui.Style { pad: ui.Insets.xy(10.0_f32, 0.0_f32) })
+                }, |mut v| {
+                    iso_col_header(mut v, "col_head_1", "Filter", 64.0_f32)
+                    iso_col_header(mut v, "col_head_2", "Fast (125 ms)", 105.0_f32)
+                    iso_col_header(mut v, "col_head_3", "Slow (1 s)", 105.0_f32)
+                    iso_col_header(mut v, "col_head_4", "Leq (15 s)", 112.0_f32)
+                    iso_col_header(mut v, "col_head_5", "Leq (30 min DIN)", 140.0_f32)
+                })
+                iso_row(mut v, "iso_row_a", "dB(A)", sreq.ui_theme.accent_mint(), available, spl.dba_fast, spl.dba_slow, spl.laeq_short, spl.laeq_long, true)
+                iso_row(mut v, "iso_row_b", "dB(B)", sreq.ui_theme.accent_sky(), available, spl.dbb_fast, spl.dbb_slow, spl.lbeq_short, spl.lbeq_long, false)
+                iso_row(mut v, "iso_row_c", "dB(C)", sreq.ui_theme.accent_violet(), available, spl.dbc_fast, spl.dbc_slow, spl.lceq_short, spl.lceq_long, true)
+            })
+        })
+    })
+}
+
+pub fn build_spl_footer_dock(mut v: ui.View<sreq.ui_state.Msg>, s: sreq.ui_state.AppState) {
+    build_spl_club_panel(mut v, s, sreq.ui_theme.SPL_DOCK_H)
+}
+
+// ── 7. Slide-over Hardware & System Settings Drawer (340 pt) ────────────────
+
+priv fn find_option_index(options: [str], needle: Option<str>) -> Option<u64> {
+    match needle {
+        .Some(val) => {
+            let i = 0u64
+            while i < options.len() {
+                if options[i] == val { return .Some(i) }
+                i += 1u64
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn build_settings_drawer(
+    mut v: ui.View<sreq.ui_state.Msg>,
+    s: sreq.ui_state.AppState,
+) {
+    // One reversible spring drives the sheet and backdrop. Keep asking for it
+    // while closed so the next open starts at the right edge.
+    let open = ui.clamp01(v.spring("settings_open", if s.show_settings { 1.0_f32 } else { 0.0_f32 }, motion.SNAP))
+    if !s.show_settings && open <= 0.0_f32 { return }
+
+    let cal_options: Vec<str> = Vec.new()
+    for cal in s.calibrations { cal_options.push(cal.display_name.clone()) }
+    let input_sel = find_option_index(s.devices.inputs.view_of(), s.selected_input.clone())
+    let output_sel = find_option_index(s.devices.outputs.view_of(), s.selected_output.clone())
+    let cal_open = s.open_dropdown is .Some(.Calibration)
+    let input_open = s.open_dropdown is .Some(.Input)
+    let output_open = s.open_dropdown is .Some(.Output)
+
+    let channel_idx: u64 = match s.channel_mode {
+        .Stereo => 0u64
+        .Left => 1u64
+        .Right => 2u64
+    }
+
+    let maint_title = s.apo_status.backend_name.clone()
+    let mode_label = backend_status(s.apo_status)
+    let filter_count = sreq.ui_theme.fmt_u(s.apo_status.peace_filter_count)
+    let filter_word = if std.os.target() is .MacOs { "SoundSource-Filter" } else { "Peace-Filter" }
+    let status_line = if s.apo_status.peace_filter_count > 0u64 { "${mode_label} · ${filter_count} ${filter_word}" } else { mode_label }
+    let restore_label = s.apo.restore_label()
+    let restore_disabled = !s.apo_status.installed
+        || !s.apo_status.writable
+        || (!s.apo_status.has_backup && !s.apo_status.has_peace)
+
+    // The menu supplies its own modal backdrop while expanded.
+    let layer_st = v.style(ui.Style { overlay: s.open_dropdown.is_none(), blocks_input: true, clip_children: true })
+    v.stack("settings_drawer_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        if s.open_dropdown.is_some() {
+            sreq.ui_widgets.select_scrim(
+                mut v,
+                "settings_select_scrim",
+                true,
+                sreq.ui_state.Msg.CloseDropdown,
+            )
+        }
+        let scrim_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x03080Eu32, 0.50_f32 * open))
+        })
+        v.col("settings_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+            v.on_click(sreq.ui_state.Msg.CloseSettings)
+            if s.open_dropdown.is_none() { v.key(.Escape, ui.Mods {}, sreq.ui_state.Msg.CloseSettings) }
+        })
+        v.row("settings_drawer_row", ui.Box {
+            w: .Fill
+            h: .Fill
+            justify: .End
+        }, |mut v| {
+            v.row("settings_panel_shell", ui.Box {
+                w: .Fixed { pt: sreq.ui_theme.DRAWER_W }
+                h: .Fill
+                gap: 0.0_f32
+            }, |mut v| {
+                v.margin_x(0.0_f32, (open - 1.0_f32) * sreq.ui_theme.DRAWER_W)
+                v.on_click(sreq.ui_state.Msg.Tick)
+                let border_st = v.style(ui.Style { bg: .Some(sreq.ui_theme.border_medium()) })
+                v.rect("drawer_border", ui.Box {
+                    w: .Fixed { pt: 1.0_f32 }
+                    h: .Fill
+                    style: border_st
+                })
+                v.scroll("settings_scroll", ui.Box {
+                    w: .Fixed { pt: sreq.ui_theme.DRAWER_W - 1.0_f32 }
+                    style: v.style(ui.Style { bg: .Some(sreq.ui_theme.bg_sidebar()) })
+                    h: .Fill
+                    gap: 0.0_f32
+                }, |mut v| {
+                    let drawer_st = v.style(ui.Style {
+                        bg: .Some(sreq.ui_theme.bg_sidebar())
+                        pad: ui.Insets.all(sreq.ui_theme.DRAWER_PAD)
+                    })
+                    v.col("settings_drawer", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: sreq.ui_theme.DRAWER_GAP
+                        style: drawer_st
+                    }, |mut v| {
+                        v.row("drawer_header", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                        }, |mut v| {
+                            let tst = v.style(ui.Style {
+                                font: sreq.ui_theme.font_title()
+                                color: .Some(sreq.ui_theme.ink_primary())
+                            })
+                            v.label_styled("Audio-Setup", tst)
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_close_settings",
+                                "Schließen",
+                                sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Sm, icon: .Some(.X) },
+                                sreq.ui_state.Msg.CloseSettings,
+                            )
+                        })
+                        sreq.ui_widgets.divider_h(mut v, "drawer_div1")
+
+                        v.row("drawer_audio_header", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                        }, |mut v| {
+                            sreq.ui_widgets.section_label(mut v, "Geräte")
+                            v.spacer("sp", .Fill, .Fixed { pt: 0.0_f32 })
+                            sreq.ui_widgets.button(
+                                mut v,
+                                "btn_refresh_devs",
+                                "Aktualisieren",
+                                sreq.ui_widgets.ButtonSpec { kind: .Ghost, size: .Sm, icon: .Some(.RefreshCw) },
+                                sreq.ui_state.Msg.RefreshDevices,
+                            )
+                        })
+                        v.col("field_cal", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                            sreq.ui_widgets.subtle_label(mut v, "Kalibrierdatei für UMIK-1")
+                            sreq.ui_widgets.custom_select(
+                                mut v,
+                                "cal_select",
+                                "",
+                                "Keine Kalibrierdatei",
+                                cal_options.view_of(),
+                                s.selected_cal_idx,
+                                cal_open,
+                                sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Calibration),
+                                |i| sreq.ui_state.Msg.ChooseCalibration(i),
+                            )
+                        })
+                        v.col("field_input", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                            sreq.ui_widgets.subtle_label(mut v, "Mikrofon")
+                            sreq.ui_widgets.custom_select(
+                                mut v,
+                                "input_select",
+                                "",
+                                "Keine Eingabegeräte",
+                                s.devices.inputs.view_of(),
+                                input_sel,
+                                input_open,
+                                sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Input),
+                                |i| sreq.ui_state.Msg.ChooseInput(s.devices.inputs[i].clone()),
+                            )
+                        })
+                        v.col("field_output", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                            sreq.ui_widgets.subtle_label(mut v, "Ausgabegerät")
+                            sreq.ui_widgets.custom_select(
+                                mut v,
+                                "output_select",
+                                "",
+                                "Keine Ausgabegeräte",
+                                s.devices.outputs.view_of(),
+                                output_sel,
+                                output_open,
+                                sreq.ui_state.Msg.ToggleDropdown(sreq.ui_state.DropdownId.Output),
+                                |i| sreq.ui_state.Msg.ChooseOutput(s.devices.outputs[i].clone()),
+                            )
+                        })
+
+                        sreq.ui_widgets.divider_h(mut v, "drawer_div2")
+
+                        sreq.ui_widgets.section_label(mut v, "Messsignal")
+                        v.col("field_channel", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                            sreq.ui_widgets.subtle_label(mut v, "Ausgabekanal")
+                            sreq.ui_widgets.segmented_bar(
+                                mut v,
+                                "channel_seg",
+                                ["L + R", "Links", "Rechts"],
+                                channel_idx,
+                                sreq.ui_widgets.SegmentSpec { size: .Normal, fill: true },
+                                |i| sreq.ui_state.Msg.ChannelPick(i),
+                            )
+                        })
+                        v.row("field_dur_lvl", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                            v.col("field_dur", ui.Box { w: .Hug, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                                sreq.ui_widgets.subtle_label(mut v, "Sweep")
+                                sreq.ui_widgets.segmented_bar(
+                                    mut v,
+                                    "dur_seg",
+                                    ["3s", "5s", "8s"],
+                                    s.duration_idx,
+                                    sreq.ui_widgets.SegmentSpec { size: .Compact, fill: false },
+                                    |i| sreq.ui_state.Msg.DurationPick(i),
+                                )
+                            })
+                            v.col("field_lvl", ui.Box { w: .Fill, h: .Hug, gap: 4.0_f32 }, |mut v| {
+                                sreq.ui_widgets.subtle_label(mut v, "Pegel")
+                                sreq.ui_widgets.segmented_bar(
+                                    mut v,
+                                    "lvl_seg",
+                                    ["-18 dB", "-12 dB", "-6 dB"],
+                                    s.level_idx,
+                                    sreq.ui_widgets.SegmentSpec { size: .Compact, fill: true },
+                                    |i| sreq.ui_state.Msg.LevelPick(i),
+                                )
+                            })
+                        })
+
+                        sreq.ui_widgets.divider_h(mut v, "drawer_div3")
+
+                        sreq.ui_widgets.section_label(mut v, maint_title)
+                        let status_st = subtle_box_style(mut v)
+                        v.text_box("apo_status_line", status_line, .Fill, .Hug, status_st)
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_restore_peace",
+                            restore_label,
+                            sreq.ui_widgets.ButtonSpec {
+                                kind: .Secondary
+                                size: .Md
+                                fill: true
+                                disabled: restore_disabled
+                                icon: .Some(.RotateCcw)
+                            },
+                            sreq.ui_state.Msg.RestorePrevious,
+                        )
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_reset_drawer",
+                            "Alles zurücksetzen",
+                            sreq.ui_widgets.ButtonSpec { kind: .Danger, size: .Md, fill: true, icon: .Some(.Trash2) },
+                            sreq.ui_state.Msg.ResetAll,
+                        )
+                    })
+                })
+            })
+        })
+    })
+}

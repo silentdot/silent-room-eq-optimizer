@@ -1,0 +1,565 @@
+namespace sreq.ui_widgets_tests
+
+// Headless FakeShell tests for sreq.ui_theme + sreq.ui_widgets.
+// Exercises every widget, select open/close + scrim/Escape dismiss, slider pointer +
+// keyboard interaction, VU meter at -60 / -18 / -3 dBFS, room visualizer in all four
+// modes, and asserts ui.lint_layout reports ZERO findings (including CanvasOverflow).
+
+@derive(Copy, Eq)
+enum Msg {
+    ClickPrimary
+    ClickSecondary
+    ClickGhost
+    ClickDanger
+    ClickCompact
+    NavPick(u64)
+    ToggleSwitchOne
+    ToggleSwitchTwo
+    SegPick(u64)
+    SegPickCompact(u64)
+    ToggleSelect
+    CloseSelect
+    PickSelect(u64)
+    PickInput(u64)
+    ToggleSelect2
+    SetBands(f32)
+    SetBoost(f32)
+    SetDisabled(f32)
+    DismissNotice
+    Noop
+}
+
+struct TestState {
+    select_open: bool = false
+    selected: Option<u64> = .Some(0u64)
+    bands: f32 = 12.0_f32
+    boost: f32 = 3.0_f32
+    sw_one: bool = true
+    notice_visible: bool = true
+    seg_sel: u64 = 1u64
+    clicks: u64 = 0u64
+    picks: u64 = 0u64
+    toggles: u64 = 0u64
+    band_changes: u64 = 0u64
+}
+
+priv fn test_on(mut s: TestState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.ToggleSelect => {
+            s.select_open = !s.select_open
+            s.toggles += 1u64
+        }
+        Msg.CloseSelect => {
+            s.select_open = false
+            s.toggles += 1u64
+        }
+        Msg.PickSelect(i) => {
+            s.selected = .Some(i)
+            s.select_open = false
+            s.picks += 1u64
+        }
+        Msg.PickInput(_) => {
+            s.picks += 1u64
+        }
+        Msg.SetBands(v) => {
+            s.bands = v
+            s.band_changes += 1u64
+        }
+        Msg.SetBoost(v) => {
+            s.boost = v
+            s.band_changes += 1u64
+        }
+        Msg.SetDisabled(v) => {
+            s.band_changes += 1u64
+        }
+        Msg.ToggleSwitchOne => {
+            s.sw_one = !s.sw_one
+            s.toggles += 1u64
+        }
+        Msg.ToggleSelect2 => {
+            s.toggles += 1u64
+        }
+        Msg.SegPick(i) => {
+            s.seg_sel = i
+            s.clicks += 1u64
+        }
+        Msg.DismissNotice => {
+            s.notice_visible = false
+            s.clicks += 1u64
+        }
+        _ => {
+            s.clicks += 1u64
+        }
+    }
+    cmds
+}
+
+priv fn test_draw(s: TestState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        if s.select_open {
+            sreq.ui_widgets.select_scrim(mut v, "select_scrim", true, Msg.CloseSelect)
+        }
+        v.col("content", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 10.0_f32
+            pad: ui.Insets.all(20.0_f32)
+        }, |mut v| {
+            // 1. section_label + card_header + dividers
+            sreq.ui_widgets.card_header(mut v, "header", "Widget-Bibliothek", "Midnight Studio Obsidian")
+            v.row("divider_row", ui.Box { w: .Hug, h: .Fixed { pt: 24.0_f32 }, gap: 10.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.section_label(mut v, "Abschnitt")
+                sreq.ui_widgets.divider_v(mut v, "div_v")
+                sreq.ui_widgets.subtle_label(mut v, "Untertitel")
+            })
+            sreq.ui_widgets.divider_h(mut v, "div_h")
+
+            // 2. badges / pills (all tones + dotted)
+            v.row("badges_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.badge_pill(mut v, "b_accent", "Aktiv", .Accent)
+                sreq.ui_widgets.badge_pill(mut v, "b_emerald", "Bereit", .Emerald)
+                sreq.ui_widgets.badge_pill(mut v, "b_amber", "Warnung", .Amber)
+                sreq.ui_widgets.badge_pill(mut v, "b_rose", "Fehler", .Rose)
+                sreq.ui_widgets.badge_pill(mut v, "b_violet", "EQ", .Violet)
+                sreq.ui_widgets.badge_pill(mut v, "b_sky", "Info", .Sky)
+                sreq.ui_widgets.badge_pill(mut v, "b_muted", "Aus", .Muted)
+                sreq.ui_widgets.badge_pill(mut v, "b_neutral", "Neutral", .Neutral)
+                sreq.ui_widgets.badge_pill_dot(mut v, "b_dot", "Live", .Accent)
+                sreq.ui_widgets.glow_dot(mut v, "glow", sreq.ui_theme.accent_mint())
+            })
+
+            // 3. buttons + nav tabs
+            v.row("buttons_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.btn_primary(mut v, "btn_primary", "Messung starten", Msg.ClickPrimary)
+                sreq.ui_widgets.btn_secondary(mut v, "btn_secondary", "Filter anzeigen (12)", Msg.ClickSecondary)
+                sreq.ui_widgets.btn_ghost(mut v, "btn_ghost", "Demo testen", Msg.ClickGhost)
+                sreq.ui_widgets.btn_danger(mut v, "btn_danger", "Verwerfen", Msg.ClickDanger)
+                sreq.ui_widgets.btn_compact(mut v, "btn_compact", "Aktualisieren", Msg.ClickCompact)
+                sreq.ui_widgets.btn_ghost_small(mut v, "btn_ghost_sm", "Schließen", Msg.ClickCompact)
+                sreq.ui_widgets.btn_ghost_mini(mut v, "btn_ghost_mini", "Reset", Msg.ClickCompact)
+                sreq.ui_widgets.button(mut v, "btn_disabled", "Nicht verfügbar",
+                    sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Lg, disabled: true }, Msg.ClickPrimary)
+                sreq.ui_widgets.button(mut v, "btn_large", "Groß",
+                    sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Lg }, Msg.ClickPrimary)
+            })
+            v.row("nav_row", ui.Box { w: .Hug, h: .Hug, gap: 4.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.nav_tab_btn(mut v, "nav1", "Messen", .Active, Msg.NavPick(0u64))
+                sreq.ui_widgets.nav_tab_btn(mut v, "nav2", "Ergebnis", .Normal, Msg.NavPick(1u64))
+                sreq.ui_widgets.nav_tab_btn(mut v, "nav3", "Verlauf (3)", .Normal, Msg.NavPick(2u64))
+                sreq.ui_widgets.nav_tab_btn(mut v, "nav4", "Gesperrt", .Disabled, Msg.NavPick(3u64))
+            })
+
+            // 4. switches
+            v.row("switch_row", ui.Box { w: .Hug, h: .Hug, gap: 24.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.toggle_switch(mut v, "sw_on", "EQ", s.sw_one, Msg.ToggleSwitchOne)
+                sreq.ui_widgets.toggle_switch(mut v, "sw_off", "Auto-Gain", false, Msg.ToggleSwitchTwo)
+            })
+
+            // 5. segmented bars (normal fill + compact hug)
+            v.row("seg_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.segmented_bar(mut v, "seg_norm", ["VAR", "1/12", "1/6", "1/3", "Raw"], s.seg_sel,
+                    sreq.ui_widgets.SegmentSpec { size: .Normal, fill: true }, |i| Msg.SegPick(i))
+                sreq.ui_widgets.segmented_bar(mut v, "seg_compact", ["3s", "5s", "8s"], 1u64,
+                    sreq.ui_widgets.SegmentSpec { size: .Compact, fill: false }, |i| Msg.SegPickCompact(i))
+            })
+
+            // 6. custom selects
+            v.col("select_col", ui.Box { w: .Fixed { pt: 420.0_f32 }, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                sreq.ui_widgets.custom_select(mut v, "cal_select", "UMIK-1 Kalibrierdatei", "Keine Kalibrierdatei",
+                    ["UMIK-1 #7167223 (90° Room)", "UMIK-1 #0000001 (0° Kalibrierung)", "Keine UMIK-1 Datei gefunden"],
+                    s.selected, s.select_open, Msg.ToggleSelect, |i| Msg.PickSelect(i))
+                sreq.ui_widgets.custom_select(mut v, "input_select", "Mikrofon", "Keine Eingabegeräte",
+                    ["Microphone (UMIK-1)", "Keine Eingabegeräte"], .Some(0u64), false, Msg.ToggleSelect2, |i| Msg.PickInput(i))
+            })
+
+            // 7. sliders (two enabled + one disabled)
+            v.row("slider_row", ui.Box { w: .Fill, h: .Hug, gap: 24.0_f32, align: .Start }, |mut v| {
+                sreq.ui_widgets.slider_control(mut v, "bands_slider", "EQ-Bänder", sreq.ui_theme.fmt_f0(s.bands),
+                    s.bands, sreq.ui_widgets.SliderSpec { min: 4.0_f32, max: 20.0_f32, step: 1.0_f32, width: 300.0_f32 },
+                    |val| Msg.SetBands(val))
+                sreq.ui_widgets.slider_control(mut v, "boost_slider", "Max Boost", sreq.ui_theme.fmt_db_signed(s.boost),
+                    s.boost, sreq.ui_widgets.SliderSpec { min: 0.0_f32, max: 6.0_f32, step: 0.5_f32, width: 240.0_f32 },
+                    |val| Msg.SetBoost(val))
+                sreq.ui_widgets.slider_control(mut v, "dis_slider", "Deaktiviert", "0.5",
+                    0.5_f32, sreq.ui_widgets.SliderSpec { min: 0.0_f32, max: 1.0_f32, step: 0.1_f32, width: 200.0_f32, disabled: true },
+                    |val| Msg.SetDisabled(val))
+            })
+
+            // 8. metric tiles
+            v.row("metrics_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.metric_tile(mut v, "mt_frames", "Frames", "42",
+                    sreq.ui_widgets.MetricSpec { tone: .Default })
+                sreq.ui_widgets.metric_tile(mut v, "mt_stab", "Stabilität", "92 %",
+                    sreq.ui_widgets.MetricSpec { tone: .Mint, delta: "+3 %", delta_tone: .Emerald })
+                sreq.ui_widgets.metric_tile(mut v, "mt_rms", "Pegel", "-18.0 dB",
+                    sreq.ui_widgets.MetricSpec { tone: .Sky, delta: "-0.4 dB", delta_tone: .Amber })
+                sreq.ui_widgets.metric_tile(mut v, "mt_compact", "Live", "OK",
+                    sreq.ui_widgets.MetricSpec { tone: .Amber, delta: "+1", delta_tone: .Amber, fill: false })
+            })
+
+            // 9. notice banners (info, success, warning, error)
+            v.col("notice_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                if s.notice_visible {
+                    sreq.ui_widgets.notice_banner(mut v, "notice_info", .Info,
+                        "Demo geladen — Equalizer APO wurde nicht verändert.", Msg.DismissNotice)
+                }
+                sreq.ui_widgets.notice_banner(mut v, "notice_ok", .Success,
+                    "Messung gespeichert (Hörposition + Raum-EQ kombiniert).", Msg.Noop)
+                sreq.ui_widgets.notice_banner(mut v, "notice_warn", .Warning,
+                    "Etwas leise (Ziel: 75–83 dB(C)).", Msg.Noop)
+                sreq.ui_widgets.notice_banner(mut v, "notice_err", .Error,
+                    "Mikrofon nicht gefunden — bitte UMIK-1 anschließen.", Msg.Noop)
+            })
+
+            // 10. progress bars
+            v.col("progress_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0_f32 }, |mut v| {
+                sreq.ui_widgets.progress_bar_labeled(mut v, "prog_labeled", "Messung läuft", 0.42_f32)
+                v.row("progress_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0_f32, align: .Center }, |mut v| {
+                    sreq.ui_widgets.progress_bar(mut v, "prog_fill", 0.42_f32)
+                    sreq.ui_widgets.progress_bar_sized(mut v, "prog_sized", 1.0_f32, 160.0_f32, 8.0_f32)
+                    sreq.ui_widgets.progress_bar_sized(mut v, "prog_zero", 0.0_f32, 120.0_f32, 6.0_f32)
+                })
+            })
+
+            // 11. VU meter at -60 / -18 / -3 dBFS
+            v.row("vu_row", ui.Box { w: .Hug, h: .Hug, gap: 16.0_f32, align: .End }, |mut v| {
+                sreq.ui_widgets.live_mic_meter(mut v, "vu_quiet", -60.0_f32, -55.0_f32)
+                sreq.ui_widgets.live_mic_meter(mut v, "vu_mid", -18.0_f32, -12.0_f32)
+                sreq.ui_widgets.live_mic_meter(mut v, "vu_hot", -3.0_f32, -0.5_f32)
+            })
+
+            // 12. room visualizer in all four modes (static + animated phase for TruePlay)
+            v.row("room_row", ui.Box { w: .Hug, h: .Hug, gap: 14.0_f32, align: .Center }, |mut v| {
+                sreq.ui_widgets.room_position_visualizer(mut v, "room_combined", .Combined, -1.0_f32)
+                sreq.ui_widgets.room_position_visualizer(mut v, "room_listen", .ListeningOnly, -1.0_f32)
+                sreq.ui_widgets.room_position_visualizer(mut v, "room_room", .RoomOnly, -1.0_f32)
+                sreq.ui_widgets.room_position_visualizer(mut v, "room_trueplay", .TruePlay,
+                    sreq.ui_widgets.room_pulse_phase(230_000_000u64))
+            })
+        })
+    })
+}
+
+priv fn draw_frame(mut w: ui.Scene<Msg>, s: TestState, mut sh: ui.FakeShell) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_draw)
+}
+
+priv fn click_at(mut w: ui.Scene<Msg>, mut s: TestState, x: f32, y: f32) {
+    w.input_with(mut s, .Down { x, y }, test_draw, test_on)
+    w.input_with(mut s, .Up { x, y }, test_draw, test_on)
+}
+
+priv fn assert_clean<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    if findings.len() > 0u64 {
+        let f = findings[0u64]
+        let msg = "${label}: ${findings.len()} layout finding(s); first: ${f.rule.slug()} — ${f.detail}"
+        std.r#test.fail_msg(msg)
+    }
+}
+
+priv fn assert_no_canvas_overflow<Msg>(w: ui.Scene<Msg>, label: str) needs { std.test.Asserts } {
+    let canv = w.slab.v.decl.canvases
+    for i in 0..canv.len() {
+        if canv[i].dropped != 0u32 {
+            std.r#test.fail_msg("${label}: canvas ${i} dropped ${canv[i].dropped} primitives")
+        }
+    }
+}
+
+test "theme palette, layout constants and formatting match Studio Mastering Console" {
+    assert sreq.ui_theme.bg_canvas() == ui.Color.from_rgb(0x101419u32, 1.0_f32)
+    assert sreq.ui_theme.bg_titlebar() == ui.Color.from_rgb(0x161C23u32, 1.0_f32)
+    assert sreq.ui_theme.bg_card() == ui.Color.from_rgb(0x1B222Bu32, 1.0_f32)
+    assert sreq.ui_theme.bg_elevated() == ui.Color.from_rgb(0x26313Du32, 1.0_f32)
+    assert sreq.ui_theme.bg_tile() == ui.Color.from_rgb(0x10161Cu32, 1.0_f32)
+    assert sreq.ui_theme.border_subtle() == ui.Color.from_rgb(0xA1B6CCu32, 0.08_f32)
+    assert sreq.ui_theme.border_medium() == ui.Color.from_rgb(0xA1B6CCu32, 0.15_f32)
+    assert sreq.ui_theme.ink_primary() == ui.Color.from_rgb(0xEFF4F9u32, 1.0_f32)
+    assert sreq.ui_theme.ink_body() == ui.Color.from_rgb(0xC6D1DDu32, 1.0_f32)
+    assert sreq.ui_theme.ink_muted() == ui.Color.from_rgb(0x98AABCu32, 1.0_f32)
+    assert sreq.ui_theme.accent_tungsten() == ui.Color.from_rgb(0xFFB96Bu32, 1.0_f32)
+    assert sreq.ui_theme.accent_mint() == ui.Color.from_rgb(0x4BDAB8u32, 1.0_f32)
+    assert sreq.ui_theme.accent_mint_bg() == ui.Color.from_rgb(0x4BDAB8u32, 0.11_f32)
+    assert sreq.ui_theme.accent_mint_border() == ui.Color.from_rgb(0x4BDAB8u32, 0.36_f32)
+    assert sreq.ui_theme.accent_sky() == ui.Color.from_rgb(0x71BCFCu32, 1.0_f32)
+    assert sreq.ui_theme.accent_sky_bg() == ui.Color.from_rgb(0x71BCFCu32, 0.11_f32)
+    assert sreq.ui_theme.accent_sky_border() == ui.Color.from_rgb(0x71BCFCu32, 0.34_f32)
+    assert sreq.ui_theme.accent_amber() == ui.Color.from_rgb(0xFFB96Bu32, 1.0_f32)
+    assert sreq.ui_theme.accent_amber_border() == ui.Color.from_rgb(0xFFB96Bu32, 0.38_f32)
+    assert sreq.ui_theme.accent_violet() == ui.Color.from_rgb(0xB099FAu32, 1.0_f32)
+    assert sreq.ui_theme.accent_coral() == ui.Color.from_rgb(0xFF7880u32, 1.0_f32)
+    assert sreq.ui_theme.disabled_text() == ui.Color.from_rgb(0x98AABCu32, 0.44_f32)
+    assert sreq.ui_theme.grey_dot() == ui.Color.from_rgb(0xA1B6CCu32, 0.22_f32)
+    // Design-system aliases + series colours
+    assert sreq.ui_theme.bg_app() == sreq.ui_theme.bg_canvas()
+    assert sreq.ui_theme.bg_surface() == sreq.ui_theme.bg_titlebar()
+    assert sreq.ui_theme.bg_input() == sreq.ui_theme.bg_tile()
+    assert sreq.ui_theme.border_strong() == sreq.ui_theme.border_medium()
+    assert sreq.ui_theme.text_primary() == sreq.ui_theme.ink_primary()
+    assert sreq.ui_theme.text_secondary() == sreq.ui_theme.ink_body()
+    assert sreq.ui_theme.text_muted() == sreq.ui_theme.ink_muted()
+    assert sreq.ui_theme.accent_primary() == sreq.ui_theme.accent_mint()
+    assert sreq.ui_theme.accent_cyan() == sreq.ui_theme.accent_sky()
+    assert sreq.ui_theme.accent_emerald() == sreq.ui_theme.accent_mint()
+    assert sreq.ui_theme.accent_rose() == sreq.ui_theme.accent_coral()
+    assert sreq.ui_theme.series_raw() == sreq.ui_theme.accent_amber()
+    assert sreq.ui_theme.series_target() == sreq.ui_theme.accent_sky()
+    assert sreq.ui_theme.series_predicted() == sreq.ui_theme.accent_mint()
+    assert sreq.ui_theme.series_eq() == sreq.ui_theme.accent_violet()
+    assert sreq.ui_theme.series_listening() == sreq.ui_theme.accent_mint()
+    assert sreq.ui_theme.series_room() == sreq.ui_theme.accent_sky()
+    // Layout constants
+    assert sreq.ui_theme.TITLEBAR_H == 38.0_f32
+    assert sreq.ui_theme.SIDEBAR_W == 216.0_f32
+    assert sreq.ui_theme.INSPECTOR_W == 280.0_f32
+    assert sreq.ui_theme.DRAWER_W == 340.0_f32
+    assert sreq.ui_theme.CARD_RADIUS == 8.0_f32
+    assert sreq.ui_theme.ROOM_W == 204.0_f32 && sreq.ui_theme.ROOM_H == 122.0_f32
+    // Number formatting (Rust format! parity)
+    assert sreq.ui_theme.fmt_f1(0.25_f32) == "0.2"
+    assert sreq.ui_theme.fmt_f1(1.35_f32) == "1.4"
+    assert sreq.ui_theme.fmt_f1(-0.04_f32) == "-0.0"
+    assert sreq.ui_theme.fmt_f2(12.345_f32) == "12.35"
+    assert sreq.ui_theme.fmt_f0(2.5_f32) == "2"
+    assert sreq.ui_theme.fmt_signed_f1(3.5_f32) == "+3.5"
+    assert sreq.ui_theme.fmt_signed_f1(-2.0_f32) == "-2.0"
+    assert sreq.ui_theme.fmt_db(-47.44_f32) == "-47.4 dB"
+    assert sreq.ui_theme.fmt_db_signed(3.0_f32) == "+3.0 dB"
+    assert sreq.ui_theme.fmt_db_signed(-2.9_f32) == "-2.9 dB"
+    assert sreq.ui_theme.fmt_hz(1000.0_f32) == "1000.0 Hz"
+    assert sreq.ui_theme.fmt_freq_label(20.0_f32) == "20"
+    assert sreq.ui_theme.fmt_freq_label(1000.0_f32) == "1k"
+    assert sreq.ui_theme.fmt_freq_label(1100.0_f32) == "1.1k"
+    assert sreq.ui_theme.fmt_freq_label(20000.0_f32) == "20k"
+    assert sreq.ui_theme.fmt_q(1.414_f32) == "Q 1.41"
+    assert sreq.ui_theme.fmt_pct(42.4_f32) == "42%"
+    assert sreq.ui_theme.fmt_clock(142u64) == "02:22"
+    assert sreq.ui_theme.fmt_rms_peak(-18.04_f32, -12.0_f32) == "RMS -18.0 · Peak -12.0 dBFS"
+}
+
+test "every widget renders headless with zero layout findings and zero canvas overflow" {
+    let w = ui.Scene.open<Msg>(4096u64, 1220.0_f32, 1200.0_f32)
+    let sh = ui.FakeShell {}
+    let s = TestState {}
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "closed widgets")
+    assert_no_canvas_overflow(w, "closed widgets")
+    // 4 static room canvases + 1 animated pulse canvas + Lucide icon canvases (notice/select/switch)
+    assert w.slab.v.decl.canvases.len() >= 5u64
+    // All four room visualizer boxes + both selects + VU meters are laid out
+    assert w.rect_of(ui.key("root").child("content").child("room_row").child("room_combined")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("content").child("room_row").child("room_listen")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("content").child("room_row").child("room_room")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("content").child("room_row").child("room_trueplay")) is .Some(_)
+    let .Some(vu_rect) = w.rect_of(ui.key("root").child("content").child("vu_row").child("vu_hot")) else { assert false; return }
+    assert vu_rect.w > 50.0_f32 && vu_rect.h > 50.0_f32
+    // Notices + metric tiles + sliders render at non-zero size
+    assert w.rect_of(ui.key("root").child("content").child("notice_col").child("notice_err")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("content").child("metrics_row").child("mt_rms")) is .Some(_)
+    let .Some(compact_tile) = w.rect_of(ui.key("root").child("content").child("metrics_row").child("mt_compact")) else { assert false; return }
+    assert compact_tile.w > 20.0_f32 && compact_tile.h > 20.0_f32
+    assert w.rect_of(ui.key("root").child("content").child("slider_row").child("bands_slider")) is .Some(_)
+}
+
+test "custom_select opens, shows overlay menu, picks an option, and dismisses via scrim and Escape" {
+    let w = ui.Scene.open<Msg>(4096u64, 1220.0_f32, 1200.0_f32)
+    let sh = ui.FakeShell {}
+    let s = TestState {}
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select initial")
+
+    let sel_id = ui.key("root").child("content").child("select_col").child("cal_select")
+    let trigger_id = sel_id.child("trigger").child("action")
+    let menu_id = sel_id.child("menu")
+    let opt1_id = menu_id.index(1u64).child("item")
+    assert w.rect_of(trigger_id) is .Some(_)
+    assert w.rect_of(menu_id) is .None
+
+    // Activate trigger -> opens (parent state flips) and overlay menu appears
+    w.input_with(mut s, .Activate { id: trigger_id }, test_draw, test_on)
+    assert s.select_open && s.toggles == 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select open")
+    let .Some(menu_ix) = w.slab.shown.find(menu_id) else { assert false; return }
+    assert w.slab.shown.style[menu_ix].overlay && !w.slab.shown.style[menu_ix].blocks_input
+    let .Some(trig_ix) = w.slab.shown.find(trigger_id) else { assert false; return }
+    assert w.slab.shown.presented[menu_ix].y >= w.slab.shown.presented[trig_ix].bottom() + 3.9_f32
+    let .Some(opt1_rect) = w.rect_of(opt1_id) else { assert false; return }
+
+    // Pointer click on option 1 (inside the overlay menu, above the scrim) picks it & closes
+    click_at(mut w, mut s, opt1_rect.x + opt1_rect.w * 0.5_f32, opt1_rect.y + opt1_rect.h * 0.5_f32)
+    assert s.selected is .Some(1u64)
+    assert !s.select_open && s.picks == 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select closed after pick")
+    assert w.rect_of(menu_id) is .None
+
+    // Reopen, then outside click on the scrim dismisses
+    w.input_with(mut s, .Activate { id: trigger_id }, test_draw, test_on)
+    assert s.select_open
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select open before scrim click")
+    let toggles_before_scrim = s.toggles
+    click_at(mut w, mut s, 1210.0_f32, 1190.0_f32)
+    assert !s.select_open && s.toggles == toggles_before_scrim + 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select closed after scrim")
+
+    // Reopen, then Escape dismisses via custom_select's key binding
+    w.input_with(mut s, .Activate { id: trigger_id }, test_draw, test_on)
+    assert s.select_open
+    draw_frame(mut w, s, mut sh)
+    let toggles_before_esc = s.toggles
+    w.input_with(mut s, .Key { key: .Escape }, test_draw, test_on)
+    assert !s.select_open && s.toggles == toggles_before_esc + 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "select closed after Escape")
+    assert w.rect_of(menu_id) is .None
+}
+
+test "slider_control supports pointer click, drag, keyboard stepping and ignores disabled" {
+    let w = ui.Scene.open<Msg>(4096u64, 1220.0_f32, 1200.0_f32)
+    let sh = ui.FakeShell {}
+    let s = TestState {}
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "slider initial")
+
+    let action_id = ui.key("root").child("content").child("slider_row").child("bands_slider").child("track_area").child("action")
+    let .Some(r) = w.rect_of(action_id) else { assert false; return }
+    // Bands: min 4, max 20, step 1, width 300. Press at 75 % travel -> 16
+    let press_x = r.x + 8.0_f32 + (r.w - 16.0_f32) * 0.75_f32
+    let press_y = r.y + r.h * 0.5_f32
+    w.input_with(mut s, .Down { x: press_x, y: press_y }, test_draw, test_on)
+    assert s.bands == 16.0_f32
+    w.input_with(mut s, .Up { x: press_x, y: press_y }, test_draw, test_on)
+    assert s.bands == 16.0_f32 && s.band_changes == 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "slider after click")
+
+    // Continuous drag past the right edge clamps to max (20)
+    w.input_with(mut s, .Down { x: press_x, y: press_y }, test_draw, test_on)
+    w.input_with(mut s, .Move { x: r.x + r.w + 120.0_f32, y: press_y }, test_draw, test_on)
+    assert s.bands == 20.0_f32
+    w.input_with(mut s, .Up { x: r.x + r.w + 120.0_f32, y: press_y }, test_draw, test_on)
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "slider after drag")
+
+    // Keyboard: focus action, Left steps -1 (20 -> 19), Home jumps to min (4), End to max (20)
+    w.input_with(mut s, .Focus { id: action_id }, test_draw, test_on)
+    w.input_with(mut s, .Key { key: .Left }, test_draw, test_on)
+    assert s.bands == 19.0_f32
+    w.input_with(mut s, .Key { key: .Home }, test_draw, test_on)
+    assert s.bands == 4.0_f32
+    w.input_with(mut s, .Key { key: .End }, test_draw, test_on)
+    assert s.bands == 20.0_f32
+    w.input_with(mut s, .Key { key: .PageDown }, test_draw, test_on)
+    assert s.bands == 10.0_f32
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "slider after keyboard")
+
+    // Disabled slider: click emits nothing and changes no value
+    let dis_id = ui.key("root").child("content").child("slider_row").child("dis_slider").child("track_area").child("action")
+    let .Some(dr) = w.rect_of(dis_id) else { assert false; return }
+    let changes_before = s.band_changes
+    click_at(mut w, mut s, dr.x + dr.w * 0.25_f32, dr.y + dr.h * 0.5_f32)
+    assert s.band_changes == changes_before
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "slider after disabled click")
+}
+
+test "VU meter and room visualizers render cleanly at reference levels and all four modes" {
+    let w = ui.Scene.open<Msg>(1024u64, 1220.0_f32, 1200.0_f32)
+    let sh = ui.FakeShell {}
+    let s = TestState {}
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "vu + room")
+    assert_no_canvas_overflow(w, "vu + room")
+    // Three VU meters (-60, -18, -3) plus the caption column width is deterministic
+    let .Some(vu_quiet) = w.rect_of(ui.key("root").child("content").child("vu_row").child("vu_quiet")) else { assert false; return }
+    let .Some(vu_hot) = w.rect_of(ui.key("root").child("content").child("vu_row").child("vu_hot")) else { assert false; return }
+    assert vu_quiet.h == vu_hot.h && vu_quiet.w == vu_hot.w
+    assert vu_quiet.w > 70.0_f32 && vu_quiet.h > 90.0_f32
+    // Room visualizers are exactly 204×122
+    for name in ["room_combined", "room_listen", "room_room", "room_trueplay"] {
+        let .Some(rr) = w.rect_of(ui.key("root").child("content").child("room_row").child(name)) else { assert false; return }
+        assert rr.w == 204.0_f32 && rr.h == 122.0_f32
+    }
+    // Pure helpers
+    assert sreq.ui_widgets.room_pulse_phase(0u64) == 0.0_f32
+    assert std.f32.abs(sreq.ui_widgets.room_pulse_phase(550_000_000u64) - 0.5_f32) < 0.0001_f32
+    let spec = sreq.ui_widgets.SliderSpec { min: 4.0_f32, max: 20.0_f32, step: 1.0_f32 }
+    assert sreq.ui_widgets.slider_clamp(30.0_f32, spec) == 20.0_f32
+    assert sreq.ui_widgets.slider_snap(12.4_f32, spec) == 12.0_f32
+    assert std.f32.abs(sreq.ui_widgets.slider_ratio(12.0_f32, spec) - 0.5_f32) < 0.0001_f32
+    assert sreq.ui_widgets.slider_from_ratio(0.5_f32, spec) == 12.0_f32
+    assert sreq.ui_widgets.slider_step_by(12.0_f32, 1i64, spec) == 13.0_f32
+
+    // Exact §9.4 VU tick colours:
+    // -60 dBFS: norm 0.0909 -> every column clamped to 1 lit bottom tick.
+    let .Some(q_bottom) = vu_tick_bg(w, "vu_quiet", 0u64, 7u64) else { assert false; return }
+    let .Some(q_top) = vu_tick_bg(w, "vu_quiet", 0u64, 0u64) else { assert false; return }
+    let .Some(q_bottom_odd) = vu_tick_bg(w, "vu_quiet", 1u64, 7u64) else { assert false; return }
+    assert q_bottom == sreq.ui_theme.accent_mint()
+    assert q_bottom_odd == sreq.ui_theme.accent_sky()
+    assert q_top == sreq.ui_theme.unlit_tick()
+    // -18 dBFS: norm 0.8545; col 4 (weight 1.0) lit = 7 -> top tick unlit, tick 6 amber.
+    let .Some(m_top) = vu_tick_bg(w, "vu_mid", 4u64, 0u64) else { assert false; return }
+    let .Some(m_second) = vu_tick_bg(w, "vu_mid", 4u64, 1u64) else { assert false; return }
+    assert m_top == sreq.ui_theme.unlit_tick()
+    assert m_second == sreq.ui_theme.accent_amber()
+    // -3 dBFS: norm 1.0; col 4 lit = 8 -> top tick coral; col 0 lit = 3 -> tick 2 mint, tick 3 unlit.
+    let .Some(h_top) = vu_tick_bg(w, "vu_hot", 4u64, 0u64) else { assert false; return }
+    let .Some(h_col0_tick2) = vu_tick_bg(w, "vu_hot", 0u64, 5u64) else { assert false; return }
+    let .Some(h_col0_tick3) = vu_tick_bg(w, "vu_hot", 0u64, 4u64) else { assert false; return }
+    assert h_top == sreq.ui_theme.accent_coral()
+    assert h_col0_tick2 == sreq.ui_theme.accent_mint()
+    assert h_col0_tick3 == sreq.ui_theme.unlit_tick()
+}
+
+priv fn vu_tick_bg(w: ui.Scene<Msg>, vu_key: str, c: u64, t: u64) -> Option<ui.Color> {
+    let id = ui.key("root").child("content").child("vu_row").child(vu_key).child("bars").index(c).index(t)
+    let .Some(ix) = w.slab.shown.find(id) else { return .None }
+    w.slab.shown.style[ix].bg
+}
+
+test "buttons, nav tabs, switches, segmented bar and notice dismiss dispatch messages" {
+    let w = ui.Scene.open<Msg>(2048u64, 1220.0_f32, 1200.0_f32)
+    let sh = ui.FakeShell {}
+    let s = TestState {}
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "interaction initial")
+    let content = ui.key("root").child("content")
+
+    // Buttons (PoraUI native action child)
+    w.input_with(mut s, .Activate { id: content.child("buttons_row").child("btn_primary").child("action") }, test_draw, test_on)
+    assert s.clicks == 1u64
+    w.input_with(mut s, .Activate { id: content.child("buttons_row").child("btn_compact").child("action") }, test_draw, test_on)
+    w.input_with(mut s, .Activate { id: content.child("buttons_row").child("btn_danger").child("action") }, test_draw, test_on)
+    assert s.clicks == 3u64
+    // Disabled primary button is blocked
+    w.input_with(mut s, .Activate { id: content.child("buttons_row").child("btn_disabled").child("action") }, test_draw, test_on)
+    assert s.clicks == 3u64
+    // Nav tabs (enabled + disabled)
+    w.input_with(mut s, .Activate { id: content.child("nav_row").child("nav2") }, test_draw, test_on)
+    assert s.clicks == 4u64
+    w.input_with(mut s, .Activate { id: content.child("nav_row").child("nav4") }, test_draw, test_on)
+    assert s.clicks == 4u64
+    // Segmented bar item
+    w.input_with(mut s, .Activate { id: content.child("seg_row").child("seg_norm").child("seg_2") }, test_draw, test_on)
+    assert s.seg_sel == 2u64 && s.clicks == 5u64
+    // Toggle switch pointer click on the row
+    let .Some(sw_rect) = w.rect_of(content.child("switch_row").child("sw_on")) else { assert false; return }
+    click_at(mut w, mut s, sw_rect.x + sw_rect.w * 0.5_f32, sw_rect.y + sw_rect.h * 0.5_f32)
+    assert !s.sw_one && s.toggles == 1u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "after switch toggle")
+    // Notice dismiss
+    w.input_with(mut s, .Activate { id: content.child("notice_col").child("notice_info").child("btn_dismiss_notice") }, test_draw, test_on)
+    assert !s.notice_visible && s.clicks == 6u64
+    draw_frame(mut w, s, mut sh)
+    assert_clean(w, "after notice dismiss")
+    assert w.rect_of(content.child("notice_col").child("notice_info")) is .None
+}
+
+// end of widget tests

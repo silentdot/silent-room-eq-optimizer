@@ -1,0 +1,1279 @@
+/// Parametric EQ optimizer — faithful Blood port of `src/eq.rs` (Rust).
+/// All constants, thresholds, barriers, merge/prune rules, and coordinate-descent steps match.
+namespace sreq.eq
+
+@derive(Copy, Eq)
+pub enum ExportFormat {
+    EqualizerApo
+    SoundSource
+}
+
+pub struct DeviceProfile {
+    pub id: str,
+    pub name: str,
+    pub format: ExportFormat,
+    pub max_bands: u64,
+    pub min_freq_hz: f64,
+    pub max_freq_hz: f64,
+    pub max_boost_db: f64,
+    pub max_cut_db: f64,
+    pub min_q: f64,
+    pub max_q: f64,
+}
+
+pub fn DeviceProfile.equalizer_apo_default() -> DeviceProfile {
+    DeviceProfile {
+        id: "equalizer-apo-win",
+        name: "Equalizer APO (Windows)",
+        format: ExportFormat.EqualizerApo,
+        max_bands: 20,
+        min_freq_hz: 24.0,
+        max_freq_hz: 18_000.0,
+        max_boost_db: 3.0,
+        max_cut_db: -15.0,
+        min_q: 0.5,
+        max_q: 12.0,
+    }
+}
+
+pub fn DeviceProfile.soundsource_default() -> DeviceProfile {
+    DeviceProfile {
+        id: "soundsource-macos",
+        name: "SoundSource (macOS)",
+        format: ExportFormat.SoundSource,
+        max_bands: 20,
+        min_freq_hz: 24.0,
+        max_freq_hz: 18_000.0,
+        max_boost_db: 3.0,
+        max_cut_db: -15.0,
+        min_q: 0.5,
+        max_q: 12.0,
+    }
+}
+
+pub fn DeviceProfile.platform_default() -> DeviceProfile {
+    if std.os.macos() {
+        DeviceProfile.soundsource_default()
+    } else {
+        DeviceProfile.equalizer_apo_default()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TargetCurve {
+    HarmanRoom
+    StudioHouse
+    Flat
+}
+
+pub fn TargetCurve.label(tc: TargetCurve) -> str {
+    match tc {
+        .HarmanRoom => "Harman Room",
+        .StudioHouse => "Studio House",
+        .Flat => "Flat (0 dB)",
+    }
+}
+
+pub const TargetCurve.ALL: [TargetCurve; 3] = [
+    TargetCurve.HarmanRoom,
+    TargetCurve.StudioHouse,
+    TargetCurve.Flat,
+]
+
+/// Relative target offset in dB at a given frequency (centered around 0 dB at 1 kHz).
+pub fn TargetCurve.offset_db(tc: TargetCurve, freq_hz: f64) -> f64 {
+    let f = freq_hz.clamp(20.0, 20_000.0)
+    match tc {
+        TargetCurve.Flat => 0.0,
+        TargetCurve.HarmanRoom => {
+            // Smooth +4.0 dB bass shelf below ~150 Hz, gentle downward slope to -2.0 dB at 20 kHz
+            let bass = if f < 200.0 {
+                let t = ((200.0f64).ln() - f.ln()) / ((200.0f64).ln() - (35.0f64).ln())
+                let s = t.clamp(0.0, 1.0)
+                4.0 * (s * s * (3.0 - 2.0 * s))
+            } else {
+                0.0
+            }
+            let tilt = -1.4 * (f / 1000.0).log10()
+            bass + tilt.clamp(-2.2, 1.2)
+        },
+        TargetCurve.StudioHouse => {
+            // Gentle +2.0 dB bass warmth below 120 Hz, -1.0 dB at 20 kHz
+            let bass = if f < 160.0 {
+                let t = ((160.0f64).ln() - f.ln()) / ((160.0f64).ln() - (35.0f64).ln())
+                let s = t.clamp(0.0, 1.0)
+                2.0 * (s * s * (3.0 - 2.0 * s))
+            } else {
+                0.0
+            }
+            let tilt = -0.75 * (f / 1000.0).log10()
+            bass + tilt.clamp(-1.2, 0.8)
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FilterType {
+    Peaking
+    LowShelf
+    HighShelf
+}
+
+pub fn FilterType.apo_code(ft: FilterType) -> str {
+    match ft {
+        .Peaking => "PK",
+        .LowShelf => "LSC",
+        .HighShelf => "HSC",
+    }
+}
+
+@derive(Copy)
+pub struct BiquadFilter {
+    pub enabled: bool,
+    pub filter_type: FilterType,
+    pub freq_hz: f64,
+    pub gain_db: f64,
+    pub q: f64,
+}
+
+/// Exact Audio EQ Cookbook digital biquad magnitude response in dB for
+/// Equalizer APO `PK` (Peaking), `LSC` (Low-Shelf Q), and `HSC` (High-Shelf Q).
+pub fn biquad_magnitude_db(filter: BiquadFilter, freq_hz: f64, sample_rate: f64) -> f64 {
+    if !filter.enabled || filter.gain_db.abs() < 1e-4 {
+        return 0.0
+    }
+    let (b0, b1, b2, a0, a1, a2) = biquad_coeffs(filter, sample_rate)
+
+    let w = 2.0 * std.f64.PI * freq_hz / sample_rate
+    let cos_w = w.cos()
+    let cos_2w = (2.0 * w).cos()
+    let sin_w = w.sin()
+    let sin_2w = (2.0 * w).sin()
+
+    let num_re = b0 + b1 * cos_w + b2 * cos_2w
+    let num_im = -(b1 * sin_w + b2 * sin_2w)
+    let den_re = a0 + a1 * cos_w + a2 * cos_2w
+    let den_im = -(a1 * sin_w + a2 * sin_2w)
+
+    let num_sq = num_re * num_re + num_im * num_im
+    let den_sq = (den_re * den_re + den_im * den_im).max(1e-24)
+    10.0 * (num_sq / den_sq).log10()
+}
+
+pub fn evaluate_filter_bank(filters: [BiquadFilter], freqs: [f64], sample_rate: f64) -> Vec<f64> {
+    let n = freqs.len()
+    let curve = Vec.filled<f64>(n, 0.0)
+    for fi in 0..filters.len() {
+        let filter = filters[fi]
+        if !filter.enabled {
+            continue
+        }
+        for i in 0..n {
+            let f = freqs[i]
+            curve[i] += biquad_magnitude_db(filter, f, sample_rate)
+        }
+    }
+    curve
+}
+
+@derive(Copy)
+pub struct AutoGainMatch {
+    pub eq_loudness_delta_db: f64,
+    pub matched_bypass_preamp_db: f64,
+    pub eq_preamp_db: f64,
+}
+
+/// Compute perceptual loudness delta of an EQ curve relative to flat bypass and
+/// return matched preamp values so EQ ON and Bypass sound equally loud.
+///
+/// Assumes `freqs` is approximately log-spaced (equal points per octave = pink-noise weighting).
+pub fn compute_auto_gain_match(
+    freqs: [f64],
+    eq_curve_db: [f64],
+    preamp_db: f64,
+) -> AutoGainMatch {
+    let weighted_power_sum = 0.0f64
+    let weight_sum = 0.0f64
+
+    let m = std.num.min(freqs.len(), eq_curve_db.len())
+    for i in 0..m {
+        let hz = freqs[i]
+        if !(hz >= 40.0 && hz <= 16_000.0) {
+            continue
+        }
+        let weight = if hz >= 120.0 && hz <= 6_000.0 { 1.0 } else { 0.5 }
+        weighted_power_sum += weight * (10.0f64).pow(eq_curve_db[i] / 10.0)
+        weight_sum += weight
+    }
+
+    let eq_loudness_delta_db = if weight_sum > 0.0 && weighted_power_sum > 0.0 {
+        10.0 * (weighted_power_sum / weight_sum).log10()
+    } else {
+        0.0
+    }
+
+    let effective_eq_db = preamp_db + eq_loudness_delta_db
+    if effective_eq_db <= 0.0 {
+        AutoGainMatch {
+            eq_loudness_delta_db,
+            matched_bypass_preamp_db: ((effective_eq_db * 10.0).round() / 10.0).clamp(-24.0, 0.0),
+            eq_preamp_db: preamp_db,
+        }
+    } else {
+        let eq_preamp_db = ((preamp_db - effective_eq_db) * 10.0).floor() / 10.0
+        AutoGainMatch {
+            eq_loudness_delta_db,
+            matched_bypass_preamp_db: 0.0,
+            eq_preamp_db,
+        }
+    }
+}
+
+pub struct EqSolution {
+    pub filters: Vec<BiquadFilter>,
+    pub preamp_db: f64,
+    pub auto_gain: AutoGainMatch,
+    pub target_curve_db: Vec<f64>,
+    pub eq_curve_db: Vec<f64>,
+    pub predicted_db: Vec<f64>,
+    pub before_rms_db: f64,
+    pub after_rms_db: f64,
+    pub effective_min_freq_hz: f64,
+    pub target_level_db: f64,
+}
+
+priv fn compute_weighted_error(
+    freqs: [f64],
+    residual: [f64],
+    bin_weights: [f64],
+    min_freq: f64,
+    max_freq: f64,
+) -> (f64, f64) {
+    let weighted_sq = 0.0f64
+    let plain_sq = 0.0f64
+    let count: u64 = 0
+    let m = std.num.min(std.num.min(freqs.len(), residual.len()), bin_weights.len())
+    for i in 0..m {
+        let f = freqs[i]
+        if f >= min_freq && f <= max_freq {
+            let err = residual[i]
+            plain_sq += err * err
+            // Nearly symmetric weighting eliminates systematic downward bass bias,
+            // while per-bin `bw` protects narrow raw acoustic nulls.
+            let sign_w = if err > 0.0 { 1.04 } else { 0.96 }
+            weighted_sq += sign_w * bin_weights[i] * err * err
+            count += 1
+        }
+    }
+    if count == 0 {
+        return (0.0, 0.0)
+    }
+    (weighted_sq / count.to_f64(), (plain_sq / count.to_f64()).sqrt())
+}
+
+/// Precomputed per-bin trigonometric constants for fast inner-loop biquad evaluation.
+priv struct ActiveGrid {
+    indices: Vec<u64>,
+    cos_w: Vec<f64>,
+    sin_w: Vec<f64>,
+    cos_2w: Vec<f64>,
+    sin_2w: Vec<f64>,
+}
+
+priv fn ActiveGrid.new(
+    freqs: [f64],
+    min_freq: f64,
+    max_freq: f64,
+    sample_rate: f64,
+) -> ActiveGrid {
+    let indices: Vec<u64> = []
+    let cos_w: Vec<f64> = []
+    let sin_w: Vec<f64> = []
+    let cos_2w: Vec<f64> = []
+    let sin_2w: Vec<f64> = []
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        if f >= min_freq && f <= max_freq {
+            let w = 2.0 * std.f64.PI * f / sample_rate
+            indices.push(i)
+            cos_w.push(w.cos())
+            sin_w.push(w.sin())
+            cos_2w.push((2.0 * w).cos())
+            sin_2w.push((2.0 * w).sin())
+        }
+    }
+    ActiveGrid {
+        indices,
+        cos_w,
+        sin_w,
+        cos_2w,
+        sin_2w,
+    }
+}
+
+priv fn biquad_coeffs(filter: BiquadFilter, sample_rate: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let w0 = 2.0 * std.f64.PI * filter.freq_hz / sample_rate
+    let cos_w0 = w0.cos()
+    let a = (10.0f64).pow(filter.gain_db / 40.0)
+    let sqrt_a = a.sqrt()
+    let alpha = w0.sin() / (2.0 * filter.q.max(0.1))
+
+    match filter.filter_type {
+        FilterType.Peaking => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
+        FilterType.LowShelf => (
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+            (a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+            (a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        ),
+        FilterType.HighShelf => (
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+            (a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+            (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        ),
+    }
+}
+
+priv fn q_max_for(filter: BiquadFilter, profile_max_q: f64) -> f64 {
+    match filter.filter_type {
+        FilterType.LowShelf => 1.4,
+        FilterType.HighShelf => 1.4,
+        FilterType.Peaking => {
+            freq_dep_max_q_limit(filter.freq_hz, filter.gain_db <= 0.0, profile_max_q)
+        },
+    }
+}
+
+priv fn eval_filter_cost_fast(
+    filter: BiquadFilter,
+    grid: ActiveGrid,
+    base_residual: [f64],
+    base_eq: [f64],
+    base_pos_pk: [f64],
+    bin_weights: [f64],
+    boost_ceiling: f64,
+    pos_pk_ceiling: f64,
+    sample_rate: f64,
+) -> f64 {
+    let count = grid.indices.len()
+    if count == 0 {
+        return 0.0
+    }
+    let active_filter = filter.enabled && filter.gain_db.abs() >= 1e-4
+    let is_pos_pk = filter.filter_type == FilterType.Peaking && filter.gain_db > 0.0
+    let (b0, b1, b2, a0, a1, a2): (f64, f64, f64, f64, f64, f64) = if active_filter {
+        biquad_coeffs(filter, sample_rate)
+    } else {
+        (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    }
+
+    let weighted_sq = 0.0f64
+    let max_cum_boost = 0.0f64
+    let max_pos_pk = 0.0f64
+
+    for idx_pos in 0..count {
+        let i = grid.indices[idx_pos]
+        let d = if active_filter {
+            let cw = grid.cos_w[idx_pos]
+            let sw = grid.sin_w[idx_pos]
+            let c2w = grid.cos_2w[idx_pos]
+            let s2w = grid.sin_2w[idx_pos]
+            let num_re = b0 + b1 * cw + b2 * c2w
+            let num_im = -(b1 * sw + b2 * s2w)
+            let den_re = a0 + a1 * cw + a2 * c2w
+            let den_im = -(a1 * sw + a2 * s2w)
+            let num_sq = num_re * num_re + num_im * num_im
+            let den_sq = (den_re * den_re + den_im * den_im).max(1e-24)
+            10.0 * (num_sq / den_sq).log10()
+        } else {
+            0.0
+        }
+
+        let err = base_residual[i] + d
+        let sign_w = if err > 0.0 { 1.04 } else { 0.96 }
+        weighted_sq += sign_w * bin_weights[i] * err * err
+
+        let total_eq = base_eq[i] + d
+        if total_eq > max_cum_boost {
+            max_cum_boost = total_eq
+        }
+        if is_pos_pk {
+            let pos_pk = base_pos_pk[i] + d.max(0.0)
+            if pos_pk > max_pos_pk {
+                max_pos_pk = pos_pk
+            }
+        }
+    }
+
+    // Strong cumulative-boost barrier prevents stacked boosts burning headroom or fighting a shelf
+    let boost_pen = if max_cum_boost > boost_ceiling {
+        let excess = max_cum_boost - boost_ceiling
+        4.5 * excess * excess
+    } else {
+        0.0
+    }
+    let pos_pk_pen = if is_pos_pk && max_pos_pk > pos_pk_ceiling {
+        let excess = max_pos_pk - pos_pk_ceiling
+        4.5 * excess * excess
+    } else {
+        0.0
+    }
+    let q_reg = if is_pos_pk && filter.q > 2.2 {
+        0.03 * filter.gain_db * filter.q
+    } else {
+        0.0
+    }
+
+    weighted_sq / count.to_f64() + boost_pen + pos_pk_pen + q_reg
+}
+
+priv fn format_supports_shelves(format: ExportFormat) -> bool {
+    match format {
+        .EqualizerApo => true,
+        .SoundSource => true,
+    }
+}
+
+/// Estimate initial biquad Q from the local half-maximum bandwidth (FWHM) around `idx`.
+priv fn estimate_peak_q(
+    freqs: [f64],
+    residual: [f64],
+    idx: u64,
+    is_cut: bool,
+    min_q: f64,
+    max_q: f64,
+) -> f64 {
+    let peak = residual[idx].abs()
+    let half = peak * 0.5
+    if half < 0.25 {
+        let base = if is_cut { 3.5f64 } else { 2.0f64 }
+        return base.clamp(min_q, max_q)
+    }
+    let sign = if residual[idx] >= 0.0 { 1.0 } else { -1.0 }
+
+    let lo_idx = idx
+    while lo_idx > 0 && residual[lo_idx] * sign > half {
+        lo_idx -= 1
+    }
+    let hi_idx = idx
+    while hi_idx + 1 < freqs.len() && residual[hi_idx] * sign > half {
+        hi_idx += 1
+    }
+    let bw = (freqs[hi_idx] - freqs[lo_idx]).max(1.0)
+    let est_q = freqs[idx] / bw
+    // Slightly gentler cap for boosts to avoid unnatural ringing
+    let cap = if is_cut { max_q } else { max_q.min(4.0) }
+    est_q.clamp(min_q, cap)
+}
+
+/// Psychoacoustic frequency-dependent Q limit:
+/// - Below 350 Hz: sharp cuts allowed up to `base_max_q` (minimum-phase modal peaks);
+///   boosts capped at Q <= 3.0 to avoid ringing in modal/SBIR nulls.
+/// - Above 500 Hz (above Schroeder transition): tapered down to Q <= 3.5 so we never
+///   chase position-dependent comb-filtering.
+priv fn freq_dep_max_q_limit(freq_hz: f64, is_cut: bool, base_max_q: f64) -> f64 {
+    let low_cap = if is_cut {
+        base_max_q
+    } else {
+        base_max_q.min(3.0)
+    }
+    let high_cap = base_max_q.min(3.5)
+    if freq_hz <= 350.0 {
+        low_cap
+    } else if freq_hz >= 500.0 {
+        high_cap
+    } else {
+        let t = (freq_hz.ln() - (350.0f64).ln()) / ((500.0f64).ln() - (350.0f64).ln())
+        low_cap + t * (high_cap - low_cap)
+    }
+}
+
+priv fn q_probe_value(probe_index: u64, q_est: f64, cut_below_350: bool) -> f64 {
+    if cut_below_350 {
+        match probe_index {
+            0 => q_est,
+            1 => 1.5,
+            2 => 4.5,
+            _ => 8.5,
+        }
+    } else {
+        match probe_index {
+            0 => q_est,
+            1 => 1.1,
+            _ => 2.4,
+        }
+    }
+}
+
+priv fn refine_single_filter(
+    filter: BiquadFilter,
+    grid: ActiveGrid,
+    base_residual: [f64],
+    base_eq: [f64],
+    base_pos_pk: [f64],
+    bin_weights: [f64],
+    effective_min_freq: f64,
+    profile: DeviceProfile,
+    sample_rate: f64,
+) -> (f64, BiquadFilter) {
+    let max_shelf_boost = (profile.max_boost_db + 0.5).min(3.5)
+    let boost_ceiling = profile.max_boost_db + 0.5
+    let pos_pk_ceiling = profile.max_boost_db + 0.35
+    let (f_min, f_max, q_min, max_boost): (f64, f64, f64, f64) = match filter.filter_type {
+        FilterType.LowShelf => (
+            effective_min_freq.max(40.0),
+            300.0f64.min(profile.max_freq_hz),
+            0.45,
+            max_shelf_boost,
+        ),
+        FilterType.HighShelf => (
+            1_200.0f64.max(effective_min_freq),
+            10_000.0f64.min(profile.max_freq_hz),
+            0.45,
+            max_shelf_boost,
+        ),
+        FilterType.Peaking => (
+            effective_min_freq,
+            profile.max_freq_hz,
+            profile.min_q,
+            profile.max_boost_db,
+        ),
+    }
+
+    let f = filter
+    f.q = f.q.clamp(q_min, q_max_for(f, profile.max_q))
+
+    let best_cost = eval_filter_cost_fast(
+        f,
+        grid,
+        base_residual,
+        base_eq,
+        base_pos_pk,
+        bin_weights,
+        boost_ceiling,
+        pos_pk_ceiling,
+        sample_rate,
+    )
+    let step_f = 0.10 // fractional log-freq step
+    let step_g = 2.0  // dB
+    let step_q = if f.filter_type == FilterType.Peaking {
+        0.35 // multiplicative log-Q step (uniform precision at Q=0.6 and Q=10.0)
+    } else {
+        0.20
+    }
+
+    for _ in 0..18 {
+        let improved = false
+
+        // Frequency search (log-proportional)
+        let dirs: [f64; 2] = [-1.0, 1.0]
+        for dir in dirs {
+            let trial = f
+            trial.freq_hz = (trial.freq_hz * (1.0 + dir * step_f)).clamp(f_min, f_max)
+            trial.q = trial.q.clamp(q_min, q_max_for(trial, profile.max_q))
+            let c = eval_filter_cost_fast(
+                trial,
+                grid,
+                base_residual,
+                base_eq,
+                base_pos_pk,
+                bin_weights,
+                boost_ceiling,
+                pos_pk_ceiling,
+                sample_rate,
+            )
+            if c < best_cost {
+                best_cost = c
+                f = trial
+                improved = true
+            }
+        }
+
+        // Gain search
+        for dir in dirs {
+            let trial = f
+            trial.gain_db = (trial.gain_db + dir * step_g).clamp(profile.max_cut_db, max_boost)
+            trial.q = trial.q.clamp(q_min, q_max_for(trial, profile.max_q))
+            let c = eval_filter_cost_fast(
+                trial,
+                grid,
+                base_residual,
+                base_eq,
+                base_pos_pk,
+                bin_weights,
+                boost_ceiling,
+                pos_pk_ceiling,
+                sample_rate,
+            )
+            if c < best_cost {
+                best_cost = c
+                f = trial
+                improved = true
+            }
+        }
+
+        // Q search (multiplicative log-space)
+        for dir in dirs {
+            let trial = f
+            let q_cap = q_max_for(trial, profile.max_q)
+            let factor = if dir > 0.0 {
+                1.0 + step_q
+            } else {
+                1.0 / (1.0 + step_q)
+            }
+            trial.q = (trial.q * factor).clamp(q_min, q_cap)
+            let c = eval_filter_cost_fast(
+                trial,
+                grid,
+                base_residual,
+                base_eq,
+                base_pos_pk,
+                bin_weights,
+                boost_ceiling,
+                pos_pk_ceiling,
+                sample_rate,
+            )
+            if c < best_cost {
+                best_cost = c
+                f = trial
+                improved = true
+            }
+        }
+
+        if !improved {
+            step_f = (step_f * 0.5).max(0.004)
+            step_g = (step_g * 0.5).max(0.04)
+            step_q = (step_q * 0.5).max(0.015)
+            if step_f <= 0.0045 && step_g <= 0.045 && step_q <= 0.016 {
+                break
+            }
+        }
+    }
+
+    (best_cost, f)
+}
+
+/// Optimize a parametric EQ bank to match the target curve within the device profile's constraints.
+pub fn optimize_eq(
+    measured: sreq.dsp.FrequencyResponse,
+    target: TargetCurve,
+    profile: DeviceProfile,
+    sample_rate: f64,
+) -> EqSolution {
+    let freqs = measured.freqs.clone()
+    let spl_db = measured.spl_db.clone()
+    let n = freqs.len()
+
+    // Align target curve level to the measured response in the upper-bass/midrange (250 Hz - 2 kHz)
+    let diff_sum = 0.0f64
+    let diff_cnt: u64 = 0
+    for i in 0..n {
+        let f = freqs[i]
+        if f >= 250.0 && f <= 2000.0 {
+            diff_sum += spl_db[i] - target.offset_db(f)
+            diff_cnt += 1
+        }
+    }
+    let target_level_db = if diff_cnt > 0 {
+        diff_sum / diff_cnt.to_f64()
+    } else {
+        75.0
+    }
+
+    let target_curve_db: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        target_curve_db.push(target_level_db + target.offset_db(freqs[i]))
+    }
+
+    let raw_residual: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        raw_residual.push(spl_db[i] - target_curve_db[i])
+    }
+    let residual = raw_residual.clone()
+
+    // Target-aware speaker low-frequency roll-off detection so we never waste bands or
+    // headroom trying to boost a steep physical port roll-off.
+    let effective_min_freq = profile.min_freq_hz
+    if profile.min_freq_hz < 80.0 {
+        let found = false
+        let detected = 0.0f64
+        for i in 0..n {
+            let f = freqs[i]
+            let m = spl_db[i]
+            let t = target_curve_db[i]
+            if f >= profile.min_freq_hz
+                && f <= 80.0
+                && m >= target_level_db.min(t) - 6.5
+                && m >= t - 8.5
+            {
+                detected = f
+                found = true
+                break
+            }
+        }
+        if !found {
+            for i in 0..n {
+                let f = freqs[i]
+                let m = spl_db[i]
+                if f >= profile.min_freq_hz && f <= 80.0 && m >= target_level_db - 8.0 {
+                    detected = f
+                    found = true
+                    break
+                }
+            }
+        }
+        if found {
+            effective_min_freq = detected.clamp(profile.min_freq_hz, 80.0)
+        }
+    }
+
+    // Localized protection for genuine narrow, deep raw acoustic nulls (SBIR / phase cancellations)
+    let bin_weights = Vec.filled<f64>(n, 1.0)
+    for i in 0..n {
+        if raw_residual[i] < -5.0 {
+            let q_null = estimate_peak_q(freqs, raw_residual, i, false, 0.5, 12.0)
+            if q_null > 2.5 {
+                bin_weights[i] = 0.45
+            }
+        }
+    }
+
+    let grid = ActiveGrid.new(freqs, effective_min_freq, profile.max_freq_hz, sample_rate)
+    let before_err = compute_weighted_error(
+        freqs,
+        residual,
+        bin_weights,
+        effective_min_freq,
+        profile.max_freq_hz,
+    )
+    let before_rms_db = before_err.1
+
+    let filters: Vec<BiquadFilter> = Vec.with_capacity(profile.max_bands)
+    let eq_accum = Vec.filled<f64>(n, 0.0)
+    let pos_pk_accum = Vec.filled<f64>(n, 0.0)
+    let max_shelf_boost = (profile.max_boost_db + 0.5).min(3.5)
+    let boost_ceiling = profile.max_boost_db + 0.5
+    let pos_pk_ceiling = profile.max_boost_db + 0.35
+
+    // STAGE 1: Broad High-Shelf (HSC) for treble tilt in Full Range mode.
+    // Note: Low-Shelf (LSC) is intentionally deferred until after top discrete bass modes are cut
+    // so it never slams sub-bass roll-off & nulls into a shelf-vs-PK tug-of-war.
+    if format_supports_shelves(profile.format)
+        && profile.max_freq_hz >= 4000.0
+        && profile.max_bands >= 6
+    {
+        let hf_sum = 0.0f64
+        let hf_cnt: u64 = 0
+        for i in 0..n {
+            let f = freqs[i]
+            if f >= 2_500.0 && f <= 16_000.0 {
+                hf_sum += residual[i]
+                hf_cnt += 1
+            }
+        }
+        if hf_cnt > 0 {
+            let hf_mean = hf_sum / hf_cnt.to_f64()
+            if hf_mean.abs() > 0.6 {
+                let hsc_init = BiquadFilter {
+                    enabled: true,
+                    filter_type: FilterType.HighShelf,
+                    freq_hz: 3500.0,
+                    gain_db: (-hf_mean).clamp(profile.max_cut_db, max_shelf_boost),
+                    q: 0.71,
+                }
+                let hsc_disabled = BiquadFilter {
+                    enabled: false,
+                    filter_type: hsc_init.filter_type,
+                    freq_hz: hsc_init.freq_hz,
+                    gain_db: hsc_init.gain_db,
+                    q: hsc_init.q,
+                }
+                let base_cost = eval_filter_cost_fast(
+                    hsc_disabled,
+                    grid,
+                    residual,
+                    eq_accum,
+                    pos_pk_accum,
+                    bin_weights,
+                    boost_ceiling,
+                    pos_pk_ceiling,
+                    sample_rate,
+                )
+                let (new_cost, hsc) = refine_single_filter(
+                    hsc_init,
+                    grid,
+                    residual,
+                    eq_accum,
+                    pos_pk_accum,
+                    bin_weights,
+                    effective_min_freq,
+                    profile,
+                    sample_rate,
+                )
+                if new_cost < base_cost * 0.985 && hsc.gain_db.abs() >= 0.45 {
+                    for i in 0..n {
+                        let d = biquad_magnitude_db(hsc, freqs[i], sample_rate)
+                        residual[i] += d
+                        eq_accum[i] += d
+                    }
+                    filters.push(hsc)
+                }
+            }
+        }
+    }
+
+    // STAGE 2: Top-K Diverse Multi-Q Peaking Placement (with deferred post-modal LSC check)
+    let lsc_checked = false
+    let pk_placed: u64 = 0
+
+    while filters.len() < profile.max_bands {
+        // After cutting the first 6 discrete modes, test whether a broad Low-Shelf still helps
+        if !lsc_checked && pk_placed >= 6 && profile.max_bands >= 8 {
+            lsc_checked = true
+            let can_try_lsc = format_supports_shelves(profile.format)
+                && profile.max_freq_hz >= 4000.0
+                && filters.len() < profile.max_bands
+            if can_try_lsc {
+                let lf_sum = 0.0f64
+                let lf_cnt: u64 = 0
+                for i in 0..n {
+                    let f = freqs[i]
+                    if f >= effective_min_freq && f <= 250.0 {
+                        lf_sum += residual[i]
+                        lf_cnt += 1
+                    }
+                }
+                if lf_cnt > 0 {
+                    let lf_mean = lf_sum / lf_cnt.to_f64()
+                    if lf_mean.abs() > 1.0 {
+                        let lsc_init = BiquadFilter {
+                            enabled: true,
+                            filter_type: FilterType.LowShelf,
+                            freq_hz: (130.0f64).clamp(effective_min_freq.max(40.0), 260.0),
+                            gain_db: (-lf_mean).clamp(profile.max_cut_db, max_shelf_boost),
+                            q: 0.71,
+                        }
+                        let lsc_disabled = BiquadFilter {
+                            enabled: false,
+                            filter_type: lsc_init.filter_type,
+                            freq_hz: lsc_init.freq_hz,
+                            gain_db: lsc_init.gain_db,
+                            q: lsc_init.q,
+                        }
+                        let base_cost = eval_filter_cost_fast(
+                            lsc_disabled,
+                            grid,
+                            residual,
+                            eq_accum,
+                            pos_pk_accum,
+                            bin_weights,
+                            boost_ceiling,
+                            pos_pk_ceiling,
+                            sample_rate,
+                        )
+                        let (new_cost, lsc) = refine_single_filter(
+                            lsc_init,
+                            grid,
+                            residual,
+                            eq_accum,
+                            pos_pk_accum,
+                            bin_weights,
+                            effective_min_freq,
+                            profile,
+                            sample_rate,
+                        )
+                        if new_cost < base_cost * 0.95 && lsc.gain_db.abs() >= 0.5 {
+                            for i in 0..n {
+                                let d = biquad_magnitude_db(lsc, freqs[i], sample_rate)
+                                residual[i] += d
+                                eq_accum[i] += d
+                            }
+                            filters.push(lsc)
+                        }
+                    }
+                }
+            }
+            if filters.len() >= profile.max_bands {
+                break
+            }
+        }
+
+        let identity = BiquadFilter {
+            enabled: false,
+            filter_type: FilterType.Peaking,
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        }
+        let base_cost = eval_filter_cost_fast(
+            identity,
+            grid,
+            residual,
+            eq_accum,
+            pos_pk_accum,
+            bin_weights,
+            boost_ceiling,
+            pos_pk_ceiling,
+            sample_rate,
+        )
+
+        // Score every active bin using blended point + 5-bin local average error
+        // so broad midrange/treble deviations compete fairly against narrow bass spikes.
+        let scored: Vec<(f64, u64)> = Vec.with_capacity(grid.indices.len())
+        for gi in 0..grid.indices.len() {
+            let i = grid.indices[gi]
+            let f = freqs[i]
+            let err = residual[i]
+            if err < 0.0 && profile.max_boost_db <= 0.1 {
+                continue
+            }
+            let is_cut = err > 0.0
+
+            // Prevent stacking same-sign PK filters within 5.5% frequency spacing
+            let too_close = false
+            for fi in 0..filters.len() {
+                let existing = filters[fi]
+                if existing.filter_type == FilterType.Peaking
+                    && ((existing.gain_db < 0.0) == is_cut)
+                    && (f / existing.freq_hz.max(1.0)).max(existing.freq_hz / f.max(1.0)) < 1.055
+                {
+                    too_close = true
+                    break
+                }
+            }
+            if too_close {
+                continue
+            }
+            if !is_cut && pos_pk_accum[i] >= profile.max_boost_db - 0.15 {
+                continue
+            }
+
+            let lo = i.saturating_sub(2)
+            let hi = std.num.min(i + 2, n - 1)
+            let local_sum = 0.0f64
+            for j in lo..=hi {
+                local_sum += residual[j]
+            }
+            let local_mean = local_sum / (hi - lo + 1).to_f64()
+            let blended = if is_cut {
+                0.65 * err + 0.35 * local_mean.max(0.0)
+            } else {
+                let raw_b = 0.65 * (-err) + 0.35 * (-local_mean).max(0.0)
+                raw_b.min(profile.max_boost_db) * 0.90
+            }
+            let score = blended * bin_weights[i]
+            if score > 0.30 {
+                scored.push((score, i))
+            }
+        }
+        if scored.is_empty() {
+            break
+        }
+        scored.sort_by { a, b => b.0.cmp(a.0) }
+
+        // Select up to 6 diverse candidate frequencies separated by >= 1/4 octave (~1.19x)
+        let seeds: Vec<u64> = Vec.with_capacity(6)
+        for si in 0..scored.len() {
+            let idx = scored[si].1
+            let f = freqs[idx]
+            let diverse = true
+            for sj in 0..seeds.len() {
+                let sf = freqs[seeds[sj]]
+                if !((f / sf).max(sf / f) >= 1.19) {
+                    diverse = false
+                    break
+                }
+            }
+            if diverse {
+                seeds.push(idx)
+                if seeds.len() >= 6 {
+                    break
+                }
+            }
+        }
+        if seeds.is_empty() {
+            seeds.push(scored[0].1)
+        }
+
+        // Evaluate each diverse seed with multi-Q initialization and pick the best true cost drop
+        let has_best_cand = false
+        let best_cand_cost = 0.0f64
+        let placeholder = BiquadFilter {
+            enabled: true,
+            filter_type: FilterType.Peaking,
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        }
+        let best_cand = placeholder
+        for si in 0..seeds.len() {
+            let idx = seeds[si]
+            let fc0 = freqs[idx]
+            let err0 = residual[idx]
+            let is_cut = err0 > 0.0
+            let q_cap = freq_dep_max_q_limit(fc0, is_cut, profile.max_q)
+            let q_est = estimate_peak_q(freqs, residual, idx, is_cut, profile.min_q, q_cap)
+            let gain0 = (-err0).clamp(profile.max_cut_db, profile.max_boost_db)
+
+            let cut_below_350 = is_cut && fc0 < 350.0
+            let probe_count: u64 = if cut_below_350 { 4 } else { 3 }
+
+            let seed_has_best = false
+            let seed_best_cost = 0.0f64
+            let seed_best = placeholder
+            for pi in 0..probe_count {
+                let q_try = q_probe_value(pi, q_est, cut_below_350)
+                let trial = BiquadFilter {
+                    enabled: true,
+                    filter_type: FilterType.Peaking,
+                    freq_hz: fc0,
+                    gain_db: gain0,
+                    q: q_try.clamp(profile.min_q, q_cap),
+                }
+                let c = eval_filter_cost_fast(
+                    trial,
+                    grid,
+                    residual,
+                    eq_accum,
+                    pos_pk_accum,
+                    bin_weights,
+                    boost_ceiling,
+                    pos_pk_ceiling,
+                    sample_rate,
+                )
+                if !seed_has_best || c < seed_best_cost {
+                    seed_has_best = true
+                    seed_best_cost = c
+                    seed_best = trial
+                }
+            }
+
+            if seed_has_best {
+                let (refined_cost, cand) = refine_single_filter(
+                    seed_best,
+                    grid,
+                    residual,
+                    eq_accum,
+                    pos_pk_accum,
+                    bin_weights,
+                    effective_min_freq,
+                    profile,
+                    sample_rate,
+                )
+                if cand.gain_db.abs() >= 0.25 && (!has_best_cand || refined_cost < best_cand_cost) {
+                    has_best_cand = true
+                    best_cand_cost = refined_cost
+                    best_cand = cand
+                }
+            }
+        }
+
+        if has_best_cand {
+            if best_cand_cost < base_cost - 0.002 {
+                let is_pos_pk = best_cand.gain_db > 0.0
+                for i in 0..n {
+                    let d = biquad_magnitude_db(best_cand, freqs[i], sample_rate)
+                    residual[i] += d
+                    eq_accum[i] += d
+                    if is_pos_pk {
+                        pos_pk_accum[i] += d.max(0.0)
+                    }
+                }
+                filters.push(best_cand)
+                pk_placed += 1
+                continue
+            }
+        }
+        break
+    }
+
+    // STAGE 3: Up to 6-pass global joint refinement with early-stopping
+    let prev_pass_cost = std.f64.INFINITY
+    for _pass in 0..6 {
+        let last_cost = prev_pass_cost
+        for k in 0..filters.len() {
+            let old_f = filters[k]
+            let old_pos_pk = old_f.filter_type == FilterType.Peaking && old_f.gain_db > 0.0
+            for i in 0..n {
+                let d = biquad_magnitude_db(old_f, freqs[i], sample_rate)
+                residual[i] -= d
+                eq_accum[i] -= d
+                if old_pos_pk {
+                    pos_pk_accum[i] = (pos_pk_accum[i] - d.max(0.0)).max(0.0)
+                }
+            }
+            let (refined_cost, refined) = refine_single_filter(
+                old_f,
+                grid,
+                residual,
+                eq_accum,
+                pos_pk_accum,
+                bin_weights,
+                effective_min_freq,
+                profile,
+                sample_rate,
+            )
+            last_cost = refined_cost
+            filters[k] = refined
+            let new_pos_pk = refined.filter_type == FilterType.Peaking && refined.gain_db > 0.0
+            for i in 0..n {
+                let d = biquad_magnitude_db(refined, freqs[i], sample_rate)
+                residual[i] += d
+                eq_accum[i] += d
+                if new_pos_pk {
+                    pos_pk_accum[i] += d.max(0.0)
+                }
+            }
+        }
+        if prev_pass_cost - last_cost < 1e-4 {
+            break
+        }
+        prev_pass_cost = last_cost
+    }
+
+    // Prune negligible bands (< 0.25 dB), sort by frequency, and only merge adjacent PK bands
+    // if combined gain stays unclamped AND post-merge RMS does not regress.
+    filters.retain { f => f.gain_db.abs() >= 0.25 }
+    filters.sort_by { a, b => a.freq_hz.cmp(b.freq_hz) }
+
+    let pre_merge_eq = evaluate_filter_bank(filters, freqs, sample_rate)
+    let pre_merge_res: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        pre_merge_res.push(raw_residual[i] + pre_merge_eq[i])
+    }
+    let pre_merge_err = compute_weighted_error(
+        freqs,
+        pre_merge_res,
+        bin_weights,
+        effective_min_freq,
+        profile.max_freq_hz,
+    )
+    let pre_merge_rms = pre_merge_err.1
+
+    let merged: Vec<BiquadFilter> = Vec.with_capacity(filters.len())
+    let did_merge = false
+    for fi in 0..filters.len() {
+        let f = filters[fi]
+        let merged_into_prev = false
+        if merged.len() > 0 {
+            let last_idx = merged.len() - 1
+            let prev = merged[last_idx]
+            let both_pk = prev.filter_type == FilterType.Peaking
+                && f.filter_type == FilterType.Peaking
+            let same_sign = (prev.gain_db >= 0.0) == (f.gain_db >= 0.0)
+            let sum_gain = prev.gain_db + f.gain_db
+            let fits_bounds = sum_gain >= profile.max_cut_db && sum_gain <= profile.max_boost_db
+            if both_pk
+                && same_sign
+                && fits_bounds
+                && f.freq_hz / prev.freq_hz.max(1.0) < 1.035
+            {
+                let updated = prev
+                updated.freq_hz = (prev.freq_hz + f.freq_hz) * 0.5
+                updated.gain_db = sum_gain
+                let q_cap = freq_dep_max_q_limit(
+                    updated.freq_hz,
+                    updated.gain_db < 0.0,
+                    profile.max_q,
+                )
+                updated.q = ((prev.q + f.q) * 0.5).clamp(profile.min_q, q_cap)
+                merged[last_idx] = updated
+                did_merge = true
+                merged_into_prev = true
+            }
+        }
+        if !merged_into_prev {
+            merged.push(f)
+        }
+    }
+
+    if did_merge {
+        let post_merge_eq = evaluate_filter_bank(merged, freqs, sample_rate)
+        let post_merge_res: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            post_merge_res.push(raw_residual[i] + post_merge_eq[i])
+        }
+        let post_merge_err = compute_weighted_error(
+            freqs,
+            post_merge_res,
+            bin_weights,
+            effective_min_freq,
+            profile.max_freq_hz,
+        )
+        let post_merge_rms = post_merge_err.1
+        if post_merge_rms <= pre_merge_rms + 0.03 {
+            filters = merged
+        }
+    }
+
+    for k in 0..filters.len() {
+        let f = filters[k]
+        let quantised = BiquadFilter {
+            enabled: f.enabled,
+            filter_type: f.filter_type,
+            freq_hz: (f.freq_hz * 10.0).round() / 10.0,
+            gain_db: (f.gain_db * 10.0).round() / 10.0,
+            q: (f.q * 100.0).round() / 100.0,
+        }
+        filters[k] = quantised
+    }
+
+    let eq_curve_db = evaluate_filter_bank(filters, freqs, sample_rate)
+    let max_boost = 0.0f64
+    for i in 0..n {
+        if eq_curve_db[i] > max_boost {
+            max_boost = eq_curve_db[i]
+        }
+    }
+    // Safe preamp headroom to prevent clipping in Equalizer APO
+    let raw_preamp_db = if max_boost > 0.05 {
+        -(((max_boost + 0.5) * 10.0).ceil() / 10.0)
+    } else {
+        -0.5
+    }
+    let auto_gain = compute_auto_gain_match(freqs, eq_curve_db, raw_preamp_db)
+    let preamp_db = auto_gain.eq_preamp_db
+
+    let predicted_db: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        predicted_db.push(spl_db[i] + eq_curve_db[i])
+    }
+
+    let final_residual: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        final_residual.push(predicted_db[i] - target_curve_db[i])
+    }
+    let after_err = compute_weighted_error(
+        freqs,
+        final_residual,
+        bin_weights,
+        effective_min_freq,
+        profile.max_freq_hz,
+    )
+    let after_rms_db = after_err.1
+
+    EqSolution {
+        filters,
+        preamp_db,
+        auto_gain,
+        target_curve_db,
+        eq_curve_db,
+        predicted_db,
+        before_rms_db,
+        after_rms_db,
+        effective_min_freq_hz: effective_min_freq,
+        target_level_db,
+    }
+}

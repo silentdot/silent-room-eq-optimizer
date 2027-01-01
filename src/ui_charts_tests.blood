@@ -1,0 +1,371 @@
+namespace sreq.ui_charts
+
+// ── Headless test harness: FakeShell + OutlineText + ui.lint_layout ─────────
+
+@derive(Copy)
+enum TestMsg {
+    Hover(Option<f32>)
+}
+
+struct TestFrState {
+    pub hover: Option<f32> = .None,
+    pub auto_range: bool = false,
+    pub series: Vec<ChartSeries> = [],
+}
+
+struct TestEqState {
+    pub hover: Option<f32> = .None,
+    pub series: Vec<ChartSeries> = [],
+    pub markers: Vec<FilterMarker> = [],
+}
+
+struct TestAllState {
+    pub hover: Option<f32> = .None,
+    pub live: Vec<ChartSeries> = [],
+    pub fr: Vec<ChartSeries> = [],
+    pub eq: Vec<ChartSeries> = [],
+    pub hist_fr: Vec<ChartSeries> = [],
+    pub hist_eq: Vec<ChartSeries> = [],
+    pub markers: Vec<FilterMarker> = [],
+}
+
+fn test_root_style(mut v: ui.View<TestMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0A0D12u32, 1.0)),
+        pad: ui.Insets.all(16.0_f32),
+    })
+}
+
+fn fr_test_view(s: TestFrState, mut v: ui.View<TestMsg>) {
+    let bounds: Option<(f64, f64)> = if s.auto_range { .None } else { .Some((52.0_f64, 96.0_f64)) }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: test_root_style(mut v) }) { mut v =>
+        frequency_response_chart(mut v, "fr_chart", 640.0_f32, 290.0_f32, s.series.view_of(), bounds, s.hover, { x => TestMsg.Hover(x) })
+    }
+}
+
+fn fr_test_on(mut s: TestFrState, move msg: TestMsg, move cmds: ui.Cmds<TestMsg>) -> ui.Cmds<TestMsg> {
+    match msg {
+        TestMsg.Hover(h) => { s.hover = h }
+    }
+    move cmds
+}
+
+fn eq_test_view(s: TestEqState, mut v: ui.View<TestMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: test_root_style(mut v) }) { mut v =>
+        eq_curve_chart(mut v, "eq_chart", 640.0_f32, 120.0_f32, s.series.view_of(), s.markers.view_of(), s.hover, { x => TestMsg.Hover(x) })
+    }
+}
+
+fn eq_test_on(mut s: TestEqState, move msg: TestMsg, move cmds: ui.Cmds<TestMsg>) -> ui.Cmds<TestMsg> {
+    match msg {
+        TestMsg.Hover(h) => { s.hover = h }
+    }
+    move cmds
+}
+
+fn all_test_view(s: TestAllState, mut v: ui.View<TestMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0_f32, style: test_root_style(mut v) }) { mut v =>
+        live_preview_chart(mut v, "live_chart", 640.0_f32, 300.0_f32, s.live.view_of(), s.hover, { x => TestMsg.Hover(x) })
+        frequency_response_chart(mut v, "fr_chart", 640.0_f32, 290.0_f32, s.fr.view_of(), .Some((52.0_f64, 96.0_f64)), s.hover, { x => TestMsg.Hover(x) })
+        eq_curve_chart(mut v, "eq_chart", 640.0_f32, 120.0_f32, s.eq.view_of(), s.markers.view_of(), s.hover, { x => TestMsg.Hover(x) })
+        frequency_response_chart(mut v, "hist_fr_chart", 640.0_f32, 235.0_f32, s.hist_fr.view_of(), .Some((52.0_f64, 96.0_f64)), s.hover, { x => TestMsg.Hover(x) })
+        eq_curve_chart(mut v, "hist_eq_chart", 640.0_f32, 130.0_f32, s.hist_eq.view_of(), s.markers.view_of(), s.hover, { x => TestMsg.Hover(x) })
+    }
+}
+
+fn all_test_on(mut s: TestAllState, move msg: TestMsg, move cmds: ui.Cmds<TestMsg>) -> ui.Cmds<TestMsg> {
+    match msg {
+        TestMsg.Hover(h) => { s.hover = h }
+    }
+    move cmds
+}
+
+// ── Test data ───────────────────────────────────────────────────────────────
+
+fn fr_series_test() -> Vec<ChartSeries> {
+    let freqs = make_log_freqs()
+    let measured: Vec<f64> = []
+    let target: Vec<f64> = []
+    let predicted: Vec<f64> = []
+    for f in freqs {
+        let lf = std.f64.ln(f)
+        let m = std.f64.clamp(
+            74.0_f64 + 9.0_f64 * std.f64.sin(lf * 2.3_f64 + 0.4_f64) + 3.0_f64 * std.f64.sin(lf * 5.7_f64),
+            54.0_f64,
+            93.0_f64,
+        )
+        let bass = if f < 200.0_f64 {
+            let s = std.f64.clamp(
+                (std.f64.ln(200.0_f64) - lf) / (std.f64.ln(200.0_f64) - std.f64.ln(35.0_f64)),
+                0.0_f64,
+                1.0_f64,
+            )
+            4.0_f64 * s * s * (3.0_f64 - 2.0_f64 * s)
+        } else {
+            0.0_f64
+        }
+        let tilt = std.f64.clamp(-1.4_f64 * std.f64.log10(f / 1000.0_f64), -2.2_f64, 1.2_f64)
+        let tg = std.f64.clamp(77.0_f64 + bass + tilt, 54.0_f64, 93.0_f64)
+        let pr = std.f64.clamp(m + 0.55_f64 * (tg - m), 54.0_f64, 93.0_f64)
+        measured.push(m)
+        target.push(tg)
+        predicted.push(pr)
+    }
+    let out: Vec<ChartSeries> = []
+    out.push(ChartSeries.new("Gemessen", freqs.clone(), move measured, accent_amber()))
+    out.push(ChartSeries.new("Ziel", freqs.clone(), move target, accent_sky()))
+    out.push(ChartSeries.new("Korrigiert", move freqs, move predicted, accent_mint()))
+    move out
+}
+
+fn eq_series_test() -> Vec<ChartSeries> {
+    let freqs = make_log_freqs()
+    let vals: Vec<f64> = []
+    for f in freqs {
+        let lf = std.f64.ln(f)
+        let v = 3.0_f64 * std.f64.sin(lf * 1.7_f64 + 0.5_f64) + 2.5_f64 * std.f64.sin(lf * 3.9_f64)
+        vals.push(std.f64.clamp(v, -14.0_f64, 6.0_f64))
+    }
+    let base = ChartSeries.new("EQ Transfer", move freqs, move vals, accent_violet())
+    let out: Vec<ChartSeries> = []
+    out.push(base.with_style(2.0_f32, false))
+    move out
+}
+
+fn eq_markers_test() -> Vec<FilterMarker> {
+    let out: Vec<FilterMarker> = []
+    for i in 0u64..20u64 {
+        let t = i.to_f64() / 19.0_f64
+        let f = 25.0_f64 * std.f64.pow(700.0_f64, t)
+        let gain = if i % 2u64 == 0u64 { 3.5_f64 } else { -4.5_f64 }
+        let col = if gain > 0.0_f64 { accent_amber() } else { accent_sky() }
+        out.push(FilterMarker.new(f, gain, "F${i + 1u64}", col))
+    }
+    move out
+}
+
+fn count_rule(findings: [ui.LayoutFinding], rule: ui.LayoutRule) -> u64 {
+    let n = 0u64
+    for f in findings {
+        if f.rule == rule { n += 1u64 }
+    }
+    n
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+test "formatting helpers match the Rust chart readouts" {
+    assert format_freq_label(20.0_f64) == "20"
+    assert format_freq_label(1000.0_f64) == "1k"
+    assert format_freq_label(20000.0_f64) == "20k"
+    assert format_freq_label(1300.0_f64) == "1.3k"
+    assert format_freq_exact(632.455532) == "632.5 Hz"
+    assert format_freq_exact(1260.0_f64) == "1.26 kHz"
+    assert format_freq_exact(20000.0_f64) == "20 kHz"
+    assert format_db_value(20.0_f64, false) == "20.0 dB"
+    assert format_db_value(3.24_f64, true) == "+3.2 dB"
+    assert format_db_value(-4.55_f64, true) == "-4.6 dB"
+    let cfg_eq = ChartConfig.eq(640.0_f32, 120.0_f32)
+    assert cfg_eq.show_zero_line
+    assert axis_signed(cfg_eq)
+    assert !axis_signed(ChartConfig.fr(640.0_f32, 290.0_f32))
+    assert y_ticks(cfg_eq).len() == 4u64
+}
+
+test "fr chart with 3 series x 240 points renders with zero canvas overflow" {
+    let s = TestFrState { series: fr_series_test() }
+    let w = ui.Scene.open<TestMsg>(4096u64, 760.0_f32, 420.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, fr_test_view)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    assert count_rule(findings.view_of(), .CanvasOverflow) == 0u64
+    assert findings.len() == 0u64
+}
+
+test "eq chart with 20 filter markers renders cleanly with bounded stroke counts" {
+    let series = eq_series_test()
+    let markers = eq_markers_test()
+    let cfg_eq = ChartConfig.eq(640.0_f32, 120.0_f32)
+    // Grid painter emits at most 30 strokes: frame + vertical log grid + dB grid + 0 dB ref
+    let cg = ui.canvas.Ctx.new(ui.Rect.new(0.0_f32, 0.0_f32, 640.0_f32, 120.0_f32), 0u64)
+    paint_grid(mut cg, cfg_eq)
+    assert ui.canvas.Ctx.len(cg) <= CHART_GRID_MAX_STROKES
+    assert ui.canvas.Ctx.dropped(cg) == 0u64
+    let cfg_fr = ChartConfig.fr(640.0_f32, 290.0_f32)
+    let cgf = ui.canvas.Ctx.new(ui.Rect.new(0.0_f32, 0.0_f32, 640.0_f32, 290.0_f32), 0u64)
+    paint_grid(mut cgf, cfg_fr)
+    assert ui.canvas.Ctx.len(cgf) <= CHART_GRID_MAX_STROKES
+    assert ui.canvas.Ctx.dropped(cgf) == 0u64
+    // 20 markers = 20 stems + 20 rings = 40 strokes
+    let cm = ui.canvas.Ctx.new(ui.Rect.new(0.0_f32, 0.0_f32, 640.0_f32, 120.0_f32), 0u64)
+    paint_markers(mut cm, markers.view_of(), cfg_eq)
+    assert ui.canvas.Ctx.len(cm) == 40u64
+    assert ui.canvas.Ctx.dropped(cm) == 0u64
+    // 240-point series = 239 strokes in one canvas
+    let cs = ui.canvas.Ctx.new(ui.Rect.new(0.0_f32, 0.0_f32, 640.0_f32, 120.0_f32), 0u64)
+    paint_series_chunk(mut cs, series[0u64], cfg_eq, 0u64, 239u64)
+    assert ui.canvas.Ctx.len(cs) == 239u64
+    assert ui.canvas.Ctx.dropped(cs) == 0u64
+
+    let s = TestEqState { series, markers }
+    let w = ui.Scene.open<TestMsg>(4096u64, 760.0_f32, 260.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, eq_test_view)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    assert count_rule(findings.view_of(), .CanvasOverflow) == 0u64
+    assert findings.len() == 0u64
+}
+
+test "pointer move over plot maps log frequency and interpolates dB accurately" {
+    let cfg = ChartConfig.fr(640.0_f32, 290.0_f32)
+    // Exact log-frequency mapping: 20 Hz at x=0, sqrt(20*20000)=632.4555 at x=0.5, 20 kHz at x=1
+    assert std.f64.abs(x_to_freq(0.0_f32, cfg) - 20.0_f64) < 1e-9_f64
+    let mid = x_to_freq(0.5_f32, cfg)
+    assert std.f64.abs(mid - 632.4555320336759_f64) < 0.01_f64
+    assert std.f64.abs(x_to_freq(1.0_f32, cfg) - 20000.0_f64) < 1e-6_f64
+    assert std.f32.abs(freq_to_x(1000.0_f64, cfg) - 0.566323_f32) < 0.001_f32
+    assert std.f32.abs(freq_to_x(mid, cfg) - 0.5_f32) < 1e-5_f32
+
+    // Linear interpolation in log-x space: 2-point line 0..40 dB -> 20 dB at x=0.5
+    let fs: Vec<f64> = [20.0_f64, 20000.0_f64]
+    let vs: Vec<f64> = [0.0_f64, 40.0_f64]
+    let two = ChartSeries.new("two", move fs, move vs, accent_amber())
+    assert std.f64.abs(sample_value(two, 0.5_f32, cfg) - 20.0_f64) < 1e-6_f64
+    assert std.f64.abs(sample_value(two, 0.25_f32, cfg) - 10.0_f64) < 1e-6_f64
+    // 240-point ramp: index 119.5 at x=0.5 -> 1195.0
+    let freqs = make_log_freqs()
+    let ramp: Vec<f64> = []
+    for i in 0u64..240u64 {
+        ramp.push(i.to_f64() * 10.0_f64)
+    }
+    let sr = ChartSeries.new("ramp", move freqs, move ramp, accent_sky())
+    assert std.f64.abs(sample_value(sr, 0.5_f32, cfg) - 1195.0_f64) < 0.01_f64
+    assert std.f64.abs(sample_value(sr, 0.0_f32, cfg) - 0.0_f64) < 1e-9_f64
+    assert std.f64.abs(sample_value(sr, 1.0_f32, cfg) - 2390.0_f64) < 1e-6_f64
+
+    // Pointer events via on_input_masked
+    let s = TestFrState { series: fr_series_test() }
+    let w = ui.Scene.open<TestMsg>(4096u64, 760.0_f32, 420.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, fr_test_view)
+    let plot_id = ui.key("root").child("fr_chart").child("content").child("body").child("plot")
+    let got = w.rect_of(plot_id)
+    assert got is .Some(_)
+    let pr = match got { .Some(r) => r, .None => ui.Rect.zero() }
+
+    // x = 0 -> 20 Hz
+    w.input_with(mut s, .Move { x: pr.x, y: pr.y + 10.0_f32 }, fr_test_view, fr_test_on)
+    assert s.hover is .Some(_)
+    let hx0 = match s.hover { .Some(v) => v, .None => -1.0_f32 }
+    assert std.f32.abs(hx0) < 0.002_f32
+    assert std.f64.abs(x_to_freq(hx0, cfg) - 20.0_f64) < 0.2_f64
+
+    // x = plot_w / 2 -> ~632 Hz
+    w.input_with(mut s, .Move { x: pr.x + pr.w * 0.5_f32, y: pr.y + 20.0_f32 }, fr_test_view, fr_test_on)
+    let hx1 = match s.hover { .Some(v) => v, .None => -1.0_f32 }
+    assert std.f32.abs(hx1 - 0.5_f32) < 0.005_f32
+    let f1 = x_to_freq(hx1, cfg)
+    assert f1 > 620.0_f64 && f1 < 645.0_f64
+
+    // x near plot right edge -> ~20 kHz
+    w.input_with(mut s, .Move { x: pr.x + pr.w - 0.01_f32, y: pr.y + 20.0_f32 }, fr_test_view, fr_test_on)
+    let hx2 = match s.hover { .Some(v) => v, .None => -1.0_f32 }
+    assert hx2 > 0.9999_f32
+    assert x_to_freq(hx2, cfg) > 19990.0_f64
+
+    // Moving off the plot fires Leave -> hover cleared
+    w.input_with(mut s, .Move { x: pr.x - 30.0_f32, y: pr.y + 20.0_f32 }, fr_test_view, fr_test_on)
+    assert s.hover is .None
+}
+
+test "hover tooltip renders, flips left near right edge and never clips" {
+    assert std.f32.abs(tooltip_left(100.0_f32, 640.0_f32, 172.0_f32) - 110.0_f32) < 0.001_f32
+    assert std.f32.abs(tooltip_left(320.0_f32, 640.0_f32, 172.0_f32) - 330.0_f32) < 0.001_f32
+    assert std.f32.abs(tooltip_left(620.0_f32, 640.0_f32, 172.0_f32) - 438.0_f32) < 0.001_f32
+
+    let s = TestFrState { series: fr_series_test(), hover: .Some(0.96_f32) }
+    let w = ui.Scene.open<TestMsg>(4096u64, 760.0_f32, 420.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, fr_test_view)
+    let plot_id = ui.key("root").child("fr_chart").child("content").child("body").child("plot")
+    let tip_id = ui.key("root").child("fr_chart").child("tooltip_pos").child("tooltip")
+    let got_plot = w.rect_of(plot_id)
+    let got_tip = w.rect_of(tip_id)
+    assert got_plot is .Some(_)
+    assert got_tip is .Some(_)
+    let pr = match got_plot { .Some(r) => r, .None => ui.Rect.zero() }
+    let tr = match got_tip { .Some(r) => r, .None => ui.Rect.zero() }
+    // Tooltip stays inside the plot's horizontal bounds and left of the pointer (flipped)
+    assert tr.x >= pr.x - 0.5_f32
+    assert tr.x + tr.w <= pr.x + pr.w + 0.5_f32
+    assert tr.x + tr.w * 0.5_f32 < pr.x + pr.w * 0.96_f32
+    // Hover canvas exists when hover is active
+    let hover_c = ui.key("root").child("fr_chart").child("content").child("body").child("plot").child("hover")
+    assert w.rect_of(hover_c) is .Some(_)
+}
+
+test "long series (>255 segments) splits canvases and auto range stays clean" {
+    let freqs: Vec<f64> = []
+    let vals: Vec<f64> = []
+    for i in 0u64..1000u64 {
+        let t = i.to_f64() / 999.0_f64
+        freqs.push(20.0_f64 * std.f64.exp(std.f64.ln(1000.0_f64) * t))
+        vals.push(70.0_f64 + 12.0_f64 * std.f64.sin(t * 25.0_f64))
+    }
+    assert series_canvas_count(0u64) == 0u64
+    assert series_canvas_count(240u64) == 1u64
+    assert series_canvas_count(242u64) == 2u64
+    assert series_canvas_count(1000u64) == 5u64
+    let series: Vec<ChartSeries> = []
+    series.push(ChartSeries.new("Big", move freqs, move vals, accent_mint()))
+    let (lo, hi) = auto_y_bounds(series.view_of(), 5.0_f64)
+    assert lo <= 58.0_f64 && hi >= 82.0_f64
+    assert lo > 0.0_f64 && hi > lo
+    assert std.f64.abs(lo - std.f64.floor(lo / 5.0_f64) * 5.0_f64) < 1e-9_f64
+    assert std.f64.abs(hi - std.f64.floor(hi / 5.0_f64) * 5.0_f64) < 1e-9_f64
+    let s = TestFrState { series, auto_range: true }
+    let w = ui.Scene.open<TestMsg>(4096u64, 760.0_f32, 420.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, fr_test_view)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    assert count_rule(findings.view_of(), .CanvasOverflow) == 0u64
+    assert findings.len() == 0u64
+}
+
+test "all five chart builders render cleanly together" {
+    let s = TestAllState {
+        live: fr_series_test_2(),
+        fr: fr_series_test(),
+        eq: eq_series_test(),
+        hist_fr: fr_series_test(),
+        hist_eq: eq_series_test(),
+        markers: eq_markers_test(),
+    }
+    let w = ui.Scene.open<TestMsg>(8192u64, 760.0_f32, 1440.0_f32)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, all_test_view)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    assert count_rule(findings.view_of(), .CanvasOverflow) == 0u64
+    assert findings.len() == 0u64
+    // Verify all five chart roots were laid out
+    assert w.rect_of(ui.key("root").child("live_chart")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("fr_chart")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("eq_chart")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("hist_fr_chart")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("hist_eq_chart")) is .Some(_)
+}
+
+fn fr_series_test_2() -> Vec<ChartSeries> {
+    let freqs = make_log_freqs()
+    let measured: Vec<f64> = []
+    let target: Vec<f64> = []
+    for f in freqs {
+        let lf = std.f64.ln(f)
+        measured.push(std.f64.clamp(74.0_f64 + 8.0_f64 * std.f64.sin(lf * 2.1_f64 + 0.3_f64), 54.0_f64, 93.0_f64))
+        target.push(std.f64.clamp(77.0_f64 - 1.4_f64 * std.f64.log10(f / 1000.0_f64), 54.0_f64, 93.0_f64))
+    }
+    let out: Vec<ChartSeries> = []
+    out.push(ChartSeries.new("Gemessen", freqs.clone(), move measured, accent_amber()))
+    out.push(ChartSeries.new("Ziel", move freqs, move target, accent_sky()))
+    move out
+}

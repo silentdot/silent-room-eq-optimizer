@@ -1,0 +1,2722 @@
+/// Pure UI state machine for Silent Room EQ — faithful Blood port of `src/ui.rs` (Rust).
+///
+/// Blood adaptation (Elm-style `ui.app.Runner`):
+/// - All linear audio resources (channels, stop flags, worker tasks, device handles) live in
+///   `main.blood`. `AppState` only holds plain value state, flags, hover and dropdown state.
+/// - `update(mut s, move msg)` mutates state and returns a `Vec<AudioAction>` that the runner
+///   loop executes on the audio engine. The engine feeds results back via
+///   `Msg.AudioEvent(AudioEvent)`.
+/// - Every enum, struct field, default, string, arithmetic and state transition of `src/ui.rs`
+///   is mirrored 1:1 (with Rust `usize` -> `u64`, `SelectState` -> `open_dropdown: Option<DropdownId>`,
+///   mpsc/thread handles -> `AudioAction`s, and the waker -> runner-owned).
+namespace sreq.ui_state
+
+// ---------------------------------------------------------------------------
+// Enums & constants (mirrors src/ui.rs §8.1 + Blood UI adaptations)
+// ---------------------------------------------------------------------------
+
+/// Rust `WizardStep` — the four wizard screens. Default: `Prepare`.
+@derive(Copy, Eq)
+pub enum Screen {
+    Prepare
+    Measuring
+    Review
+    History
+}
+
+/// Rust `ScanZone` — measurement zone selector. Default: `Combined`.
+@derive(Copy, Eq)
+pub enum MeasurementZone {
+    ListeningPosition
+    RoomScan
+    Combined
+}
+
+pub const MeasurementZone.ALL: [MeasurementZone; 3] = [
+    MeasurementZone.ListeningPosition,
+    MeasurementZone.RoomScan,
+    MeasurementZone.Combined,
+]
+
+/// Rust `ActiveEqSource` — which stored measurement feeds the EQ. Default: `Combined`.
+@derive(Copy, Eq)
+pub enum ActiveEqSource {
+    ListeningPosition
+    RoomScan
+    Combined
+}
+
+/// Rust `FreqRangePreset` — exact Hz caps from `src/ui.rs`.
+@derive(Copy, Eq)
+pub enum FreqRangePreset {
+    BassSchroeder
+    FullRange
+}
+
+pub fn FreqRangePreset.max_hz(p: FreqRangePreset) -> f64 {
+    match p {
+        .BassSchroeder => 500.0,
+        .FullRange => 18_000.0,
+    }
+}
+
+/// Rust `MeasurePhase` — live measurement worker phase.
+pub enum MeasurementPhase {
+    Idle
+    Running {
+        fraction: f32
+        rms_dbfs: f32
+        stage: str
+    }
+    TruePlayRunning {
+        elapsed_sec: f32
+        max_sec: f32
+        frames_captured: u64
+        stability_pct: f32
+        rms_dbfs: f32
+    }
+}
+
+/// Tone of a user-visible notice banner. Rust only used Info/Success/Error; Warning is
+/// included for view parity with the Blood callout palette.
+@derive(Copy, Eq)
+pub enum NoticeKind {
+    Info
+    Success
+    Warning
+    Error
+}
+
+/// Rust `Notice` — info/success/warning/error banner message.
+pub struct Notice {
+    pub kind: NoticeKind
+    pub message: str
+}
+
+pub fn Notice.new(kind: NoticeKind, message: str) -> Notice {
+    Notice { kind: kind, message: message.clone() }
+}
+
+pub fn Notice.info(msg: str) -> Notice {
+    Notice { kind: NoticeKind.Info, message: msg.clone() }
+}
+
+pub fn Notice.success(msg: str) -> Notice {
+    Notice { kind: NoticeKind.Success, message: msg.clone() }
+}
+
+pub fn Notice.warning(msg: str) -> Notice {
+    Notice { kind: NoticeKind.Warning, message: msg.clone() }
+}
+
+pub fn Notice.error(msg: str) -> Notice {
+    Notice { kind: NoticeKind.Error, message: msg.clone() }
+}
+
+/// Which custom select popup is currently open (only one at a time). Replaces the Rust
+/// `SelectState` fields (`cal_select`, `input_select`, `output_select`).
+@derive(Copy, Eq)
+pub enum DropdownId {
+    Calibration
+    Input
+    Output
+}
+
+/// Rust `OutputChannelMode` (from `src/audio.rs`).
+@derive(Copy, Eq)
+pub enum OutputChannelMode {
+    Stereo
+    Left
+    Right
+}
+
+pub const OutputChannelMode.ALL: [OutputChannelMode; 3] = [
+    OutputChannelMode.Stereo,
+    OutputChannelMode.Left,
+    OutputChannelMode.Right,
+]
+
+pub fn OutputChannelMode.label(m: OutputChannelMode) -> str {
+    match m {
+        .Stereo => "L + R",
+        .Left => "Left",
+        .Right => "Right",
+    }
+}
+
+/// Rust `AudioDeviceList` (from `src/audio.rs`) — plain value snapshot fed by the audio engine.
+pub struct AudioDeviceList {
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+    pub recommended_input: Option<str>
+    pub recommended_output: Option<str>
+}
+
+pub fn AudioDeviceList.empty() -> AudioDeviceList {
+    AudioDeviceList {
+        inputs: Vec.new()
+        outputs: Vec.new()
+        recommended_input: .None
+        recommended_output: .None
+    }
+}
+
+pub fn AudioDeviceList.is_empty(l: AudioDeviceList) -> bool {
+    l.inputs.len() == 0u64 && l.outputs.len() == 0u64
+}
+
+/// CLI / demo scene selectors (`--demo`, `--scene=step1/step2/step3/demo` plus the original
+/// Rune scene names).
+@derive(Copy, Eq)
+pub enum DemoScene {
+    Step1
+    Step2
+    Step3
+    Demo
+    Prepare
+    LevelCheck
+    Measuring
+    DemoSettings
+    History
+    IsoSpl
+}
+
+pub fn DemoScene.from_cli_name(name: str) -> Option<DemoScene> {
+    if name == "step1" || name == "prepare" {
+        .Some(DemoScene.Step1)
+    } else if name == "step2" || name == "measuring" {
+        .Some(DemoScene.Step2)
+    } else if name == "step3" {
+        .Some(DemoScene.Step3)
+    } else if name == "demo" {
+        .Some(DemoScene.Demo)
+    } else if name == "level_check" {
+        .Some(DemoScene.LevelCheck)
+    } else if name == "demo_settings" {
+        .Some(DemoScene.DemoSettings)
+    } else if name == "history" {
+        .Some(DemoScene.History)
+    } else if name == "iso_spl" {
+        .Some(DemoScene.IsoSpl)
+    } else {
+        .None
+    }
+}
+
+/// Events produced by the audio engine and dispatched back into `update` as
+/// `Msg.AudioEvent(...)` (replaces the Rust mpsc receivers and `poll_measurement`).
+pub enum AudioEvent {
+    HardwareDiscovered {
+        devices: AudioDeviceList
+        calibrations: Vec<sreq.calibration.CalibrationFile>
+    }
+    DevicesRefreshed {
+        devices: AudioDeviceList
+    }
+    SweepProgress {
+        fraction: f32
+        rms_dbfs: f32
+        stage: str
+    }
+    SweepCompleted(sreq.dsp.MeasurementResult)
+    SweepFailed(str)
+    TruePlayFrame {
+        elapsed_sec: f32
+        max_sec: f32
+        frames_captured: u64
+        stability_pct: f32
+        rms_dbfs: f32
+        live_response: sreq.dsp.FrequencyResponse
+    }
+    TruePlayCompleted {
+        result: sreq.dsp.MeasurementResult
+        frames_captured: u64
+    }
+    TruePlayFailed(str)
+    LevelCheckLevel {
+        reading: sreq.dsp.LiveSplReading
+        elapsed_sec: f32
+        max_sec: f32
+    }
+    LevelCheckFinished
+    LevelCheckFailed(str)
+    LiveMeterReading(sreq.dsp.LiveSplReading)
+    LiveMeterFailed(str)
+    ImportPathPicked(str)
+    ExportPathPicked(str)
+}
+
+/// Side effects the runner loop executes on the audio engine (linear handles stay in `main`).
+pub enum AudioAction {
+    /// Enumerate audio devices (`AudioDeviceList`) and discover UMIK-1 calibration files,
+    /// then dispatch `Msg.AudioEvent(AudioEvent.HardwareDiscovered { .. })`.
+    DiscoverHardware
+    StartLiveMeter {
+        input_device: Option<str>
+        calibration: Option<sreq.calibration.CalibrationFile>
+    }
+    StopLiveMeter
+    ResetSplIntegrator
+    StartLevelCheck {
+        input_device: Option<str>
+        output_device: Option<str>
+        max_duration_sec: f64
+        level_dbfs: f64
+        channel_mode: OutputChannelMode
+        calibration: Option<sreq.calibration.CalibrationFile>
+    }
+    StopLevelCheck
+    StartSweep {
+        input_device: Option<str>
+        output_device: Option<str>
+        duration_sec: f64
+        level_dbfs: f64
+        channel_mode: OutputChannelMode
+        calibration: Option<sreq.calibration.CalibrationFile>
+        label: str
+    }
+    StartTruePlay {
+        input_device: Option<str>
+        output_device: Option<str>
+        max_duration_sec: f64
+        level_dbfs: f64
+        channel_mode: OutputChannelMode
+        calibration: Option<sreq.calibration.CalibrationFile>
+    }
+    StopTruePlay
+    /// Cancels any in-flight sweep and TruePlay workers (sets their stop/cancel flags).
+    CancelMeasurement
+    /// Re-list audio devices and dispatch `Msg.AudioEvent(AudioEvent.DevicesRefreshed { .. })`.
+    RefreshDevices
+    /// Open native file picker to import a measurement CSV.
+    PickImportMeasurement
+    /// Open native save dialog to export a measurement CSV.
+    PickExportMeasurement {
+        default_name: str
+    }
+}
+
+/// Complete message enum for the Elm-style `update` loop (every UI callback in `src/ui_view.rs`
+/// plus audio events, tick, APO actions and CLI scene loading).
+pub enum Msg {
+    // Lifecycle / engine
+    Tick
+    AudioEvent(AudioEvent)
+
+    // Titlebar & navigation
+    NavMeasure
+    NavReview
+    NavHistory
+    TitlebarActiveEqClick
+    ToggleSettings
+    OpenSettings
+    CloseSettings
+    DismissNotice
+
+    // Prepare screen
+    SelectZone(MeasurementZone)
+    ToggleMasterEq
+    OpenHistory
+    StartSelectedMeasurement
+    ToggleLevelCheck
+    StartQuickSweep
+    RunDemo
+    LoadScene(DemoScene)
+
+    // Measuring screen
+    StartPhase2
+    SkipPhase2
+    FinishTruePlay
+    CancelMeasurement
+
+    // Review screen
+    ReviewAbPick(u64)
+    ToggleAutoGainMatch
+    ReviewTargetPick(u64)
+    EqSourcePick(u64)
+    ReviewFrHover(Option<u64>)
+    ReviewEqHover(Option<u64>)
+    ConfirmPermanent
+    AddRoomScan
+    AddListenScan
+    Remeasure
+    ToggleFilterDetails
+    ToggleFilter(u64)
+    ApplyToApo
+    BypassApo
+    ToggleAb
+    RestorePrevious
+    ExportConfig
+    ExportMeasurement
+    ExportMeasurementToPath(str)
+    ImportMeasurement
+    ImportMeasurementFromPath(str)
+
+    // History screen
+    HistoryAbPick(u64)
+    RefreshHistory
+    SelectHistoryEntry(str)
+    HistoryTargetPick(u64)
+    ApplySelectedHistory
+    DeleteHistoryEntry(str)
+    ToggleHistoryFilters
+    HistoryFrHover(Option<u64>)
+    HistoryEqHover(Option<u64>)
+
+    // SPL dock
+    ToggleSplIsoPanel
+    ResetSplIntegrator
+
+    // Settings drawer
+    ToggleDropdown(DropdownId)
+    CloseDropdown
+    ChooseCalibration(u64)
+    ChooseInput(str)
+    ChooseOutput(str)
+    ChannelPick(u64)
+    DurationPick(u64)
+    LevelPick(u64)
+    RangePick(u64)
+    SetMaxBands(u64)
+    SetMaxBoost(f64)
+    SmoothingPick(u64)
+    ResetAll
+    RefreshDevices
+}
+
+// ---------------------------------------------------------------------------
+// Constants (src/ui.rs)
+// ---------------------------------------------------------------------------
+
+pub const DURATIONS: [f64; 3] = [3.0, 5.0, 8.0]
+pub const DURATION_LABELS: [str; 3] = ["3s", "5s", "8s"]
+pub const LEVELS: [f64; 3] = [-18.0, -12.0, -6.0]
+pub const LEVEL_LABELS: [str; 3] = ["-18 dB", "-12 dB", "-6 dB"]
+
+// ---------------------------------------------------------------------------
+// AppState (exact fields & defaults from src/ui.rs; handles replaced by flags)
+// ---------------------------------------------------------------------------
+
+pub struct AppState {
+    // Wizard UI state
+    pub step: Screen
+    pub selected_scan_zone: MeasurementZone
+    pub current_scan_zone: MeasurementZone
+    pub pending_room_phase: bool
+    pub show_settings: bool
+    pub show_filter_details: bool
+    pub confirmed_permanent: bool
+
+    // Hardware & calibration
+    pub devices: AudioDeviceList
+    pub selected_input: Option<str>
+    pub selected_output: Option<str>
+    pub open_dropdown: Option<DropdownId>
+    pub calibrations: Vec<sreq.calibration.CalibrationFile>
+    pub selected_cal_idx: Option<u64>
+
+    // Sweep settings
+    pub channel_mode: OutputChannelMode
+    pub duration_idx: u64
+    pub level_idx: u64
+
+    // Live measurement worker state (flags/values only; linear handles live in main)
+    pub measure_phase: MeasurementPhase
+    pub init_pending: bool
+    pub level_check_running: bool
+    pub level_check_has_result: bool
+    pub level_check_rms: f32
+    pub level_check_peak: f32
+    pub level_check_reading: Option<sreq.dsp.LiveSplReading>
+    pub level_check_elapsed: f32
+    pub level_check_max: f32
+    pub level_check_restore_apo: bool
+    pub live_meter_active: bool
+    pub show_spl_iso_panel: bool
+    pub live_spl: Option<sreq.dsp.LiveSplReading>
+    pub content_rev: u64
+
+    // Two-zone measurements & EQ optimization
+    pub listening_measurement: Option<sreq.dsp.MeasurementResult>
+    pub room_measurement: Option<sreq.dsp.MeasurementResult>
+    pub active_eq_source: ActiveEqSource
+    pub measurement: Option<sreq.dsp.MeasurementResult>
+    pub smoothing: sreq.dsp.SmoothingMode
+    pub target_curve: sreq.eq.TargetCurve
+    pub freq_preset: FreqRangePreset
+    pub profile: sreq.eq.DeviceProfile
+    pub solution: Option<sreq.eq.EqSolution>
+    pub cached_review_smoothed: Option<sreq.dsp.FrequencyResponse>
+    pub cached_history_smoothed: Option<sreq.dsp.FrequencyResponse>
+
+    // Chart hover state
+    pub fr_hover: Option<u64>
+    pub eq_hover: Option<u64>
+    pub history_fr_hover: Option<u64>
+    pub history_eq_hover: Option<u64>
+
+    // Measurement history state
+    pub current_measurement_id: Option<str>
+    pub history_store: sreq.history.MeasurementHistoryStore
+    pub history_entries: Vec<sreq.history.MeasurementHistoryEntry>
+    pub selected_history_id: Option<str>
+    pub active_history_id: Option<str>
+    pub active_history_target: sreq.eq.TargetCurve
+    pub history_target_curve: sreq.eq.TargetCurve
+    pub history_solution: Option<sreq.eq.EqSolution>
+    pub show_history_filters: bool
+
+    // EQ backend state (Equalizer APO on Windows, SoundSource on macOS)
+    pub auto_gain_match: bool
+    pub apo: sreq.apo.EqManager
+    pub apo_status: sreq.apo.ApoStatus
+    pub notice: Option<Notice>
+}
+
+// ---------------------------------------------------------------------------
+// Small private helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt1(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 1u8)
+    out
+}
+
+priv fn opt_str_eq(o: Option<str>, needle: str) -> bool {
+    match o {
+        .Some(v) => v == needle,
+        .None => false,
+    }
+}
+
+priv fn find_entry_by_id(
+    entries: Vec<sreq.history.MeasurementHistoryEntry>,
+    id: str,
+) -> Option<sreq.history.MeasurementHistoryEntry> {
+    for e in entries {
+        if e.id == id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_entry_by_created(
+    entries: Vec<sreq.history.MeasurementHistoryEntry>,
+    created_unix: u64,
+) -> Option<sreq.history.MeasurementHistoryEntry> {
+    for e in entries {
+        if e.created_unix == created_unix {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn level_at(idx: u64) -> f64 {
+    if idx < 3u64 {
+        LEVELS[idx]
+    } else {
+        LEVELS[1u64]
+    }
+}
+
+pub fn duration_at(idx: u64) -> f64 {
+    if idx < 3u64 {
+        DURATIONS[idx]
+    } else {
+        DURATIONS[1u64]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction & defaults
+// ---------------------------------------------------------------------------
+
+pub fn AppState.new() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let store = sreq.history.MeasurementHistoryStore.default()
+    let eq = sreq.apo.EqManager.default()
+    AppState.from_parts(move store, move eq)
+}
+
+pub fn AppState.new_with_recordings_dir(dir: str) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let store = sreq.history.MeasurementHistoryStore.new(dir)
+    let eq = sreq.apo.EqManager.default()
+    AppState.from_parts(move store, move eq)
+}
+
+pub fn AppState.new_with_backend(dir: str, move eq: sreq.apo.EqManager) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let store = sreq.history.MeasurementHistoryStore.new(dir)
+    AppState.from_parts(move store, move eq)
+}
+
+priv fn AppState.from_parts(
+    move store: sreq.history.MeasurementHistoryStore,
+    move eq: sreq.apo.EqManager,
+) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let apo_status = eq.status()
+    let state = AppState {
+        step: Screen.Prepare,
+        selected_scan_zone: MeasurementZone.Combined,
+        current_scan_zone: MeasurementZone.ListeningPosition,
+        pending_room_phase: false,
+        show_settings: false,
+        show_filter_details: false,
+        confirmed_permanent: false,
+        devices: AudioDeviceList.empty(),
+        selected_input: .None,
+        selected_output: .None,
+        open_dropdown: .None,
+        calibrations: Vec.new(),
+        selected_cal_idx: .None,
+        channel_mode: OutputChannelMode.Stereo,
+        duration_idx: 1u64,
+        level_idx: 1u64,
+        measure_phase: MeasurementPhase.Idle,
+        init_pending: false,
+        level_check_running: false,
+        level_check_has_result: false,
+        level_check_rms: -60.0,
+        level_check_peak: -60.0,
+        level_check_reading: .None,
+        level_check_elapsed: 0.0,
+        level_check_max: 60.0,
+        level_check_restore_apo: false,
+        live_meter_active: false,
+        show_spl_iso_panel: false,
+        live_spl: .None,
+        content_rev: 0u64,
+        listening_measurement: .None,
+        room_measurement: .None,
+        active_eq_source: ActiveEqSource.Combined,
+        measurement: .None,
+        smoothing: sreq.dsp.SmoothingMode.Var,
+        target_curve: sreq.eq.TargetCurve.HarmanRoom,
+        freq_preset: FreqRangePreset.FullRange,
+        profile: sreq.eq.DeviceProfile.platform_default(),
+        solution: .None,
+        cached_review_smoothed: .None,
+        cached_history_smoothed: .None,
+        fr_hover: .None,
+        eq_hover: .None,
+        history_fr_hover: .None,
+        history_eq_hover: .None,
+        current_measurement_id: .None,
+        history_store: store,
+        history_entries: Vec.new(),
+        selected_history_id: .None,
+        active_history_id: .None,
+        active_history_target: sreq.eq.TargetCurve.HarmanRoom,
+        history_target_curve: sreq.eq.TargetCurve.HarmanRoom,
+        history_solution: .None,
+        show_history_filters: false,
+        auto_gain_match: true,
+        apo: eq,
+        apo_status: apo_status,
+        notice: .None,
+    }
+    state.sync_history_with_apo()
+    state
+}
+
+// ---------------------------------------------------------------------------
+// Basic state helpers
+// ---------------------------------------------------------------------------
+
+pub fn AppState.bump_content_rev(mut s: AppState) {
+    s.content_rev = std.u64.wrapping_add(s.content_rev, 1u64)
+}
+
+pub fn AppState.review_smoothed_cached(s: AppState) -> Option<sreq.dsp.FrequencyResponse> {
+    s.cached_review_smoothed.clone()
+}
+
+pub fn AppState.history_smoothed_cached(s: AppState) -> Option<sreq.dsp.FrequencyResponse> {
+    s.cached_history_smoothed.clone()
+}
+
+pub fn AppState.refresh_review_smoothed_cache(mut s: AppState) {
+    let cached: Option<sreq.dsp.FrequencyResponse> = .None
+    match s.measurement.clone() {
+        .Some(m) => {
+            cached = .Some(m.raw_response.smoothed(s.smoothing))
+        }
+        .None => {}
+    }
+    s.cached_review_smoothed = cached
+}
+
+pub fn AppState.refresh_history_smoothed_cache(mut s: AppState) {
+    let cached: Option<sreq.dsp.FrequencyResponse> = .None
+    let entry_opt = s.selected_history_entry()
+    match entry_opt {
+        .Some(e) => {
+            cached = .Some(e.smoothed(s.smoothing))
+        }
+        .None => {}
+    }
+    s.cached_history_smoothed = cached
+}
+
+pub fn AppState.is_measuring(s: AppState) -> bool {
+    if s.measure_phase is .Running { .. } {
+        true
+    } else if s.measure_phase is .TruePlayRunning { .. } {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn AppState.apo_ready(s: AppState) -> bool {
+    s.apo_status.installed && s.apo_status.writable
+}
+
+pub fn AppState.current_source_label(s: AppState) -> str {
+    match s.active_eq_source {
+        .ListeningPosition => "Hörposition".clone(),
+        .RoomScan => "Raum-EQ".clone(),
+        .Combined => "Kombi-Messung".clone(),
+    }
+}
+
+pub fn AppState.active_calibration(s: AppState) -> Option<sreq.calibration.CalibrationFile> {
+    match s.selected_cal_idx {
+        .Some(i) => {
+            if i < s.calibrations.len() {
+                .Some(s.calibrations[i].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn AppState.smoothed_response(s: AppState) -> Option<sreq.dsp.FrequencyResponse> {
+    match s.measurement.clone() {
+        .Some(m) => .Some(m.raw_response.smoothed(s.smoothing)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup / hardware discovery
+// ---------------------------------------------------------------------------
+
+pub fn AppState.needs_hardware_discovery(s: AppState) -> bool {
+    s.devices.inputs.len() == 0u64 && s.devices.outputs.len() == 0u64
+}
+
+/// Rust `ensure_devices_loaded_sync` (used by scenes): applies the already-discovered
+/// hardware snapshot only when neither inputs nor outputs are loaded yet.
+pub fn AppState.ensure_devices_loaded_sync(
+    mut s: AppState,
+    move devices: AudioDeviceList,
+    move calibrations: Vec<sreq.calibration.CalibrationFile>,
+) {
+    if s.devices.inputs.len() > 0u64 || s.devices.outputs.len() > 0u64 {
+        return
+    }
+    s.apply_discovered_hardware(move devices, move calibrations)
+}
+
+pub fn AppState.apply_discovered_hardware(
+    mut s: AppState,
+    move devices: AudioDeviceList,
+    move calibrations: Vec<sreq.calibration.CalibrationFile>,
+) {
+    s.devices = devices
+    if s.selected_input.is_none() {
+        s.selected_input = s.devices.recommended_input.clone()
+    }
+    if s.selected_output.is_none() {
+        s.selected_output = s.devices.recommended_output.clone()
+    }
+    s.calibrations = calibrations
+    if s.selected_cal_idx.is_none() && s.calibrations.len() > 0u64 {
+        s.selected_cal_idx = .Some(0u64)
+    }
+    s.bump_content_rev()
+}
+
+/// Rust `start_background_init`: when hardware is already pending/loaded it starts the live
+/// meter, otherwise requests `AudioAction.DiscoverHardware`.
+pub fn AppState.start_background_init(mut s: AppState) -> Vec<AudioAction> {
+    if s.init_pending || s.devices.inputs.len() > 0u64 {
+        return s.start_live_meter()
+    }
+    s.init_pending = true
+    let actions: Vec<AudioAction> = Vec.new()
+    actions.push(AudioAction.DiscoverHardware)
+    actions
+}
+
+pub fn AppState.apply_refreshed_devices(mut s: AppState, move devices: AudioDeviceList) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.devices = devices
+    if s.selected_input.is_none() {
+        s.selected_input = s.devices.recommended_input.clone()
+    }
+    if s.selected_output.is_none() {
+        s.selected_output = s.devices.recommended_output.clone()
+    }
+    let st = s.apo.status()
+    s.apo_status = st
+    let n_in = s.devices.inputs.len()
+    let n_out = s.devices.outputs.len()
+    s.notice = .Some(Notice.info("Aktualisiert: ${n_in} Eingänge, ${n_out} Ausgänge erkannt."))
+    s.bump_content_rev()
+}
+
+// ---------------------------------------------------------------------------
+// History / backend sync
+// ---------------------------------------------------------------------------
+
+pub fn AppState.sync_history_with_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let st = s.apo.status()
+    s.apo_status = st
+    let entries = s.history_store.load_all()
+    s.history_entries = entries
+
+    let matched_id: Option<str> = .None
+    let active_target: sreq.eq.TargetCurve = s.active_history_target
+
+    if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
+        let active_opt = s.apo_status.active_rune_eq.clone()
+        match active_opt {
+            .Some(active) => {
+                match active.target_curve {
+                    .Some(tc) => { active_target = tc }
+                    .None => {}
+                }
+                match active.history_id.clone() {
+                    .Some(hid) => {
+                        let found = find_entry_by_id(s.history_entries, hid)
+                        match found {
+                            .Some(entry) => { matched_id = .Some(entry.id.clone()) }
+                            .None => {
+                                if hid.starts_with("room_eq_") && hid.len >= 8u64 {
+                                    let rest: str = hid[8u64..hid.len].clone()
+                                    let parts: Vec<str> = std.text.split(rest, "_")
+                                    let ts_opt: Option<u64> = .None
+                                    if parts.len() > 0u64 {
+                                        ts_opt = try { .Some(std.num.parse_u64(parts[0])?) } catch { _ => .None }
+                                    }
+                                    match ts_opt {
+                                        .Some(ts) => {
+                                            let found2 = find_entry_by_created(s.history_entries, ts)
+                                            match found2 {
+                                                .Some(entry2) => { matched_id = .Some(entry2.id.clone()) }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    s.active_history_id = matched_id
+    s.active_history_target = active_target
+
+    let still_exists = false
+    match s.selected_history_id.clone() {
+        .Some(sid) => {
+            still_exists = find_entry_by_id(s.history_entries, sid).is_some()
+        }
+        .None => {}
+    }
+    if !still_exists {
+        let next_sel: Option<str> = s.active_history_id.clone()
+        match next_sel {
+            .Some(_) => {}
+            .None => {
+                if s.history_entries.len() > 0u64 {
+                    next_sel = .Some(s.history_entries[0u64].id.clone())
+                }
+            }
+        }
+        s.selected_history_id = next_sel
+        s.history_target_curve = s.active_history_target
+    }
+    s.recompute_history_solution()
+    s.bump_content_rev()
+}
+
+pub fn AppState.recompute_history_solution(mut s: AppState) {
+    s.profile.max_freq_hz = s.freq_preset.max_hz()
+    let entry_opt = s.selected_history_entry()
+    let hist_sol: Option<sreq.eq.EqSolution> = .None
+    match entry_opt {
+        .Some(entry) => {
+            hist_sol = .Some(entry.compute_solution(s.history_target_curve, s.smoothing, s.profile))
+        }
+        .None => {}
+    }
+    s.history_solution = hist_sol
+    s.refresh_history_smoothed_cache()
+    s.bump_content_rev()
+}
+
+pub fn AppState.active_history_entry(s: AppState) -> Option<sreq.history.MeasurementHistoryEntry> {
+    match s.active_history_id.clone() {
+        .Some(id) => find_entry_by_id(s.history_entries, id),
+        .None => .None,
+    }
+}
+
+pub fn AppState.selected_history_entry(s: AppState) -> Option<sreq.history.MeasurementHistoryEntry> {
+    match s.selected_history_id.clone() {
+        .Some(id) => find_entry_by_id(s.history_entries, id),
+        .None => .None,
+    }
+}
+
+pub fn AppState.active_eq_summary_label(s: AppState) -> str {
+    match s.apo_status.mode {
+        .RuneEq => {
+            let entry_opt = s.active_history_entry()
+            match entry_opt {
+                .Some(entry) => {
+                    entry.eq_display_name(s.active_history_target)
+                }
+                .None => {
+                    match s.apo_status.active_rune_eq.clone() {
+                        .Some(info) => info.name.clone(),
+                        .None => "Silent Room EQ".clone(),
+                    }
+                }
+            }
+        }
+        .Bypass => "Bypass (EQ Aus)".clone(),
+        .PeaceEq | .Custom | .NotInstalled => s.apo_status.mode_label(),
+    }
+}
+
+pub fn AppState.open_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.sync_history_with_apo()
+    match s.active_history_id.clone() {
+        .Some(aid) => {
+            s.selected_history_id = .Some(aid)
+            s.history_target_curve = s.active_history_target
+            s.recompute_history_solution()
+        }
+        .None => {}
+    }
+    s.step = Screen.History
+    s.bump_content_rev()
+}
+
+pub fn AppState.select_and_try_measurement(mut s: AppState, id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.selected_history_id = .Some(id.clone())
+    if opt_str_eq(s.active_history_id.clone(), id) {
+        s.history_target_curve = s.active_history_target
+    }
+    s.recompute_history_solution()
+    s.apply_selected_history_to_apo()
+}
+
+pub fn AppState.set_history_target_curve(mut s: AppState, tc: sreq.eq.TargetCurve) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.history_target_curve = tc
+    s.recompute_history_solution()
+    s.apply_selected_history_to_apo()
+}
+
+pub fn AppState.apply_selected_history_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let entry_opt = s.selected_history_entry()
+    let entry = match entry_opt {
+        .Some(e) => e,
+        .None => return,
+    }
+    if s.history_solution.is_none() {
+        s.recompute_history_solution()
+    }
+    let sol_opt = s.history_solution.clone()
+    let sol = match sol_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let target = s.history_target_curve
+    let display_name = entry.eq_display_name(target)
+
+    if !s.apo_status.installed || !s.apo_status.writable {
+        let backend = s.apo.backend_name()
+        s.notice = .Some(Notice.info("Vorschau geladen: ${display_name} (${backend} nicht schreibbar)"))
+        s.bump_content_rev()
+        return
+    }
+    let res: Result<str, str> = s.apo.apply_rune_eq_with_meta(
+        sol,
+        s.profile.name,
+        target.label(),
+        .Some(entry.id.clone()),
+        .Some(display_name),
+        .Some(entry.name.clone()),
+    )
+    match res {
+        .Ok(msg) => {
+            s.sync_history_with_apo()
+            s.notice = .Some(Notice.success(msg))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.bypass_from_history(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let preamp: Option<f64> = .None
+    if s.auto_gain_match {
+        match s.history_solution.clone() {
+            .Some(sol) => { preamp = .Some(sol.auto_gain.matched_bypass_preamp_db) }
+            .None => { preamp = s.matched_bypass_preamp() }
+        }
+    }
+    let res: Result<str, str> = s.apo.set_bypass(preamp)
+    match res {
+        .Ok(msg) => {
+            s.sync_history_with_apo()
+            s.notice = .Some(Notice.info(msg))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.delete_history_entry(mut s: AppState, id: str) needs { std.sys.Fs } {
+    let entry_opt = find_entry_by_id(s.history_entries, id)
+    let entry = match entry_opt {
+        .Some(e) => e,
+        .None => return,
+    }
+    let was_active = opt_str_eq(s.active_history_id.clone(), id)
+    let res: Result<(), str> = s.history_store.delete_entry(entry)
+    match res {
+        .Ok(_) => {
+            if opt_str_eq(s.selected_history_id.clone(), id) {
+                s.selected_history_id = .None
+            }
+            let entries = s.history_store.load_all()
+            s.history_entries = entries
+            if was_active {
+                s.active_history_id = .None
+            }
+            if s.selected_history_id.is_none() {
+                let next_sel: Option<str> = s.active_history_id.clone()
+                match next_sel {
+                    .Some(_) => {}
+                    .None => {
+                        if s.history_entries.len() > 0u64 {
+                            next_sel = .Some(s.history_entries[0u64].id.clone())
+                        }
+                    }
+                }
+                s.selected_history_id = next_sel
+            }
+            s.recompute_history_solution()
+            let name = entry.name.clone()
+            s.notice = .Some(Notice.info("Messung aus Verlauf gelöscht: ${name}"))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+// ---------------------------------------------------------------------------
+// Live meter / level check / measurement control
+// ---------------------------------------------------------------------------
+
+pub fn AppState.reset_spl_integrator(mut s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if s.live_meter_active {
+        actions.push(AudioAction.ResetSplIntegrator)
+    }
+    actions
+}
+
+pub fn AppState.restart_live_meter_if_idle(mut s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if (s.measure_phase is .Idle) && !s.level_check_running {
+        let stop_a = s.stop_live_meter()
+        for a in move stop_a { actions.push(a) }
+        let start_a = s.start_live_meter()
+        for a in move start_a { actions.push(a) }
+    }
+    actions
+}
+
+pub fn AppState.start_live_meter(mut s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if s.live_meter_active || !(s.measure_phase is .Idle) || s.level_check_running {
+        return actions
+    }
+    let cal = s.active_calibration()
+    s.live_meter_active = true
+    actions.push(AudioAction.StartLiveMeter {
+        input_device: s.selected_input.clone(),
+        calibration: cal,
+    })
+    actions
+}
+
+pub fn AppState.stop_live_meter(mut s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if s.live_meter_active {
+        s.live_meter_active = false
+        actions.push(AudioAction.StopLiveMeter)
+    }
+    actions
+}
+
+pub fn AppState.toggle_live_meter(mut s: AppState) -> Vec<AudioAction> {
+    if s.live_meter_active {
+        s.stop_live_meter()
+    } else {
+        s.start_live_meter()
+    }
+}
+
+pub fn AppState.ensure_flat_for_measurement(mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if s.apo_status.installed && s.apo_status.writable && s.apo_status.mode != sreq.apo.ApoMode.Bypass {
+        let res = s.apo.set_measurement_flat()
+        match res {
+            .Ok(msg) => {
+                let st = s.apo.status()
+                s.apo_status = st
+                return .Some(msg)
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+pub fn AppState.start_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    let stop_m = s.stop_live_meter()
+    for a in move stop_m { actions.push(a) }
+    if s.level_check_running || !(s.measure_phase is .Idle) {
+        return actions
+    }
+    s.level_check_restore_apo = s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+    let flat_notice = s.ensure_flat_for_measurement()
+    let max_sec = 60.0_f64
+    let level_dbfs = level_at(s.level_idx)
+    let cal = s.active_calibration()
+    s.level_check_running = true
+    s.level_check_has_result = true
+    s.level_check_rms = -60.0
+    s.level_check_peak = -60.0
+    s.level_check_reading = .None
+    s.level_check_elapsed = 0.0
+    s.level_check_max = max_sec.to_f32()
+    match flat_notice {
+        .Some(msg) => { s.notice = .Some(Notice.info(msg)) }
+        .None => {}
+    }
+    s.bump_content_rev()
+    actions.push(AudioAction.StartLevelCheck {
+        input_device: s.selected_input.clone(),
+        output_device: s.selected_output.clone(),
+        max_duration_sec: max_sec,
+        level_dbfs: level_dbfs,
+        channel_mode: s.channel_mode,
+        calibration: cal,
+    })
+    actions
+}
+
+pub fn AppState.stop_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.stop_level_check_internal(true, true)
+}
+
+pub fn AppState.stop_level_check_internal(
+    mut s: AppState,
+    restore_apo: bool,
+    restart_live_meter: bool,
+) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    if s.level_check_running {
+        actions.push(AudioAction.StopLevelCheck)
+    }
+    s.level_check_running = false
+    s.level_check_has_result = false
+    if restore_apo && s.level_check_restore_apo {
+        s.level_check_restore_apo = false
+        match s.apo.reactivate_rune_eq() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        s.sync_history_with_apo()
+    }
+    s.bump_content_rev()
+    if restart_live_meter {
+        let more = s.start_live_meter()
+        for a in move more { actions.push(a) }
+    }
+    actions
+}
+
+pub fn AppState.start_selected_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    let a1 = s.stop_level_check_internal(false, false)
+    for a in move a1 { actions.push(a) }
+    let a2 = s.stop_live_meter()
+    for a in move a2 { actions.push(a) }
+    s.pending_room_phase = false
+    match s.selected_scan_zone {
+        .ListeningPosition => {
+            s.current_scan_zone = MeasurementZone.ListeningPosition
+            let more = s.start_trueplay_scan(15.0)
+            for a in move more { actions.push(a) }
+        }
+        .RoomScan => {
+            s.current_scan_zone = MeasurementZone.RoomScan
+            let more = s.start_trueplay_scan(20.0)
+            for a in move more { actions.push(a) }
+        }
+        .Combined => {
+            s.current_scan_zone = MeasurementZone.ListeningPosition
+            let more = s.start_trueplay_scan(15.0)
+            for a in move more { actions.push(a) }
+        }
+    }
+    actions
+}
+
+pub fn AppState.start_additional_zone(mut s: AppState, zone: MeasurementZone) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    let a1 = s.stop_level_check_internal(false, false)
+    for a in move a1 { actions.push(a) }
+    let a2 = s.stop_live_meter()
+    for a in move a2 { actions.push(a) }
+    s.pending_room_phase = false
+    s.current_scan_zone = zone
+    let max_sec = if zone == MeasurementZone.ListeningPosition { 15.0 } else { 20.0 }
+    let more = s.start_trueplay_scan(max_sec)
+    for a in move more { actions.push(a) }
+    actions
+}
+
+pub fn AppState.start_real_measurement(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    let a1 = s.stop_level_check_internal(false, false)
+    for a in move a1 { actions.push(a) }
+    let a2 = s.stop_live_meter()
+    for a in move a2 { actions.push(a) }
+    if !(s.measure_phase is .Idle) {
+        return actions
+    }
+    s.pending_room_phase = false
+    s.current_scan_zone = MeasurementZone.ListeningPosition
+    let flat_notice = s.ensure_flat_for_measurement()
+    let duration_sec = duration_at(s.duration_idx)
+    let level_dbfs = level_at(s.level_idx)
+    let cal = s.active_calibration()
+    let ch_label = s.channel_mode.label()
+    let label = "Hörposition Sweep (${ch_label})"
+
+    s.step = Screen.Measuring
+    s.measure_phase = MeasurementPhase.Running {
+        fraction: 0.01
+        rms_dbfs: -90.0
+        stage: "Audio-Streams werden geöffnet…".clone()
+    }
+    match flat_notice {
+        .Some(msg) => { s.notice = .Some(Notice.info(msg)) }
+        .None => { s.notice = .None }
+    }
+    s.bump_content_rev()
+    actions.push(AudioAction.StartSweep {
+        input_device: s.selected_input.clone(),
+        output_device: s.selected_output.clone(),
+        duration_sec: duration_sec,
+        level_dbfs: level_dbfs,
+        channel_mode: s.channel_mode,
+        calibration: cal,
+        label: label,
+    })
+    actions
+}
+
+pub fn AppState.cancel_active_measurement(mut s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if !(s.measure_phase is .Idle) {
+        actions.push(AudioAction.CancelMeasurement)
+    }
+    s.measure_phase = MeasurementPhase.Idle
+    s.pending_room_phase = false
+    s.step = Screen.Prepare
+    s.notice = .Some(Notice.info("Messung abgebrochen."))
+    s.bump_content_rev()
+    let more = s.start_live_meter()
+    for a in move more { actions.push(a) }
+    actions
+}
+
+pub fn AppState.start_trueplay_scan(mut s: AppState, max_sec: f64) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    if !(s.measure_phase is .Idle) {
+        return actions
+    }
+    let flat_notice = s.ensure_flat_for_measurement()
+    let level_dbfs = level_at(s.level_idx)
+    let cal = s.active_calibration()
+    let zone_guide: str = "Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf."
+    match s.current_scan_zone {
+        .ListeningPosition => {}
+        .RoomScan | .Combined => {
+            zone_guide = "Bewege das Mikrofon langsam durch den gesamten Sitzbereich."
+        }
+    }
+
+    s.step = Screen.Measuring
+    s.measure_phase = MeasurementPhase.TruePlayRunning {
+        elapsed_sec: 0.0
+        max_sec: max_sec.to_f32()
+        frames_captured: 0u64
+        stability_pct: 0.0
+        rms_dbfs: -90.0
+    }
+    let composed = ""
+    match flat_notice {
+        .Some(msg) => {
+            composed.push(msg)
+            composed.push(" ")
+            composed.push(zone_guide)
+        }
+        .None => { composed.push(zone_guide) }
+    }
+    s.notice = .Some(Notice.info(composed))
+    s.bump_content_rev()
+    actions.push(AudioAction.StartTruePlay {
+        input_device: s.selected_input.clone(),
+        output_device: s.selected_output.clone(),
+        max_duration_sec: max_sec,
+        level_dbfs: level_dbfs,
+        channel_mode: s.channel_mode,
+        calibration: cal,
+    })
+    actions
+}
+
+pub fn AppState.stop_trueplay_scan(s: AppState) -> Vec<AudioAction> {
+    let actions: Vec<AudioAction> = Vec.new()
+    if s.measure_phase is .TruePlayRunning { .. } {
+        actions.push(AudioAction.StopTruePlay)
+    }
+    actions
+}
+
+pub fn AppState.finish_and_go_review(mut s: AppState, msg: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    s.sync_active_measurement()
+    s.recompute_eq()
+    let mode_tag = match s.active_eq_source {
+        .Combined => "combined".clone(),
+        .ListeningPosition => "listening".clone(),
+        .RoomScan => "room".clone(),
+    }
+    s.save_last_measurement_csv(mode_tag)
+    s.pending_room_phase = false
+    s.confirmed_permanent = false
+    s.step = Screen.Review
+    if s.apo_status.installed && s.apo_status.writable {
+        s.apply_to_apo()
+        s.notice = .Some(Notice.success(msg))
+    } else {
+        s.notice = .Some(Notice.success(msg))
+    }
+    s.bump_content_rev()
+    let more = s.start_live_meter()
+    for a in move more { actions.push(a) }
+    actions
+}
+
+pub fn AppState.sync_active_measurement(mut s: AppState) {
+    let chosen: Option<sreq.dsp.MeasurementResult> = .None
+    match s.active_eq_source {
+        .ListeningPosition => {
+            match s.listening_measurement.clone() {
+                .Some(l) => { chosen = .Some(l) }
+                .None => { chosen = s.room_measurement.clone() }
+            }
+        }
+        .RoomScan => {
+            match s.room_measurement.clone() {
+                .Some(r) => { chosen = .Some(r) }
+                .None => { chosen = s.listening_measurement.clone() }
+            }
+        }
+        .Combined => {
+            let l_opt = s.listening_measurement.clone()
+            let r_opt = s.room_measurement.clone()
+            match (l_opt, r_opt) {
+                (.Some(l), .Some(r)) => {
+                    let blended = sreq.dsp.blend_listening_and_room(l.raw_response, r.raw_response)
+                    let peak = if l.peak_snr_db > r.peak_snr_db { l.peak_snr_db } else { r.peak_snr_db }
+                    chosen = .Some(sreq.dsp.MeasurementResult {
+                        raw_response: blended
+                        sample_rate: l.sample_rate
+                        latency_ms: l.latency_ms
+                        peak_snr_db: peak
+                        calibration_used: l.calibration_used.clone()
+                        is_simulated: l.is_simulated && r.is_simulated
+                    })
+                }
+                (.Some(l), .None) => { chosen = .Some(l) }
+                (.None, .Some(r)) => { chosen = .Some(r) }
+                (.None, .None) => {}
+            }
+        }
+    }
+    s.measurement = chosen
+    s.refresh_review_smoothed_cache()
+    s.bump_content_rev()
+}
+
+pub fn AppState.save_last_measurement_csv(mut s: AppState, mode_tag: str) needs { std.sys.Fs, std.sys.Clock } {
+    let meas_opt = s.measurement.clone()
+    let meas = match meas_opt {
+        .Some(m) => m,
+        .None => return,
+    }
+    let smoothed_opt = s.smoothed_response()
+    let smoothed = match smoothed_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let sol_opt = s.solution.clone()
+    let sol = match sol_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let res = s.history_store.save_measurement(meas, mode_tag, smoothed, sol)
+    match res {
+        .Ok(entry) => {
+            s.current_measurement_id = .Some(entry.id.clone())
+            let entries = s.history_store.load_all()
+            s.history_entries = entries
+            s.selected_history_id = .Some(entry.id.clone())
+            s.refresh_history_smoothed_cache()
+            s.bump_content_rev()
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error("Messung konnte nicht im Verlauf gespeichert werden: ${err}"))
+            s.bump_content_rev()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EQ recompute / optimizer settings
+// ---------------------------------------------------------------------------
+
+pub fn AppState.recompute_eq(mut s: AppState) {
+    s.profile.max_freq_hz = s.freq_preset.max_hz()
+    let meas_opt = s.measurement.clone()
+    let meas = match meas_opt {
+        .Some(m) => m,
+        .None => {
+            s.solution = .None
+            s.cached_review_smoothed = .None
+            s.bump_content_rev()
+            return
+        }
+    }
+    let smoothed = meas.raw_response.smoothed(s.smoothing)
+    let sol = sreq.eq.optimize_eq(smoothed, s.target_curve, s.profile, meas.sample_rate.to_f64())
+    s.cached_review_smoothed = .Some(smoothed)
+    s.solution = .Some(sol)
+    s.bump_content_rev()
+}
+
+pub fn AppState.set_active_eq_source(mut s: AppState, src: ActiveEqSource) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.active_eq_source = src
+    s.sync_active_measurement()
+    s.recompute_and_live_apply()
+}
+
+pub fn AppState.recompute_and_live_apply(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.recompute_eq()
+    s.recompute_history_solution()
+    if s.step == Screen.Review
+        && s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        && s.apo_status.installed
+        && s.apo_status.writable
+    {
+        s.apply_to_apo()
+    } else if s.step == Screen.History
+        && s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        && s.apo_status.installed
+        && s.apo_status.writable
+    {
+        s.apply_selected_history_to_apo()
+    }
+}
+
+pub fn AppState.toggle_filter(mut s: AppState, index: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let meas_opt = s.measurement.clone()
+    let meas = match meas_opt {
+        .Some(m) => m,
+        .None => return,
+    }
+    let smoothed = meas.raw_response.smoothed(s.smoothing)
+    let sr = meas.sample_rate.to_f64()
+    let sol_opt = s.solution.clone()
+    match sol_opt {
+        .Some(sol) => {
+            if index < sol.filters.len() {
+                let f = sol.filters[index]
+                sol.filters[index] = sreq.eq.BiquadFilter {
+                    enabled: !f.enabled
+                    filter_type: f.filter_type
+                    freq_hz: f.freq_hz
+                    gain_db: f.gain_db
+                    q: f.q
+                }
+            }
+            let eq_curve = sreq.eq.evaluate_filter_bank(sol.filters, smoothed.freqs, sr)
+            let max_boost = 0.0_f64
+            for i in 0..eq_curve.len() {
+                if eq_curve[i] > max_boost {
+                    max_boost = eq_curve[i]
+                }
+            }
+            let raw_preamp_db = if max_boost > 0.05 {
+                -(((max_boost + 0.5) * 10.0).ceil() / 10.0)
+            } else {
+                -0.5
+            }
+            let auto_gain = sreq.eq.compute_auto_gain_match(smoothed.freqs, eq_curve, raw_preamp_db)
+            sol.auto_gain = auto_gain
+            sol.preamp_db = auto_gain.eq_preamp_db
+            sol.eq_curve_db = eq_curve
+            let predicted: Vec<f64> = Vec.with_capacity(smoothed.spl_db.len())
+            for i in 0..smoothed.spl_db.len() {
+                predicted.push(smoothed.spl_db[i] + sol.eq_curve_db[i])
+            }
+            sol.predicted_db = predicted
+
+            let sq = 0.0_f64
+            let cnt = 0u64
+            let n = std.num.min(smoothed.freqs.len(), sol.predicted_db.len())
+            for i in 0..n {
+                let hz = smoothed.freqs[i]
+                if hz >= sol.effective_min_freq_hz && hz <= s.profile.max_freq_hz {
+                    let err = sol.predicted_db[i] - sol.target_curve_db[i]
+                    sq += err * err
+                    cnt += 1u64
+                }
+            }
+            if cnt > 0u64 {
+                sol.after_rms_db = std.f64.sqrt(sq / cnt.to_f64())
+            } else {
+                sol.after_rms_db = 0.0
+            }
+            s.solution = .Some(sol)
+        }
+        .None => {}
+    }
+    if s.step == Screen.Review
+        && s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+        && s.apo_status.installed
+        && s.apo_status.writable
+    {
+        s.apply_to_apo()
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.matched_bypass_preamp(s: AppState) -> Option<f64> {
+    if s.auto_gain_match {
+        match s.solution.clone() {
+            .Some(sol) => .Some(sol.auto_gain.matched_bypass_preamp_db),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn AppState.toggle_ab(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
+        s.bypass_apo()
+    } else {
+        s.apply_to_apo()
+    }
+}
+
+pub fn AppState.toggle_auto_gain_match(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.auto_gain_match = !s.auto_gain_match
+    if s.apo_status.mode == sreq.apo.ApoMode.Bypass
+        && s.apo_status.installed
+        && s.apo_status.writable
+    {
+        if s.step == Screen.History {
+            s.bypass_from_history()
+        } else {
+            s.bypass_apo()
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.apply_to_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let sol_opt = s.solution.clone()
+    let sol = match sol_opt {
+        .Some(v) => v,
+        .None => {
+            s.notice = .Some(Notice.error("Bitte zuerst messen oder Demo testen."))
+            s.bump_content_rev()
+            return
+        }
+    }
+    let source = s.current_source_label()
+    let meas_id = s.current_measurement_id.clone()
+    let target_label = s.target_curve.label()
+    let name = "${source} · ${target_label}"
+    let res: Result<str, str> = s.apo.apply_rune_eq_with_meta(
+        sol,
+        s.profile.name,
+        target_label,
+        meas_id,
+        .Some(name),
+        .Some(source),
+    )
+    match res {
+        .Ok(msg) => {
+            s.sync_history_with_apo()
+            s.notice = .Some(Notice.success(msg))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.confirm_permanent(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if s.apo_status.mode != sreq.apo.ApoMode.RuneEq {
+        s.apply_to_apo()
+    }
+    if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
+        s.confirmed_permanent = true
+        let backend = s.apo.backend_name()
+        s.notice = .Some(Notice.success("Equalizer dauerhaft in ${backend} übernommen!"))
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.bypass_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let preamp = s.matched_bypass_preamp()
+    let res: Result<str, str> = s.apo.set_bypass(preamp)
+    match res {
+        .Ok(msg) => {
+            s.sync_history_with_apo()
+            s.notice = .Some(Notice.info(msg))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.restore_apo(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let res: Result<str, str> = s.apo.restore_previous()
+    match res {
+        .Ok(msg) => {
+            s.sync_history_with_apo()
+            s.confirmed_permanent = false
+            s.notice = .Some(Notice.info(msg))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.toggle_master_eq(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if s.apo_status.mode == sreq.apo.ApoMode.RuneEq {
+        s.bypass_from_history()
+    } else {
+        let chosen: Option<str> = .None
+        match s.active_history_id.clone() {
+            .Some(id) => { chosen = .Some(id) }
+            .None => {
+                match s.selected_history_id.clone() {
+                    .Some(id) => { chosen = .Some(id) }
+                    .None => {
+                        if s.history_entries.len() > 0u64 {
+                            chosen = .Some(s.history_entries[0u64].id.clone())
+                        }
+                    }
+                }
+            }
+        }
+        match chosen {
+            .Some(id) => { s.select_and_try_measurement(id) }
+            .None => {
+                if s.solution.is_some() {
+                    s.apply_to_apo()
+                }
+            }
+        }
+    }
+}
+
+pub fn AppState.export_config(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.step == Screen.History {
+        let entry_opt = s.selected_history_entry()
+        match entry_opt {
+            .Some(entry) => {
+                let sol_opt = s.history_solution.clone()
+                match sol_opt {
+                    .Some(sol) => {
+                        let target = s.history_target_curve
+                        let target_label = target.label()
+                        let display_name = entry.eq_display_name(target)
+                        let res: Result<str, str> = sreq.apo.export_apo_config(
+                            sol,
+                            s.profile.name,
+                            target_label,
+                            .Some(entry.id.clone()),
+                            .Some(display_name),
+                            .Some(entry.name.clone()),
+                        )
+                        match res {
+                            .Ok(path) => {
+                                s.notice = .Some(Notice.success("Konfiguration exportiert: ${path}"))
+                            }
+                            .Err(err) => {
+                                s.notice = .Some(Notice.error(err))
+                            }
+                        }
+                        s.bump_content_rev()
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let sol_opt = s.solution.clone()
+    match sol_opt {
+        .Some(sol) => {
+            let source = s.current_source_label()
+            let target_label = s.target_curve.label()
+            let name = "${source} · ${target_label}"
+            let meas_id = s.current_measurement_id.clone()
+            let res: Result<str, str> = sreq.apo.export_apo_config(
+                sol,
+                s.profile.name,
+                target_label,
+                meas_id,
+                .Some(name),
+                .Some(source),
+            )
+            match res {
+                .Ok(path) => {
+                    s.notice = .Some(Notice.success("Konfiguration exportiert: ${path}"))
+                }
+                .Err(err) => {
+                    s.notice = .Some(Notice.error(err))
+                }
+            }
+        }
+        .None => {
+            s.notice = .Some(Notice.error("Bitte zuerst messen oder Demo testen."))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.default_export_measurement_name(s: AppState) -> Option<str> {
+    if s.step == Screen.History {
+        match s.selected_history_entry() {
+            .Some(entry) => {
+                let name = ""
+                name.push(entry.id)
+                name.push(".csv")
+                return .Some(name)
+            }
+            .None => return .None,
+        }
+    }
+    match s.current_measurement_id.clone() {
+        .Some(id) => {
+            let name = ""
+            name.push(id)
+            name.push(".csv")
+            return .Some(name)
+        }
+        .None => {}
+    }
+    match s.measurement.clone() {
+        .Some(_) => .Some("measurement.csv".clone()),
+        .None => .None,
+    }
+}
+
+pub fn AppState.export_measurement_to_path(mut s: AppState, dest_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if s.step == Screen.History {
+        match s.selected_history_entry() {
+            .Some(entry) => {
+                match sreq.history.MeasurementHistoryStore.export_entry(entry, dest_path) {
+                    .Ok(path) => {
+                        s.notice = .Some(Notice.success("Messung exportiert: ${path}"))
+                    }
+                    .Err(err) => {
+                        s.notice = .Some(Notice.error(err))
+                    }
+                }
+                s.bump_content_rev()
+                return
+            }
+            .None => {
+                s.notice = .Some(Notice.error("Keine Messung ausgewählt."))
+                s.bump_content_rev()
+                return
+            }
+        }
+    }
+    // Review screen: prefer exporting the saved history file if we have its ID
+    match s.current_measurement_id.clone() {
+        .Some(id) => {
+            for e in s.history_entries {
+                if e.id == id {
+                    match sreq.history.MeasurementHistoryStore.export_entry(e.clone(), dest_path) {
+                        .Ok(path) => {
+                            s.notice = .Some(Notice.success("Messung exportiert: ${path}"))
+                        }
+                        .Err(err) => {
+                            s.notice = .Some(Notice.error(err))
+                        }
+                    }
+                    s.bump_content_rev()
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+    match s.measurement.clone() {
+        .Some(meas) => {
+            let source = s.current_source_label()
+            let ns: i64 = std.time.wall_ns()
+            let ts: u64 = if ns <= 0i64 { 0u64 } else { (ns / 1000000000i64).to_u64() }
+            let id = match s.current_measurement_id.clone() {
+                .Some(existing) => existing,
+                .None => "measurement_${ts}".clone(),
+            }
+            let mode_tag = match s.active_eq_source {
+                .ListeningPosition => "listening",
+                .RoomScan => "room",
+                .Combined => "combined",
+            }
+            match sreq.history.export_measurement_raw(
+                dest_path,
+                id,
+                source,
+                mode_tag,
+                ts,
+                meas.sample_rate,
+                meas.calibration_used.clone(),
+                meas.raw_response.clone(),
+            ) {
+                .Ok(path) => {
+                    s.notice = .Some(Notice.success("Messung exportiert: ${path}"))
+                }
+                .Err(err) => {
+                    s.notice = .Some(Notice.error(err))
+                }
+            }
+        }
+        .None => {
+            s.notice = .Some(Notice.error("Bitte zuerst messen oder Demo testen."))
+        }
+    }
+    s.bump_content_rev()
+}
+
+pub fn AppState.import_measurement_from_path(mut s: AppState, src_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    match s.history_store.import_measurement_file(src_path) {
+        .Ok(entry) => {
+            let imported_id = entry.id.clone()
+            let imported_name = entry.name.clone()
+            s.history_entries = s.history_store.load_all()
+            s.step = Screen.History
+            s.selected_history_id = .Some(imported_id)
+            s.recompute_history_solution()
+            s.notice = .Some(Notice.success("Messung importiert: ${imported_name}"))
+        }
+        .Err(err) => {
+            s.notice = .Some(Notice.error(err))
+        }
+    }
+    s.bump_content_rev()
+}
+
+// ---------------------------------------------------------------------------
+// Demo / scene loaders (src/ui.rs §8.11 + src/main.rs scenes)
+// ---------------------------------------------------------------------------
+
+pub fn AppState.run_simulated_measurement(mut s: AppState) {
+    let cal = s.active_calibration()
+    let listen = sreq.dsp.simulate_room_measurement(cal)
+    let room = listen.clone()
+    room.raw_response.label = "Simulierter Raum-Scan".clone()
+    let n = room.raw_response.freqs.len()
+    for i in 0..n {
+        let f = room.raw_response.freqs[i]
+        let delta = if f > 400.0 {
+            -0.8 * std.f64.sin(std.f64.ln(f) * 9.0)
+        } else {
+            -0.4 * std.f64.cos(std.f64.ln(f) * 5.0)
+        }
+        room.raw_response.spl_db[i] += delta
+    }
+    s.listening_measurement = .Some(listen)
+    s.room_measurement = .Some(room)
+    s.active_eq_source = ActiveEqSource.Combined
+    s.sync_active_measurement()
+    s.recompute_eq()
+    s.step = Screen.Review
+    s.pending_room_phase = false
+    s.confirmed_permanent = false
+    s.live_spl = .Some(sreq.dsp.LiveSplReading {
+        rms_dbfs: -43.2
+        peak_dbfs: -36.8
+        dba_fast: 71.8
+        dbb_fast: 74.1
+        dbc_fast: 76.4
+        dba_slow: 71.2
+        dbb_slow: 73.6
+        dbc_slow: 75.9
+        laeq_short: 71.5
+        lbeq_short: 73.9
+        lceq_short: 76.1
+        laeq_long: 70.9
+        lbeq_long: 73.2
+        lceq_long: 75.5
+        lc_peak: 83.4
+        elapsed_sec: 142u32
+    })
+    let backend = s.apo.backend_name()
+    s.notice = .Some(Notice.info("Demo geladen. ${backend} bleibt unverändert."))
+    s.bump_content_rev()
+}
+
+pub fn AppState.load_demo_level_check_scene(mut s: AppState) {
+    s.step = Screen.Prepare
+    s.selected_scan_zone = MeasurementZone.Combined
+    s.level_check_running = true
+    s.level_check_has_result = true
+    s.level_check_rms = -41.4
+    s.level_check_peak = -31.2
+    let reading = sreq.dsp.LiveSplReading {
+        rms_dbfs: -41.4
+        peak_dbfs: -31.2
+        dba_fast: 73.8
+        dbb_fast: 76.2
+        dbc_fast: 78.6
+        dba_slow: 73.5
+        dbb_slow: 75.9
+        dbc_slow: 78.4
+        laeq_short: 73.6
+        lbeq_short: 76.0
+        lceq_short: 78.5
+        laeq_long: 73.5
+        lbeq_long: 75.9
+        lceq_long: 78.4
+        lc_peak: 86.2
+        elapsed_sec: 8u32
+    }
+    s.level_check_reading = .Some(reading)
+    s.live_spl = .Some(reading)
+    s.level_check_elapsed = 8.4
+    s.level_check_max = 60.0
+    s.notice = .None
+    s.bump_content_rev()
+}
+
+pub fn AppState.load_demo_measuring_scene(mut s: AppState) {
+    let cal = s.active_calibration()
+    let meas = sreq.dsp.simulate_room_measurement(cal)
+    s.measurement = .Some(meas)
+    s.recompute_eq()
+    s.step = Screen.Measuring
+    s.current_scan_zone = MeasurementZone.ListeningPosition
+    s.selected_scan_zone = MeasurementZone.Combined
+    s.pending_room_phase = false
+    s.measure_phase = MeasurementPhase.TruePlayRunning {
+        elapsed_sec: 11.4
+        max_sec: 15.0
+        frames_captured: 38u64
+        stability_pct: 92.0
+        rms_dbfs: -24.5
+    }
+    s.notice = .Some(Notice.info("Bewege das Mikrofon langsam im Umkreis von 25 cm um deinen Kopf."))
+    s.bump_content_rev()
+}
+
+/// Loads one of the dev scenes with the exact actions of `src/main.rs` `spec.scenes`
+/// (plus `step1`/`step2`/`step3`/`demo` aliases).
+pub fn AppState.load_scene(mut s: AppState, scene: DemoScene) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match scene {
+        .Step1 | .Prepare => {
+            s.step = Screen.Prepare
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+        .Step2 | .Measuring => {
+            s.load_demo_measuring_scene()
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+        .Step3 | .Demo => {
+            s.run_simulated_measurement()
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+        .LevelCheck => {
+            s.load_demo_level_check_scene()
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+        .DemoSettings => {
+            s.run_simulated_measurement()
+            s.show_settings = true
+            s.bump_content_rev()
+        }
+        .History => {
+            s.open_history()
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+        .IsoSpl => {
+            s.run_simulated_measurement()
+            s.live_meter_active = true
+            s.show_spl_iso_panel = true
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+        }
+    }
+    Vec.new()
+}
+
+pub fn AppState.load_demo_scene_by_name(mut s: AppState, name: str) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match DemoScene.from_cli_name(name) {
+        .Some(scene) => s.load_scene(scene),
+        .None => Vec.new(),
+    }
+}
+
+pub fn AppState.reset_all(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+
+    // stop_live_meter
+    let a1 = s.stop_live_meter()
+    for a in move a1 { actions.push(a) }
+    // stop_level_check() -> stop_level_check_internal(true, true)
+    let a2 = s.stop_level_check()
+    for a in move a2 { actions.push(a) }
+
+    if !(s.measure_phase is .Idle) {
+        actions.push(AudioAction.CancelMeasurement)
+    }
+    s.measure_phase = MeasurementPhase.Idle
+    s.pending_room_phase = false
+
+    if s.apo_status.installed && s.apo_status.writable {
+        let res = s.apo.restore_previous()
+        match res {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        s.sync_history_with_apo()
+    }
+
+    s.listening_measurement = .None
+    s.room_measurement = .None
+    s.measurement = .None
+    s.solution = .None
+    s.active_eq_source = ActiveEqSource.Combined
+    s.selected_scan_zone = MeasurementZone.Combined
+    s.profile = sreq.eq.DeviceProfile.platform_default()
+    s.freq_preset = FreqRangePreset.FullRange
+    s.target_curve = sreq.eq.TargetCurve.HarmanRoom
+    s.smoothing = sreq.dsp.SmoothingMode.Var
+    s.auto_gain_match = true
+    s.show_filter_details = false
+    s.confirmed_permanent = false
+    s.level_check_has_result = false
+    s.level_check_rms = -60.0
+    s.level_check_peak = -60.0
+    s.level_check_reading = .None
+    s.level_check_elapsed = 0.0
+    s.current_measurement_id = .None
+    s.step = Screen.Prepare
+    let backend = s.apo.backend_name()
+    s.notice = .Some(Notice.info("Alles zurückgesetzt — ursprüngliche ${backend}-Einstellung wiederhergestellt."))
+    s.bump_content_rev()
+    let a3 = s.start_live_meter()
+    for a in move a3 { actions.push(a) }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Audio event pump (replaces Rust `poll_measurement`)
+// ---------------------------------------------------------------------------
+
+pub fn AppState.apply_audio_event(mut s: AppState, move ev: AudioEvent) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match ev {
+        .HardwareDiscovered { devices, calibrations } => {
+            s.init_pending = false
+            s.apply_discovered_hardware(move devices, move calibrations)
+            let actions = s.start_live_meter()
+            s.bump_content_rev()
+            actions
+        }
+        .DevicesRefreshed { devices } => {
+            s.apply_refreshed_devices(move devices)
+            Vec.new()
+        }
+        .SweepProgress { fraction, rms_dbfs, stage } => {
+            if s.measure_phase is .Running { .. } {
+                s.measure_phase = MeasurementPhase.Running {
+                    fraction: fraction
+                    rms_dbfs: rms_dbfs
+                    stage: stage
+                }
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .SweepCompleted(result) => {
+            if s.measure_phase is .Running { .. } {
+                s.measure_phase = MeasurementPhase.Idle
+                let snr = result.peak_snr_db
+                s.listening_measurement = .Some(result)
+                if s.room_measurement.is_some() {
+                    s.active_eq_source = ActiveEqSource.Combined
+                } else {
+                    s.active_eq_source = ActiveEqSource.ListeningPosition
+                }
+                s.sync_active_measurement()
+                s.recompute_eq()
+                s.save_last_measurement_csv("sweep")
+                s.confirmed_permanent = false
+                s.step = Screen.Review
+                let snr_s = fmt1(snr)
+                if s.apo_status.installed && s.apo_status.writable {
+                    s.apply_to_apo()
+                    s.notice = .Some(Notice.success("Sweep abgeschlossen (SNR ${snr_s} dB) — neuer EQ wurde direkt zum Probehören aktiviert!"))
+                } else {
+                    s.notice = .Some(Notice.success("Sweep abgeschlossen (SNR ${snr_s} dB) — EQ wurde berechnet!"))
+                }
+                let actions = s.start_live_meter()
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .SweepFailed(err) => {
+            if s.measure_phase is .Running { .. } {
+                s.measure_phase = MeasurementPhase.Idle
+                s.step = Screen.Prepare
+                s.notice = .Some(Notice.error(err))
+                let actions = s.start_live_meter()
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .TruePlayFrame { elapsed_sec, max_sec, frames_captured, stability_pct, rms_dbfs, live_response } => {
+            if s.measure_phase is .TruePlayRunning { .. } {
+                s.measure_phase = MeasurementPhase.TruePlayRunning {
+                    elapsed_sec: elapsed_sec
+                    max_sec: max_sec
+                    frames_captured: frames_captured
+                    stability_pct: stability_pct
+                    rms_dbfs: rms_dbfs
+                }
+                let sr = match s.measurement.clone() {
+                    .Some(m) => m.sample_rate,
+                    .None => 48000u32,
+                }
+                let cal_name: Option<str> = .None
+                match s.active_calibration() {
+                    .Some(c) => { cal_name = .Some(c.display_name.clone()) }
+                    .None => {}
+                }
+                s.measurement = .Some(sreq.dsp.MeasurementResult {
+                    raw_response: live_response
+                    sample_rate: sr
+                    latency_ms: 0.0
+                    peak_snr_db: 40.0
+                    calibration_used: cal_name
+                    is_simulated: false
+                })
+                s.solution = .None
+                s.refresh_review_smoothed_cache()
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .TruePlayCompleted { result, frames_captured } => {
+            if s.measure_phase is .TruePlayRunning { .. } {
+                s.measure_phase = MeasurementPhase.Idle
+                let pending_branch = false
+                match s.current_scan_zone {
+                    .ListeningPosition => {
+                        s.listening_measurement = .Some(result)
+                        s.measurement = s.listening_measurement.clone()
+                        s.refresh_review_smoothed_cache()
+                        if s.selected_scan_zone == MeasurementZone.Combined && s.room_measurement.is_none() {
+                            pending_branch = true
+                            s.pending_room_phase = true
+                            s.active_eq_source = ActiveEqSource.ListeningPosition
+                            s.recompute_eq()
+                            s.notice = .Some(Notice.success("${frames_captured} Messwerte für die Hörposition erfasst."))
+                            s.bump_content_rev()
+                        } else {
+                            if s.room_measurement.is_some() {
+                                s.active_eq_source = ActiveEqSource.Combined
+                            } else {
+                                s.active_eq_source = ActiveEqSource.ListeningPosition
+                            }
+                            let msg = "Hörposition abgeschlossen ("
+                            msg.push_u64(frames_captured)
+                            msg.push(" Frames) — neuer EQ wurde direkt aktiviert!")
+                            let actions = s.finish_and_go_review(msg)
+                            s.bump_content_rev()
+                            return actions
+                        }
+                    }
+                    .RoomScan | .Combined => {
+                        s.room_measurement = .Some(result)
+                        s.measurement = s.room_measurement.clone()
+                        s.refresh_review_smoothed_cache()
+                        if s.listening_measurement.is_some() {
+                            s.active_eq_source = ActiveEqSource.Combined
+                        } else {
+                            s.active_eq_source = ActiveEqSource.RoomScan
+                        }
+                        let msg = "Raum-EQ abgeschlossen ("
+                        msg.push_u64(frames_captured)
+                        msg.push(" Frames) — neuer EQ wurde direkt zum Probehören aktiviert!")
+                        let actions = s.finish_and_go_review(msg)
+                        s.bump_content_rev()
+                        return actions
+                    }
+                }
+                if pending_branch {
+                    return Vec.new()
+                }
+            }
+            Vec.new()
+        }
+        .TruePlayFailed(err) => {
+            if s.measure_phase is .TruePlayRunning { .. } {
+                s.measure_phase = MeasurementPhase.Idle
+                s.step = Screen.Prepare
+                s.notice = .Some(Notice.error(err))
+                let actions = s.start_live_meter()
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .LevelCheckLevel { reading, elapsed_sec, max_sec } => {
+            if s.level_check_running {
+                s.level_check_rms = reading.rms_dbfs
+                s.level_check_peak = reading.peak_dbfs
+                s.level_check_reading = .Some(reading)
+                s.live_spl = .Some(reading)
+                s.level_check_elapsed = elapsed_sec
+                s.level_check_max = max_sec
+                s.level_check_has_result = true
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .LevelCheckFinished => {
+            if s.level_check_running {
+                let actions = s.finish_level_check()
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .LevelCheckFailed(err) => {
+            if s.level_check_running {
+                let actions = s.finish_level_check()
+                s.notice = .Some(Notice.error(err))
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .LiveMeterReading(reading) => {
+            if s.live_meter_active {
+                s.live_spl = .Some(reading)
+            }
+            Vec.new()
+        }
+        .LiveMeterFailed(err) => {
+            if s.live_meter_active {
+                let actions = s.stop_live_meter()
+                s.notice = .Some(Notice.error(err))
+                s.bump_content_rev()
+                actions
+            } else {
+                Vec.new()
+            }
+        }
+        .ImportPathPicked(path) => {
+            s.import_measurement_from_path(path)
+            Vec.new()
+        }
+        .ExportPathPicked(path) => {
+            s.export_measurement_to_path(path)
+            Vec.new()
+        }
+    }
+}
+
+priv fn AppState.finish_level_check(mut s: AppState) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let actions: Vec<AudioAction> = Vec.new()
+    s.level_check_running = false
+    if s.level_check_restore_apo {
+        s.level_check_restore_apo = false
+        match s.apo.reactivate_rune_eq() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        s.sync_history_with_apo()
+    }
+    let more = s.start_live_meter()
+    for a in move more { actions.push(a) }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// update — Elm-style state transition (all UI messages, audio events, tick)
+// ---------------------------------------------------------------------------
+
+pub fn update(mut s: AppState, move msg: Msg) -> Vec<AudioAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match msg {
+        .Tick => Vec.new()
+        .AudioEvent(ev) => s.apply_audio_event(move ev)
+
+        // Titlebar / navigation
+        .NavMeasure => {
+            if s.is_measuring() {
+                s.step = Screen.Measuring
+            } else {
+                s.step = Screen.Prepare
+            }
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .NavReview => {
+            if s.solution.is_some() {
+                s.step = Screen.Review
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .NavHistory => {
+            let actions: Vec<AudioAction> = Vec.new()
+            s.open_history()
+            actions
+        }
+        .TitlebarActiveEqClick => {
+            if !s.is_measuring() {
+                s.open_history()
+            }
+            Vec.new()
+        }
+        .ToggleSettings => {
+            s.show_settings = !s.show_settings
+            s.open_dropdown = .None
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .OpenSettings => {
+            s.show_settings = true
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .CloseSettings => {
+            s.show_settings = false
+            s.open_dropdown = .None
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .DismissNotice => {
+            s.notice = .None
+            s.bump_content_rev()
+            Vec.new()
+        }
+
+        // Prepare screen
+        .SelectZone(zone) => {
+            s.selected_scan_zone = zone
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ToggleMasterEq => {
+            s.toggle_master_eq()
+            Vec.new()
+        }
+        .OpenHistory => {
+            s.open_history()
+            Vec.new()
+        }
+        .StartSelectedMeasurement => s.start_selected_measurement(),
+        .ToggleLevelCheck => {
+            if s.level_check_running {
+                s.stop_level_check()
+            } else {
+                s.start_level_check()
+            }
+        }
+        .StartQuickSweep => s.start_real_measurement(),
+        .RunDemo => {
+            s.run_simulated_measurement()
+            Vec.new()
+        }
+        .LoadScene(scene) => s.load_scene(scene),
+
+        // Measuring screen
+        .StartPhase2 => s.start_additional_zone(MeasurementZone.RoomScan),
+        .SkipPhase2 => {
+            s.active_eq_source = ActiveEqSource.ListeningPosition
+            s.finish_and_go_review("Hörposition übernommen — neuer EQ aktiviert!")
+        }
+        .FinishTruePlay => s.stop_trueplay_scan(),
+        .CancelMeasurement => s.cancel_active_measurement(),
+
+        // Review screen
+        .ReviewAbPick(idx) => {
+            let currently_on = s.apo_status.mode == sreq.apo.ApoMode.RuneEq
+            if idx == 0u64 {
+                if currently_on || s.apo_status.mode != sreq.apo.ApoMode.Bypass {
+                    s.bypass_apo()
+                }
+            } else if !currently_on {
+                s.apply_to_apo()
+            }
+            Vec.new()
+        }
+        .ToggleAutoGainMatch => {
+            s.toggle_auto_gain_match()
+            Vec.new()
+        }
+        .ReviewTargetPick(idx) => {
+            if idx < 3u64 {
+                s.target_curve = sreq.eq.TargetCurve.ALL[idx]
+                s.recompute_and_live_apply()
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .EqSourcePick(idx) => {
+            let next = if idx == 0u64 {
+                ActiveEqSource.ListeningPosition
+            } else if idx == 1u64 {
+                ActiveEqSource.RoomScan
+            } else {
+                ActiveEqSource.Combined
+            }
+            s.set_active_eq_source(next)
+            Vec.new()
+        }
+        .ReviewFrHover(h) => {
+            s.fr_hover = h
+            Vec.new()
+        }
+        .ReviewEqHover(h) => {
+            s.eq_hover = h
+            Vec.new()
+        }
+        .ConfirmPermanent => {
+            s.confirm_permanent()
+            Vec.new()
+        }
+        .AddRoomScan => s.start_additional_zone(MeasurementZone.RoomScan),
+        .AddListenScan => s.start_additional_zone(MeasurementZone.ListeningPosition),
+        .Remeasure => {
+            s.step = Screen.Prepare
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ToggleFilterDetails => {
+            s.show_filter_details = !s.show_filter_details
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ToggleFilter(idx) => {
+            s.toggle_filter(idx)
+            Vec.new()
+        }
+        .ApplyToApo => {
+            s.apply_to_apo()
+            Vec.new()
+        }
+        .BypassApo => {
+            s.bypass_apo()
+            Vec.new()
+        }
+        .ToggleAb => {
+            s.toggle_ab()
+            Vec.new()
+        }
+        .RestorePrevious => {
+            s.restore_apo()
+            Vec.new()
+        }
+        .ExportConfig => {
+            s.export_config()
+            Vec.new()
+        }
+        .ExportMeasurement => {
+            match s.default_export_measurement_name() {
+                .Some(default_name) => {
+                    let actions: Vec<AudioAction> = Vec.new()
+                    actions.push(AudioAction.PickExportMeasurement { default_name: default_name })
+                    actions
+                }
+                .None => {
+                    s.notice = .Some(Notice.error("Keine Messung zum Exportieren vorhanden."))
+                    s.bump_content_rev()
+                    Vec.new()
+                }
+            }
+        }
+        .ExportMeasurementToPath(path) => {
+            s.export_measurement_to_path(path)
+            Vec.new()
+        }
+        .ImportMeasurement => {
+            let actions: Vec<AudioAction> = Vec.new()
+            actions.push(AudioAction.PickImportMeasurement)
+            actions
+        }
+        .ImportMeasurementFromPath(path) => {
+            s.import_measurement_from_path(path)
+            Vec.new()
+        }
+
+        // History screen
+        .HistoryAbPick(idx) => {
+            if idx == 0u64 {
+                if s.apo_status.mode != sreq.apo.ApoMode.Bypass {
+                    s.bypass_from_history()
+                }
+            } else if s.apo_status.mode != sreq.apo.ApoMode.RuneEq {
+                let chosen: Option<str> = .None
+                match s.selected_history_id.clone() {
+                    .Some(id) => { chosen = .Some(id) }
+                    .None => {
+                        match s.active_history_id.clone() {
+                            .Some(id) => { chosen = .Some(id) }
+                            .None => {
+                                if s.history_entries.len() > 0u64 {
+                                    chosen = .Some(s.history_entries[0u64].id.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                match chosen {
+                    .Some(id) => { s.select_and_try_measurement(id) }
+                    .None => {}
+                }
+            }
+            Vec.new()
+        }
+        .RefreshHistory => {
+            s.sync_history_with_apo()
+            Vec.new()
+        }
+        .SelectHistoryEntry(id) => {
+            s.select_and_try_measurement(id)
+            Vec.new()
+        }
+        .HistoryTargetPick(idx) => {
+            if idx < 3u64 {
+                s.set_history_target_curve(sreq.eq.TargetCurve.ALL[idx])
+            }
+            Vec.new()
+        }
+        .ApplySelectedHistory => {
+            s.apply_selected_history_to_apo()
+            Vec.new()
+        }
+        .DeleteHistoryEntry(id) => {
+            s.delete_history_entry(id)
+            Vec.new()
+        }
+        .ToggleHistoryFilters => {
+            s.show_history_filters = !s.show_history_filters
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .HistoryFrHover(h) => {
+            s.history_fr_hover = h
+            Vec.new()
+        }
+        .HistoryEqHover(h) => {
+            s.history_eq_hover = h
+            Vec.new()
+        }
+
+        // SPL dock
+        .ToggleSplIsoPanel => {
+            s.show_spl_iso_panel = !s.show_spl_iso_panel
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ResetSplIntegrator => s.reset_spl_integrator(),
+
+        // Settings drawer
+        .ToggleDropdown(id) => {
+            let same = match s.open_dropdown {
+                .Some(cur) => cur == id,
+                .None => false,
+            }
+            if same {
+                s.open_dropdown = .None
+            } else {
+                s.open_dropdown = .Some(id)
+            }
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .CloseDropdown => {
+            s.open_dropdown = .None
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ChooseCalibration(idx) => {
+            let actions: Vec<AudioAction> = Vec.new()
+            s.open_dropdown = .None
+            if idx < s.calibrations.len() {
+                s.selected_cal_idx = .Some(idx)
+                let more = s.restart_live_meter_if_idle()
+                for a in move more { actions.push(a) }
+            }
+            s.bump_content_rev()
+            actions
+        }
+        .ChooseInput(val) => {
+            let actions: Vec<AudioAction> = Vec.new()
+            s.selected_input = .Some(val)
+            s.open_dropdown = .None
+            let more = s.restart_live_meter_if_idle()
+            for a in move more { actions.push(a) }
+            s.bump_content_rev()
+            actions
+        }
+        .ChooseOutput(val) => {
+            s.selected_output = .Some(val)
+            s.open_dropdown = .None
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .ChannelPick(idx) => {
+            if idx < 3u64 {
+                s.channel_mode = OutputChannelMode.ALL[idx]
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .DurationPick(idx) => {
+            s.duration_idx = if idx < 2u64 { idx } else { 2u64 }
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .LevelPick(idx) => {
+            s.level_idx = if idx < 2u64 { idx } else { 2u64 }
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .RangePick(idx) => {
+            if idx == 0u64 {
+                s.freq_preset = FreqRangePreset.BassSchroeder
+            } else {
+                s.freq_preset = FreqRangePreset.FullRange
+            }
+            s.recompute_and_live_apply()
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .SetMaxBands(val) => {
+            let new_bands = val
+            if new_bands < 4u64 { new_bands = 4u64 }
+            if new_bands > 20u64 { new_bands = 20u64 }
+            if new_bands != s.profile.max_bands {
+                s.profile.max_bands = new_bands
+                s.recompute_and_live_apply()
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .SetMaxBoost(val) => {
+            let rounded = (val * 2.0).round() / 2.0
+            if std.f64.abs(rounded - s.profile.max_boost_db) > 1e-4 {
+                s.profile.max_boost_db = rounded.clamp(0.0, 6.0)
+                s.recompute_and_live_apply()
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .SmoothingPick(idx) => {
+            if idx < 5u64 {
+                s.smoothing = sreq.dsp.SmoothingMode.ALL[idx]
+                s.recompute_and_live_apply()
+                s.bump_content_rev()
+            }
+            Vec.new()
+        }
+        .ResetAll => s.reset_all(),
+        .RefreshDevices => {
+            let actions: Vec<AudioAction> = Vec.new()
+            actions.push(AudioAction.RefreshDevices)
+            actions
+        }
+    }
+}
+
+
+
