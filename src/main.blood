@@ -239,7 +239,7 @@ pub fn execute_action(
     move action: sreq.ui_state.AudioAction,
     now_ns: u64,
     mut events_out: Vec<sreq.ui_state.AudioEvent>,
-) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env } {
+) needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     match move action {
         .DiscoverHardware => {
             let devices = sreq.audio.list_audio_devices()
@@ -346,6 +346,14 @@ pub fn execute_action(
                 .None => {}
             }
         }
+        .CheckForUpdate => {
+            let res = sreq.updater.check_for_update()
+            events_out.push(sreq.ui_state.AudioEvent.UpdateCheckFinished(res))
+        }
+        .InstallUpdate(info) => {
+            let res = sreq.updater.download_and_install_update(info)
+            events_out.push(sreq.ui_state.AudioEvent.UpdateInstallFinished(res))
+        }
     }
 }
 
@@ -355,7 +363,7 @@ pub fn execute_actions(
     mut engine: sreq.audio.AudioEngine,
     move actions: Vec<sreq.ui_state.AudioAction>,
     now_ns: u64,
-) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env } {
+) -> Vec<sreq.ui_state.AudioEvent> needs { sreq.audio.NativeAudio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let events_out: Vec<sreq.ui_state.AudioEvent> = Vec.new()
     for action in move actions {
         execute_action(mut engine, move action, now_ns, mut events_out)

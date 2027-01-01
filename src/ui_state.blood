@@ -244,6 +244,8 @@ pub enum AudioEvent {
     LiveMeterFailed(str)
     ImportPathPicked(str)
     ExportPathPicked(str)
+    UpdateCheckFinished(Result<Option<sreq.updater.ReleaseInfo>, str>)
+    UpdateInstallFinished(Result<str, str>)
 }
 
 /// Side effects the runner loop executes on the audio engine (linear handles stay in `main`).
@@ -294,6 +296,10 @@ pub enum AudioAction {
     PickExportMeasurement {
         default_name: str
     }
+    /// Check GitHub Releases for a newer version.
+    CheckForUpdate
+    /// Download and install an available release update.
+    InstallUpdate(sreq.updater.ReleaseInfo)
 }
 
 /// Complete message enum for the Elm-style `update` loop (every UI callback in `src/ui_view.rs`
@@ -382,6 +388,8 @@ pub enum Msg {
     SmoothingPick(u64)
     ResetAll
     RefreshDevices
+    CheckForUpdate
+    InstallUpdate
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +443,8 @@ pub struct AppState {
     pub show_spl_iso_panel: bool
     pub live_spl: Option<sreq.dsp.LiveSplReading>
     pub content_rev: u64
+    pub update_available: Option<sreq.updater.ReleaseInfo>
+    pub update_status: Option<str>
 
     // Two-zone measurements & EQ optimization
     pub listening_measurement: Option<sreq.dsp.MeasurementResult>
@@ -587,6 +597,8 @@ priv fn AppState.from_parts(
         show_spl_iso_panel: false,
         live_spl: .None,
         content_rev: 0u64,
+        update_available: .None,
+        update_status: .None,
         listening_measurement: .None,
         room_measurement: .None,
         active_eq_source: ActiveEqSource.Combined,
@@ -2309,6 +2321,41 @@ pub fn AppState.apply_audio_event(mut s: AppState, move ev: AudioEvent) -> Vec<A
             s.export_measurement_to_path(path)
             Vec.new()
         }
+        .UpdateCheckFinished(res) => {
+            match res {
+                .Ok(.Some(info)) => {
+                    let tag = info.tag.clone()
+                    s.update_available = .Some(info)
+                    s.update_status = .Some("Update verfügbar: ${tag}")
+                    s.notice = .Some(Notice.info("Neues Update verfügbar: ${tag}"))
+                }
+                .Ok(.None) => {
+                    s.update_available = .None
+                    s.update_status = .Some("Aktuell (v${sreq.updater.CURRENT_VERSION})")
+                    s.notice = .Some(Notice.success("Silent Room EQ ist aktuell (v${sreq.updater.CURRENT_VERSION})."))
+                }
+                .Err(err) => {
+                    s.update_status = .Some(err.clone())
+                    s.notice = .Some(Notice.error(err))
+                }
+            }
+            s.bump_content_rev()
+            Vec.new()
+        }
+        .UpdateInstallFinished(res) => {
+            match res {
+                .Ok(msg) => {
+                    s.update_status = .Some(msg.clone())
+                    s.notice = .Some(Notice.success(msg))
+                }
+                .Err(err) => {
+                    s.update_status = .Some(err.clone())
+                    s.notice = .Some(Notice.error(err))
+                }
+            }
+            s.bump_content_rev()
+            Vec.new()
+        }
     }
 }
 
@@ -2714,6 +2761,29 @@ pub fn update(mut s: AppState, move msg: Msg) -> Vec<AudioAction> needs { std.sy
             let actions: Vec<AudioAction> = Vec.new()
             actions.push(AudioAction.RefreshDevices)
             actions
+        }
+        .CheckForUpdate => {
+            s.update_status = .Some("Suche nach Updates…".clone())
+            s.bump_content_rev()
+            let actions: Vec<AudioAction> = Vec.new()
+            actions.push(AudioAction.CheckForUpdate)
+            actions
+        }
+        .InstallUpdate => {
+            match s.update_available.clone() {
+                .Some(info) => {
+                    s.update_status = .Some("Lade Update ${info.tag}…")
+                    s.bump_content_rev()
+                    let actions: Vec<AudioAction> = Vec.new()
+                    actions.push(AudioAction.InstallUpdate(info))
+                    actions
+                }
+                .None => {
+                    s.notice = .Some(Notice.info("Kein Update verfügbar."))
+                    s.bump_content_rev()
+                    Vec.new()
+                }
+            }
         }
     }
 }

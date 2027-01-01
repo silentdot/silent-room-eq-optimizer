@@ -1,0 +1,259 @@
+/// GitHub Releases auto-updater for Silent Room EQ (Windows + macOS).
+namespace sreq.updater
+
+pub const CURRENT_VERSION: str = "0.1.0"
+pub const GITHUB_REPO: str = "silentdot/silent-room-eq-optimizer"
+pub const LATEST_RELEASE_API_URL: str = "https://api.github.com/repos/silentdot/silent-room-eq-optimizer/releases/latest"
+
+pub struct ReleaseInfo {
+    pub tag: str
+    pub version: str
+    pub asset_url: str
+    pub asset_name: str
+    pub html_url: str
+}
+
+priv fn strip_v_prefix(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        t[1u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_semver_triple(s: str) -> (u64, u64, u64) {
+    let clean = strip_v_prefix(s)
+    // Strip any -prerelease or +build suffix
+    let core = clean.clone()
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == 45u8 || b == 43u8 { // '-' or '+'
+            core = clean[0u64..i].clone()
+            break
+        }
+    }
+    let parts: Vec<str> = std.text.split(core, ".")
+    let maj: u64 = if parts.len() >= 1u64 {
+        try { std.num.parse_u64(parts[0])? } catch { _ => 0u64 }
+    } else { 0u64 }
+    let min: u64 = if parts.len() >= 2u64 {
+        try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 }
+    } else { 0u64 }
+    let pat: u64 = if parts.len() >= 3u64 {
+        try { std.num.parse_u64(parts[2])? } catch { _ => 0u64 }
+    } else { 0u64 }
+    (maj, min, pat)
+}
+
+/// Returns true iff `candidate` is strictly newer than `current` (semver major.minor.patch).
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let (c_maj, c_min, c_pat) = parse_semver_triple(current)
+    let (n_maj, n_min, n_pat) = parse_semver_triple(candidate)
+    if n_maj != c_maj { return n_maj > c_maj }
+    if n_min != c_min { return n_min > c_min }
+    n_pat > c_pat
+}
+
+/// Extract the first JSON string value for `"key"` starting at or after `start_pos`.
+/// Returns `(value, next_search_pos)`.
+priv fn find_json_str_from(json: str, key: str, start_pos: u64) -> Option<(str, u64)> {
+    let needle = ""
+    needle.push("\"")
+    needle.push(key)
+    needle.push("\"")
+    let nlen = needle.len()
+    let jlen = json.len()
+    if nlen == 0u64 || start_pos + nlen >= jlen {
+        return .None
+    }
+    let i = start_pos
+    while i + nlen < jlen {
+        if json[i..i + nlen] == needle {
+            let p = i + nlen
+            // Skip whitespace and ':'
+            while p < jlen && (json.byte(p) == 32u8 || json.byte(p) == 9u8 || json.byte(p) == 10u8 || json.byte(p) == 13u8 || json.byte(p) == 58u8) {
+                p += 1u64
+            }
+            if p < jlen && json.byte(p) == 34u8 { // '"'
+                p += 1u64
+                let val_start = p
+                while p < jlen {
+                    let b = json.byte(p)
+                    if b == 92u8 && p + 1u64 < jlen { // backslash escape
+                        p += 2u64
+                    } else if b == 34u8 {
+                        let val = json[val_start..p].clone()
+                        return .Some((val, p + 1u64))
+                    } else {
+                        p += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn asset_matches_platform(name: str, is_macos: bool) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if is_macos {
+        lower.ends_with(".zip") && (lower.contains("mac") || lower.contains("darwin") || lower.contains("osx"))
+    } else {
+        lower.ends_with(".exe")
+    }
+}
+
+/// Parse GitHub `/releases/latest` JSON and pick the platform-appropriate downloadable asset.
+pub fn parse_latest_release_json(json: str, is_macos: bool) -> Option<ReleaseInfo> {
+    let (tag, _) = match find_json_str_from(json, "tag_name", 0u64) {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let version = strip_v_prefix(tag)
+    if version.is_empty() {
+        return .None
+    }
+    let html_url = match find_json_str_from(json, "html_url", 0u64) {
+        .Some((u, _)) => u,
+        .None => "https://github.com/${GITHUB_REPO}/releases/tag/${tag}",
+    }
+
+    // Scan all `browser_download_url` occurrences and pick the matching platform asset.
+    let asset_url = ""
+    let asset_name = ""
+    let pos = 0u64
+    while true {
+        match find_json_str_from(json, "browser_download_url", pos) {
+            .Some((url, next_pos)) => {
+                pos = next_pos
+                // Derive filename from URL tail
+                let fname = url.clone()
+                let k = url.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if url.byte(k) == 47u8 { // '/'
+                        fname = url[k + 1u64..url.len()].clone()
+                        break
+                    }
+                }
+                if asset_matches_platform(fname, is_macos) {
+                    asset_url = url
+                    asset_name = fname
+                    break
+                }
+            }
+            .None => break,
+        }
+    }
+
+    .Some(ReleaseInfo {
+        tag: tag,
+        version: version,
+        asset_url: asset_url,
+        asset_name: asset_name,
+        html_url: html_url,
+    })
+}
+
+priv fn run_cmd_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1u64
+    }
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match r {
+        .Ok(out) => match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn temp_dir() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => match std.sys.Env.var("TEMP") {
+            .Some(d) => d,
+            .None => ".",
+        },
+        _ => "/tmp",
+    }
+}
+
+/// Query GitHub Releases for a newer version than `CURRENT_VERSION`.
+pub fn check_for_update() -> Result<Option<ReleaseInfo>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let tmp = std.path.join_in(std.path.host_flavor(), temp_dir(), "sreq_latest_release.json")
+    let args: Vec<str> = [
+        "-fsSL",
+        "--max-time", "8",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "User-Agent: SilentRoomEQ/${CURRENT_VERSION}",
+        "-o", tmp.clone(),
+        LATEST_RELEASE_API_URL.clone(),
+    ]
+    if !run_cmd_ok("curl", args) {
+        return .Err("Update-Prüfung fehlgeschlagen (keine Verbindung zu GitHub).")
+    }
+    let json = try { std.sys.Fs.read_text(tmp.clone())? } catch { _ => return .Err("Release-Antwort konnte nicht gelesen werden.") }
+    let _ = try std.sys.Fs.remove(tmp)
+
+    let is_macos = std.os.target() is .MacOs
+    match parse_latest_release_json(json, is_macos) {
+        .Some(info) => {
+            if is_newer_version(CURRENT_VERSION, info.version) {
+                .Ok(.Some(info))
+            } else {
+                .Ok(.None)
+            }
+        }
+        .None => .Err("Release-Metadaten konnten nicht gelesen werden."),
+    }
+}
+
+/// Download the release asset and launch a detached self-replacement updater script.
+pub fn download_and_install_update(info: ReleaseInfo) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if info.asset_url.is_empty() {
+        return .Err("Kein passendes Update-Paket für diese Plattform in ${info.tag} gefunden.")
+    }
+    let exe_path = try { std.sys.Process.self_path()? } catch { _ => return .Err("Aktueller Programmpfad konnte nicht ermittelt werden.") }
+
+    if std.os.target() is .MacOs {
+        let zip_path = "/tmp/SilentRoomEQ_update.zip"
+        let dl_args: Vec<str> = ["-fsSL", "--max-time", "120", "-o", zip_path.clone(), info.asset_url.clone()]
+        if !run_cmd_ok("curl", dl_args) {
+            return .Err("Download von ${info.tag} fehlgeschlagen.")
+        }
+        let script = "sleep 1; rm -rf \"/Applications/Silent Room EQ.app\"; ditto -x -k \"${zip_path}\" \"/Applications\"; rm -f \"${zip_path}\"; open \"/Applications/Silent Room EQ.app\""
+        let sh_args: Vec<str> = ["-c", "${script} >/dev/null 2>&1 &"]
+        if !run_cmd_ok("sh", sh_args) {
+            return .Err("Updater-Skript konnte nicht gestartet werden.")
+        }
+        .Ok("Update ${info.tag} geladen — App wird neu gestartet…")
+    } else {
+        let dl_path = std.path.join_in(std.path.host_flavor(), temp_dir(), "SilentRoomEQ_update.exe")
+        let dl_args: Vec<str> = ["-fsSL", "--max-time", "120", "-o", dl_path.clone(), info.asset_url.clone()]
+        if !run_cmd_ok("curl", dl_args) {
+            return .Err("Download von ${info.tag} fehlgeschlagen.")
+        }
+        let ps1_path = std.path.join_in(std.path.host_flavor(), temp_dir(), "sreq_apply_update.ps1")
+        let ps1 = "Start-Sleep -Milliseconds 900\n"
+        ps1.push("Copy-Item -Path '${dl_path}' -Destination '${exe_path}' -Force\n")
+        ps1.push("Remove-Item -Path '${dl_path}' -Force -ErrorAction SilentlyContinue\n")
+        ps1.push("Start-Process -FilePath '${exe_path}'\n")
+        let wres: Result<(), std.sys.IoError> = try std.sys.write_text(ps1_path.clone(), ps1)
+        match wres {
+            .Ok(_) => {}
+            .Err(e) => return .Err("Updater-Skript konnte nicht geschrieben werden: ${e}"),
+        }
+        let launch_cmd = "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${ps1_path}'"
+        let ps_args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", launch_cmd]
+        if !run_cmd_ok("powershell", ps_args) {
+            return .Err("Updater konnte nicht gestartet werden.")
+        }
+        .Ok("Update ${info.tag} geladen — bitte App kurz schließen oder neu starten.")
+    }
+}

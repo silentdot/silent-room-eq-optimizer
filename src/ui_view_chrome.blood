@@ -245,6 +245,19 @@ pub fn build_titlebar(
                     v.label_styled("Audio-Setup", sl_st)
                 })
 
+                match s.update_available.clone() {
+                    .Some(info) => {
+                        sreq.ui_widgets.button(
+                            mut v,
+                            "btn_titlebar_update",
+                            "Update ${info.tag}",
+                            sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Mini, icon: .Some(.Download) },
+                            sreq.ui_state.Msg.InstallUpdate,
+                        )
+                    }
+                    .None => {}
+                }
+
                 let right_w: f32 = if is_macos { 14.0_f32 } else { 138.0_f32 }
                 v.spacer("titlebar_caption_spacer", .Fixed { pt: right_w }, .Fixed { pt: 0.0_f32 })
             })
@@ -1620,6 +1633,45 @@ pub fn build_settings_drawer(
                             },
                             sreq.ui_state.Msg.RestorePrevious,
                         )
+                        sreq.ui_widgets.divider_h(mut v, "set_div_update")
+
+                        v.col("set_update_sec", ui.Box { w: .Fill, h: .Hug, gap: 6.0_f32 }, |mut v| {
+                            v.row("set_ver_row", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                                let vst = v.style(ui.Style {
+                                    font: ui.Font.sized(sreq.ui_theme.SMALL_PT, ui.FACE_REGULAR)
+                                    color: .Some(sreq.ui_theme.ink_muted())
+                                })
+                                v.text("set_ver_lbl", "Version v${sreq.updater.CURRENT_VERSION}", vst)
+                                v.spacer("set_ver_sp", .Fill, .Fixed { pt: 0.0_f32 })
+                                match s.update_status.clone() {
+                                    .Some(st_msg) => {
+                                        v.text("set_upd_st", st_msg, vst)
+                                    }
+                                    .None => {}
+                                }
+                            })
+                            match s.update_available.clone() {
+                                .Some(info) => {
+                                    sreq.ui_widgets.button(
+                                        mut v,
+                                        "btn_install_update",
+                                        "Update ${info.tag} installieren",
+                                        sreq.ui_widgets.ButtonSpec { kind: .Primary, size: .Md, fill: true, icon: .Some(.Download) },
+                                        sreq.ui_state.Msg.InstallUpdate,
+                                    )
+                                }
+                                .None => {
+                                    sreq.ui_widgets.button(
+                                        mut v,
+                                        "btn_check_update",
+                                        "Nach Updates suchen",
+                                        sreq.ui_widgets.ButtonSpec { kind: .Secondary, size: .Md, fill: true, icon: .Some(.RefreshCw) },
+                                        sreq.ui_state.Msg.CheckForUpdate,
+                                    )
+                                }
+                            }
+                        })
+
                         sreq.ui_widgets.button(
                             mut v,
                             "btn_reset_drawer",

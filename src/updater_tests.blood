@@ -1,0 +1,31 @@
+namespace sreq.updater_tests
+
+test "semver comparison handles v-prefix and ordering" {
+    assert sreq.updater.is_newer_version("0.1.0", "0.1.1")
+    assert sreq.updater.is_newer_version("0.1.0", "v0.2.0")
+    assert sreq.updater.is_newer_version("0.1.0", "1.0.0")
+    assert !sreq.updater.is_newer_version("0.1.0", "0.1.0")
+    assert !sreq.updater.is_newer_version("0.1.0", "v0.1.0")
+    assert !sreq.updater.is_newer_version("0.2.0", "0.1.9")
+}
+
+test "parse_latest_release_json picks platform asset" {
+    let sample = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/silentdot/silent-room-eq-optimizer/releases/tag/v0.2.0\",\"assets\":[{\"name\":\"silent-room-eq-optimizer.exe\",\"browser_download_url\":\"https://github.com/silentdot/silent-room-eq-optimizer/releases/download/v0.2.0/silent-room-eq-optimizer.exe\"},{\"name\":\"Silent-Room-EQ-macos.zip\",\"browser_download_url\":\"https://github.com/silentdot/silent-room-eq-optimizer/releases/download/v0.2.0/Silent-Room-EQ-macos.zip\"}]}"
+
+    let .Some(win) = sreq.updater.parse_latest_release_json(sample, false) else {
+        assert false
+        return
+    }
+    assert win.tag == "v0.2.0"
+    assert win.version == "0.2.0"
+    assert win.asset_name == "silent-room-eq-optimizer.exe"
+    assert win.asset_url.ends_with("silent-room-eq-optimizer.exe")
+
+    let .Some(mac) = sreq.updater.parse_latest_release_json(sample, true) else {
+        assert false
+        return
+    }
+    assert mac.tag == "v0.2.0"
+    assert mac.asset_name == "Silent-Room-EQ-macos.zip"
+    assert mac.asset_url.ends_with("Silent-Room-EQ-macos.zip")
+}
